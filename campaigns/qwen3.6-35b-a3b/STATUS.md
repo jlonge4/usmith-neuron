@@ -94,9 +94,26 @@ the chunk and a decode row, so v0 uses it for both (one call per decode row
 until a batched TKG path exists).
 
 Step 2 is complete: 15 NKI tests pass at real TP8 per-rank shapes, plus the
-8 goldens. Next is step 3 (one fused mixed program per layer type, simulated at
-1 and 2 layers), then CPU compile, HBM-pair lint, `pyref`, and the device
-checklist.
+8 goldens.
+
+## Step 5: HBM-pair lint (done, ahead of steps 3-4)
+
+`usmith/graph/hbm_lint.py` statically fails any `nl.shared_hbm` buffer outside
+`private_shared_hbm()` (or an explicit `# hbm-lint: allowed` collective). At
+LNC1 two TP ranks on one HBM pair share that buffer and race invisibly to the
+simulator (Qwen3-8B T15 / issue #1). The lowering now allocates per-rank step
+outputs as `nl.hbm`; the engine's qk-norm/rope outputs are private too.
+`usmith/kernels/nki_utils.py:private_shared_hbm` is the shared helper for
+nkilib calls. 6 lint tests pass.
+
+## Step 3: fused mixed programs (in progress)
+
+The graph-IR mixed program (`build_mixed`, B decode rows + one chunk) builds and
+verifies. Its building-block kernels are all validated at real shapes (step 2).
+The remaining work is composing them into one NKI step per layer type and
+simulating 1-2 layers against the goldens.
+
+Next after that: step 4 CPU compile, step 6 `pyref`, step 7 checklist.
 
 ## Questions for the human
 

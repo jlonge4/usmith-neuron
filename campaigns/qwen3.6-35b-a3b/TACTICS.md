@@ -22,3 +22,10 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - entitlement: usmith entitle prefill at C=512..4096: W/Q 41, 82, 166, 251, 339 FLOP/B against a bf16 ridge of 253
 - lesson: Chunk floor: C512 28.76 ms (56.2 us/token), C1024 29.26 (28.6), C2048 30.26 (14.8), C3072 31.26 (10.2), C4096 41.80 (10.2, now compute-bound at W/P=37.5 ms). W/Q reaches the 253 FLOP/B ridge at C3072. Buckets chosen: 1024, 2048, 3072. Mixed-step B=8 floors (the gap a running stream sees while a prompt is chunked in): C1024 38.66 ms, C2048 39.66 ms, C3072 40.65 ms vs 38.16 ms at C512; the extra chunk is almost free on the floor, so take the throughput.
 - evidence: `campaigns/qwen3.6-35b-a3b/entitle/prefill_C1024_tp.json`, `campaigns/qwen3.6-35b-a3b/entitle/prefill_C2048_tp.json`, `campaigns/qwen3.6-35b-a3b/entitle/prefill_C3072_tp.json`, `campaigns/qwen3.6-35b-a3b/entitle/prefill_C4096_tp.json`, `campaigns/qwen3.6-35b-a3b/entitle/mixed_B8_C1024_tp.json`, `campaigns/qwen3.6-35b-a3b/entitle/mixed_B8_C2048_tp.json`, `campaigns/qwen3.6-35b-a3b/entitle/mixed_B8_C3072_tp.json`
+
+## T004 [between] LNC1 HBM-pair lint + private HBM for every per-rank buffer -- **kept**
+- when: 2026-12-12T16:15:05+00:00
+- nl.shared_hbm writable buffers in engine kernels and lowered step outputs: 3.0 -> 0.0 (-100.0%)
+- entitlement: Qwen3-8B T15 (issue #1): two TP ranks on one HBM pair overwrote shared_hbm intermediates; the simulator runs ranks in separate processes and cannot see it
+- lesson: usmith.graph.hbm_lint scans kernel source: nl.shared_hbm is a violation unless inside private_shared_hbm() or annotated '# hbm-lint: allowed' for a real collective. lower_nki now emits nl.hbm for per-rank step outputs; qk_norm_rope uses nl.hbm; nkilib calls must be wrapped with usmith.kernels.nki_utils.private_shared_hbm. 6 lint tests pass, and the qk-norm/rope simulator tests still pass with private buffers.
+- evidence: `tests/test_hbm_lint.py`, `usmith/graph/hbm_lint.py`

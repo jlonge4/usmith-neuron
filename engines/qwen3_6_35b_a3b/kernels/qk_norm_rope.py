@@ -63,9 +63,9 @@ def qk_norm_rope_gated(qgate, k, q_w, k_w, cos, sin, eps: float = 1e-6):
     hkv = KC // D
     rot = cos.shape[1] * 2
 
-    q_out = nl.ndarray((T, hq * D), dtype=qgate.dtype, buffer=nl.shared_hbm)
-    gate_out = nl.ndarray((T, hq * D), dtype=qgate.dtype, buffer=nl.shared_hbm)
-    k_out = nl.ndarray((T, hkv * D), dtype=k.dtype, buffer=nl.shared_hbm)
+    q_out = nl.ndarray((T, hq * D), dtype=qgate.dtype, buffer=nl.hbm)
+    gate_out = nl.ndarray((T, hq * D), dtype=qgate.dtype, buffer=nl.hbm)
+    k_out = nl.ndarray((T, hkv * D), dtype=k.dtype, buffer=nl.hbm)
 
     for h in nl.affine_range(hq):
         base = h * 2 * D
