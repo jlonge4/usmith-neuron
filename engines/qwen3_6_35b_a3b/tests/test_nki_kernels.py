@@ -226,3 +226,117 @@ def test_attention_decode_row_with_prefix():
         q=bf(q), k=bf(ka), v=bf(va), scale=d ** -0.5, causal_mask=True, tp_k=True,
         k_prior=bf(kp), v_prior=bf(vp), prior_used_len=np.array([prior], np.int32))
     np.testing.assert_allclose(np.asarray(out).astype(np.float32), ref.numpy(), **TOL)
+
+
+# ------------------------------------------------------------------ MoE (TP8 per-rank expert slice)
+@pytest.mark.parametrize("tokens", [8])
+def test_moe_tkg_matches_reference(tokens):
+    """nkilib's selective-expert moe_tkg with all 256 experts sliced to I/tp=64 columns per rank."""
+    from nkilib.core.moe.moe_tkg.moe_tkg import moe_tkg
+    from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode
+
+    rng = np.random.default_rng(0)
+    H, I, E, K = D, 64, 256, 8
+    x = (rng.standard_normal((tokens, H)) * 0.02).astype(np.float32)
+    wgu = (rng.standard_normal((E, H, 2, I)) * 0.02).astype(np.float32)
+    wd = (rng.standard_normal((E, I, H)) * 0.02).astype(np.float32)
+    idx = np.stack([rng.choice(E, size=K, replace=False) for _ in range(tokens)]).astype(np.int32)
+    logits = rng.standard_normal((tokens, E)).astype(np.float32)
+    p = np.exp(logits - logits.max(1, keepdims=True))
+    p /= p.sum(1, keepdims=True)
+    w = np.take_along_axis(p, idx, 1)
+    w = w / w.sum(1, keepdims=True)
+    aff = np.zeros((tokens, E), np.float32)
+    for t in range(tokens):
+        aff[t, idx[t]] = w[t]
+
+    silu = lambda z: z / (1 + np.exp(-z))
+    ref = np.zeros((tokens, H), np.float32)
+    for t in range(tokens):
+        for k in range(K):
+            e = int(idx[t, k])
+            gu = x[t] @ wgu[e].reshape(H, 2 * I)
+            ref[t] += (silu(gu[:I]) * gu[I:]) @ wd[e] * w[t, k]
+
+    out = nki.simulate(moe_tkg)(
+        hidden_input=x.astype(ml_dtypes.bfloat16),
+        expert_gate_up_weights=wgu.astype(ml_dtypes.bfloat16),
+        expert_down_weights=wd.astype(ml_dtypes.bfloat16),
+        expert_affinities=aff, expert_index=idx, is_all_expert=False,
+        expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
+        activation_fn=ActFnType.SiLU)
+    np.testing.assert_allclose(np.asarray(out).astype(np.float32), ref, rtol=5e-2, atol=1e-5)
+
+
+# ------------------------------------------------------------------ q/k norm + partial rotary
+def _qkn_inputs(tokens, dtype, seed=9):
+    from usmith.kernels.qwen36 import _qkn_gated_ref
+
+    rng = np.random.default_rng(seed)
+    D, hq, hkv, rot = 256, 2, 1, 64
+    qgate = (rng.standard_normal((tokens, hq * 2 * D)) * 0.2).astype(np.float32)
+    k = (rng.standard_normal((tokens, hkv * D)) * 0.2).astype(np.float32)
+    q_w = (rng.random(D) + 0.5).astype(np.float32)
+    k_w = (rng.random(D) + 0.5).astype(np.float32)
+    pos = np.arange(tokens)
+    inv = 1.0 / (1e7 ** (np.arange(0, rot, 2) / rot))
+    f = pos[:, None] * inv[None, :]
+    c, s = np.cos(f).astype(np.float32), np.sin(f).astype(np.float32)
+    attrs = dict(hq=hq, hkv=hkv, d=D, rotary_dim=rot, rope_theta=1e7, eps=1e-6)
+    rq, rk, rg = _qkn_gated_ref(attrs, (qgate, k, q_w, k_w, pos), None)
+    args = dict(qgate=qgate.astype(dtype), k=k.astype(dtype), q_w=q_w.astype(dtype),
+                k_w=k_w.astype(dtype), cos=c, sin=s, eps=1e-6)
+    return args, (rq.reshape(tokens, hq * D), rk.reshape(tokens, hkv * D), rg)
+
+
+@pytest.mark.parametrize("tokens", [8, 128])
+def test_qk_norm_rope_gated_bf16(tokens):
+    from engines.qwen3_6_35b_a3b.kernels.qk_norm_rope import qk_norm_rope_gated
+
+    args, ref = _qkn_inputs(tokens, ml_dtypes.bfloat16)
+    out = nki.simulate(qk_norm_rope_gated)(**args)
+    for o, r in zip(out, ref):
+        np.testing.assert_allclose(np.asarray(o).astype(np.float32), r, rtol=2e-2, atol=2e-2)
+
+
+def test_qk_norm_rope_gated_fp32_exact():
+    from engines.qwen3_6_35b_a3b.kernels.qk_norm_rope import qk_norm_rope_gated
+
+    args, ref = _qkn_inputs(8, np.float32)
+    out = nki.simulate(qk_norm_rope_gated)(**args)
+    for o, r in zip(out, ref):
+        np.testing.assert_allclose(np.asarray(o).astype(np.float32), r, rtol=1e-5, atol=1e-5)
+
+
+# ------------------------------------------------------------------ paged-cache gather
+def test_paged_cache_gather():
+    """Dense K/V rows for attention_cte from the paged cache (slot indices from the runtime)."""
+    from nkilib.experimental.misc.gather import gather
+
+    torch.manual_seed(10)
+    slots, d, page, length = 512, 256, 32, 256
+    cache = torch.randn(slots, d) * 0.1
+    block_table = torch.randperm(slots // page)[: length // page] * page
+    index = (block_table[torch.arange(length) // page] + torch.arange(length) % page).to(torch.int32)
+    out = nki.simulate(gather)(input=bf(cache), dim=0, index=index.numpy())
+    np.testing.assert_allclose(np.asarray(out).astype(np.float32), cache[index.long()].numpy(),
+                               rtol=2e-2, atol=1e-3)
+
+
+@nki.jit
+def _all_gather(x):
+    # HBM all-gather supports collective_dim=0 only, so the engine stores the
+    # lm_head shard as [vocab/tp, tokens] and transposes the gathered result.
+    out = nl.ndarray((x.shape[0] * TP, x.shape[1]), dtype=x.dtype, buffer=nl.shared_hbm)
+    ncc.all_gather(srcs=[x], dsts=[out], replica_group=ncc.ReplicaGroup([list(range(TP))]),
+                   collective_dim=0)
+    return out
+
+
+def test_collective_all_gather_multi_rank():
+    """lm_head's vocab-parallel gather: each rank contributes [32, 2], all ranks see [256, 2]."""
+    xs = [(np.arange(32 * 2, dtype=np.float32).reshape(32, 2) + 10 * r).astype(ml_dtypes.bfloat16)
+          for r in range(TP)]
+    outs = nki.multi_rank_simulate(_all_gather, world_size=TP, per_rank_inputs=[((x,), {}) for x in xs])
+    expected = np.concatenate([x.astype(np.float32) for x in xs], axis=0)
+    np.testing.assert_allclose(np.asarray(outs[0]).astype(np.float32), expected, rtol=2e-2, atol=1e-1)

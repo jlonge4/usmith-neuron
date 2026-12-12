@@ -80,17 +80,21 @@ Validated at real TP8 per-rank shapes against the NumPy/torch goldens:
 | depthwise conv chunk | `nkilib.experimental.gdn.gdn_conv1d_prefill` (3-token carried state prepended) | out 3.6e-4 vs scale 7.5e-2 |
 | attention core, prefill | `nkilib.core.attention.attention_cte` (dense prior + active K/V, causal) | C=128 + 128 prior, 2 q / 1 kv head, d=256: max 1.1e-3 vs scale 2.7e-1 |
 | attention core, decode row | same kernel with `seqlen_q=1` + `k_prior`/`prior_used_len` | 8.3e-5 vs scale 3.0e-2 |
+| qk norm + partial rotary | own `engines/qwen3_6_35b_a3b/kernels/qk_norm_rope.py` | fp32 exact (5.5e-7); bf16 5.4e-2 on a scale of 9.5 (0.6%) |
+| MoE selective experts (TP) | `nkilib.core.moe.moe_tkg.moe_tkg` | T=8, 256 experts x 64 columns, top-8: passes bf16 tolerance (T=2 max 6.5e-7) |
+| paged-cache gather | `nkilib.experimental.misc.gather` | 256 rows from a 512-slot paged cache |
 | all-reduce | `nki.collectives.all_reduce` in `multi_rank_simulate` | world=8, bf16 sum within bf16 rounding |
+| all-gather | `nki.collectives.all_gather` in `multi_rank_simulate` | HBM supports collective_dim=0 only: shard is `[vocab/tp, tokens]`, gathered to `[vocab, tokens]` |
 
 `attention_tkg`'s block-KV path requires q/k pre-loaded in SBUF, so it cannot
 be called standalone from HBM. `attention_cte` with prefix caching covers both
 the chunk and a decode row, so v0 uses it for both (one call per decode row
 until a batched TKG path exists).
 
-Remaining: the qk norm + partial-rope prep kernel (attention_cte takes
-already-normed/rope'd q/k), the paged-cache gather that feeds attention_cte,
-MoE router/experts (moe_tkg simulation running), then the fused mixed programs,
-CPU compile, HBM-pair lint, `pyref`, and the device checklist.
+Remaining in step 2: the KV write/scatter into the paged cache (NKI has no
+indirect store primitive, so the candidates are `misc.scatter_add` onto a
+zeroed target or a custom kernel). Then step 3 (fused mixed programs), CPU
+compile, HBM-pair lint, `pyref`, and the device checklist.
 
 ## Questions for the human
 
