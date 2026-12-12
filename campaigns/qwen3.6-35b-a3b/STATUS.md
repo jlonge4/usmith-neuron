@@ -5,8 +5,20 @@ The coordinator keeps this file current. It rereads it after every context compa
 ## Phase
 
 CPU phase (issue #6), target trn2.3xlarge / TP8 / LNC1 / BF16, text only.
-Steps 0 and 1 are done; step 2 (NKI kernels in `nki.simulate`) is in progress.
+Steps 0, 1, 2, 3 and 5 are done; step 4 is done for the kernels and open for the
+step programs; steps 6 (`pyref`) and 7 (checklist) are not started.
 No device runs in this phase.
+
+**Resume here:** write NKI implementations for the graph's generic nodes
+(`linear`, `add`, `rmsnorm_1p`, `silu_mul`, `sigmoid_mul`, `embed`, `argmax`,
+`all_reduce`, `all_gather`) in `engines/qwen3_6_35b_a3b/kernels/`, register them
+in `engine.py:NKI_KERNELS`, then lower 1-layer / 2-layer / 40-layer decode,
+prefill and mixed programs (`usmith lower`, `usmith programs`) and compile them
+with `compile_cpu.py`'s pattern. Then step 6 and `DEVICE_CHECKLIST.md`.
+
+Run every `nki.execute` compile with the venv on `PATH`
+(`PATH=$HOME/nki/bin:$PATH`), or it fails with `can't open file '<dir>/None'`.
+The MoE simulator test takes ~2-4 min per call; budget accordingly.
 
 **Host:** Lightsail x86_64, 2 vCPU, ~1 GB RAM + 10 GB swap, Ubuntu 24.04.
 Neuron SDK: `neuronx-cc 2.29.16866.0`, NKI 0.8 (simulator + nkilib), torch
