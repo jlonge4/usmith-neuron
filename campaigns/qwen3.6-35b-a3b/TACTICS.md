@@ -36,3 +36,10 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - entitlement: Not a speed measurement: correctness at real TP8 shapes (chunk 128 + 1 decode row)
 - lesson: Two traps. (1) gdn_cte requires L2-normalised q/k (norm ~1), not RMS-normalised: an RMS kernel left norm ~sqrt(128)=11, q.k left [-1,1], and the chunked inverse produced NaNs (32768) and 1e28 values. rms=False in _norm_tile fixed it. (2) NEFF entry arguments must be shared_hbm, but nested kernels run under private_shared_hbm and return private-HBM states; every returned state is copied into a shared_hbm output buffer. Result: y_chunk 0.83%, y_dec 1.3%, conv states 0.24%, recurrent states ~1.1% vs the recurrence; NEFF compiles in 7.2 s / 172 MB / 179 KB on CPU. Attention and MoE fused mixed layers still to build.
 - evidence: `engines/qwen3_6_35b_a3b/tests/test_mixed_layers.py`, `campaigns/qwen3.6-35b-a3b/compile/gdn_mixed.json`
+
+## T006 [kernel] Fused attention mixed layer (qk-norm/rope + paged KV + gather + attention_cte + gate, pre-o_proj) -- **inconclusive**
+- when: 2026-12-12T16:31:00+00:00
+- relative error vs the reference (chunk rows / decode row): 136.0 -> 0.89 (-99.3%)
+- entitlement: real TP8 shapes: chunk 128 + 128 prefix, 1 decode row, d=256
+- lesson: Decode row matches (0.9%) and chunk row 0 matches (1.3%), but chunk rows 1+ diverge (~30% of scale). Ruled out: qk norm/rope (0.4% vs reference), the strided [C,hq*d]->[hq,C,d] copy (exact), standalone attention_cte on the same shapes/reference (0.7%), causal vs non-causal, no-prior, row shifts, and shared/private buffer aliasing (private copies of the qk outputs did not change it). Next suspects: attention_cte's interaction with a nested qk-produced k_active vs the prior (test it with k_active replaced by the reference k inside the fused kernel), or the gate path. Kernel removed rather than shipped unvalidated.
+- evidence: `/tmp/claude-1000/-home-ubuntu/8e4bfeea-6822-42ab-a733-b3a0a871365d/scratchpad/sim_attn_mixed.py`
