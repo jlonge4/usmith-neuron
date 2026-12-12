@@ -124,8 +124,23 @@ q.k outside [-1,1] and produced NaNs/1e28 values), and NEFF entry arguments must
 be shared_hbm even though nested kernels return private-HBM states, so every
 returned state is copied into a shared output buffer.
 
-**Remaining:** attention and MoE fused mixed layers, then the 1/2-layer step
-programs.
+**Full-attention mixed layer: done.** `kernels/mixed_attention.py` runs the
+chunk (qk norm/rope -> paged KV write -> prefix gather -> `attention_cte` ->
+gated epilogue) and one attention call per decode row, returning both outputs
+and the updated caches. At real TP8 per-rank shapes (chunk 128 + 128 prefix, 1
+decode row, d=256, rotary 64) it matches the golden in `ref_attention.py` at
+1.3% (chunk) and 1.3% (decode), with the new K/V rows written at the right
+slots and the prefix untouched. It compiles to a NEFF on CPU in 6.4 s / 175 MB
+/ 150 KB.
+
+Findings (T007): qk is called twice, so every SBUF name needs a per-call tag;
+the decode loop's iterations are unrolled, so `epilogue_into`'s buffers are
+allocated once up front (no allocation inside the loop); NEFF outputs must be
+`shared_hbm`. The "chunk rows 1+ diverge" seen in T006 was a bug in the
+scratchpad reference (an extra `permute` on an already token-major tensor), not
+in the kernel - the same code validates against the real golden.
+
+**Remaining:** MoE fused mixed layer, then the 1/2-layer step programs.
 
 ## Step 4: CPU compile (partial)
 
@@ -138,10 +153,15 @@ is absent); the NEFF is written first. Per-kernel results (real TP8 shapes):
 |---|---|---|---|
 | qk_norm_rope (T=128) | 7.3 s | 171 MB | 35.8 KB |
 | gdn_tkg (B=8) | 5.1 s | 174 MB | 159.2 KB |
-| attention_cte (C=128 + 128 prior) | 4.3 s | 173 MB | 36.7 KB |
-| moe_tkg (T=8, 256 x 64) | 14.6 s | 605 MB | 155.9 KB |
+| attention_cte (C=128 + 128 prior) | 4.0 s | 173 MB | 36.7 KB |
+| moe_tkg (T=8, 256 x 64) | 14.3 s | 572 MB | 155.9 KB |
+| gdn_mixed (chunk 128 + B=1) | 4.2 s | 174 MB | 179.0 KB |
+| attention_mixed (chunk 128 + B=8, 128 prefix) | 6.4 s | 175 MB | 150.4 KB |
 
-JSON records: `compile/<kernel>.json`. This pipeline's allocation report is
+JSON records: `compile/<kernel>.json`. `nki.execute` finds the compiler on
+`PATH`, so run these with the venv's `bin/` first, e.g.
+`PATH=$HOME/nki/bin:$PATH python -m engines.qwen3_6_35b_a3b.compile_cpu ...`;
+otherwise it fails with `can't open file '<artifacts>/None'`. This pipeline's allocation report is
 empty (peak SBUF 0), so SBUF use must come from a full device-host
 `neuronx-cc` run. The 1/2-layer and 40-layer *program* builds await the fused
 step kernels (step 3); the MoE compile alone peaks at 605 MB on a ~1 GB host,

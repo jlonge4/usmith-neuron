@@ -98,16 +98,44 @@ def _gdn_mixed():
     ), {}
 
 
+def _attention_mixed():
+    from engines.qwen3_6_35b_a3b.kernels.mixed_attention import attention_mixed_mixer
+    rng = np.random.default_rng(0)
+    hq, d, rot, chunk, bsz, prior, slots = 2, 256, 64, 128, 8, 128, 512
+    inv = 1.0 / (1e7 ** (np.arange(0, rot, 2) / rot))
+    table = lambda pos: (np.cos(pos[:, None] * inv[None, :]).astype(np.float32),
+                         np.sin(pos[:, None] * inv[None, :]).astype(np.float32))
+    pos_c, pos_d = np.arange(prior, prior + chunk), np.full(bsz, prior)  # cos/sin tables
+    cos_c, sin_c = table(pos_c)
+    cos_d, sin_d = table(pos_d)
+    f32 = lambda *shape: (rng.standard_normal(shape) * 0.2).astype(np.float32)
+    return attention_mixed_mixer, (
+        _bf(f32(chunk, hq * 2 * d)), _bf(f32(chunk, d)), _bf(f32(chunk, d)),
+        np.arange(prior, prior + chunk, dtype=np.int32),
+        np.arange(prior, dtype=np.int32), np.array([prior], np.int32),
+        _bf(f32(bsz, hq * 2 * d)), _bf(f32(bsz, d)), _bf(f32(bsz, d)),
+        np.full(bsz, prior, np.int32),
+        np.tile(np.arange(prior, dtype=np.int32), (bsz, 1)), np.full(bsz, prior, np.int32),
+        _bf(rng.random(d) + 0.5), _bf(rng.random(d) + 0.5),
+        cos_c, sin_c, cos_d, sin_d,
+        _bf(np.zeros((slots, d))), _bf(np.zeros((slots, d))),
+        _bf(np.zeros((slots, d))), _bf(np.zeros((slots, d))),
+        chunk, bsz, hq, d, prior, prior,
+    ), {}
+
+
 CASES = {"qk_norm_rope": _qk_norm_rope, "gdn_tkg": _gdn, "attention_cte": _attention,
-         "moe_tkg": _moe, "gdn_mixed": _gdn_mixed}
+         "moe_tkg": _moe, "gdn_mixed": _gdn_mixed, "attention_mixed": _attention_mixed}
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--kernel", choices=sorted(CASES), required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--artifacts", default=None,
+                    help="where neuronx-cc writes its IR/NEFF (default: build/compile/<kernel>)")
     a = ap.parse_args()
-    artifacts = os.path.join(os.path.dirname(a.out), a.kernel)
+    artifacts = a.artifacts or os.path.join("build", "compile", a.kernel)
     os.makedirs(artifacts, exist_ok=True)
     os.environ["NKI_ARTIFACTS_DIR"] = artifacts
     kernel, args, kwargs = CASES[a.kernel]()

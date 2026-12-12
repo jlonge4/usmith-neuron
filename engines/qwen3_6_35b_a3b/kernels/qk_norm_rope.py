@@ -56,8 +56,12 @@ def _norm_rope_tile(x_hbm, w_hbm, cos_hbm, sin_hbm, eps: float, T: int, D: int, 
 
 
 @nki.jit
-def qk_norm_rope_gated(qgate, k, q_w, k_w, cos, sin, eps: float = 1e-6):
-    """qgate [T, hq*2*D] per-head [q | gate]; k [T, hkv*D]; cos/sin [T, rot/2]."""
+def qk_norm_rope_gated(qgate, k, q_w, k_w, cos, sin, eps: float = 1e-6, tag: str = ""):
+    """qgate [T, hq*2*D] per-head [q | gate]; k [T, hkv*D]; cos/sin [T, rot/2].
+
+    ``tag`` prefixes every SBUF name, so a caller can invoke this twice (a chunk
+    and the decode rows) without duplicate op names in the compiled program.
+    """
     T, QC = qgate.shape
     KC = k.shape[1]
     D = q_w.shape[0]
@@ -71,15 +75,15 @@ def qk_norm_rope_gated(qgate, k, q_w, k_w, cos, sin, eps: float = 1e-6):
 
     for h in nl.affine_range(hq):
         base = h * 2 * D
-        y = _norm_rope_tile(qgate.slice(dim=1, start=base, end=base + D), q_w, cos, sin, eps, T, D, rot, f"q{h}")
+        y = _norm_rope_tile(qgate.slice(dim=1, start=base, end=base + D), q_w, cos, sin, eps, T, D, rot, f"{tag}q{h}")
         nisa.dma_copy(dst=q_out.slice(dim=1, start=h * D, end=(h + 1) * D), src=y)
         # the gate bypasses the norm and rotary
-        g = nl.ndarray((T, D), dtype=qgate.dtype, buffer=nl.sbuf, name=f"g{h}")
+        g = nl.ndarray((T, D), dtype=qgate.dtype, buffer=nl.sbuf, name=f"{tag}g{h}")
         nisa.dma_copy(dst=g, src=qgate.slice(dim=1, start=base + D, end=base + 2 * D))
         nisa.dma_copy(dst=gate_out.slice(dim=1, start=h * D, end=(h + 1) * D), src=g)
 
     for h in nl.affine_range(hkv):
-        y = _norm_rope_tile(k.slice(dim=1, start=h * D, end=(h + 1) * D), k_w, cos, sin, eps, T, D, rot, f"k{h}")
+        y = _norm_rope_tile(k.slice(dim=1, start=h * D, end=(h + 1) * D), k_w, cos, sin, eps, T, D, rot, f"{tag}k{h}")
         nisa.dma_copy(dst=k_out.slice(dim=1, start=h * D, end=(h + 1) * D), src=y)
 
     return q_out, k_out, gate_out

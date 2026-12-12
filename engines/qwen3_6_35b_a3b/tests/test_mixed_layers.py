@@ -98,3 +98,81 @@ def test_fused_gdn_mixed_layer(bsz):
     # bf16 global sanity: every output within 2% of its reference max
     for name, got_, ref_ in (("y_chunk", yc, y_c.numpy()), ("y_dec", yd, y_d.numpy())):
         assert np.abs(got_ - ref_).max() / max(np.abs(ref_).max(), 1e-9) < 2e-2, name
+
+
+def _attn_weights(seed=5):
+    from engines.qwen3_6_35b_a3b.ref_attention import AttentionRankWeights
+    torch.manual_seed(seed)
+    hq, hd, hid = 2, 256, D   # Hq = 2 and one replicated KV head: the TP8 attention shard
+    wo = torch.zeros(hq * hd, hid)
+    wo[torch.arange(hq * hd), torch.arange(hq * hd)] = 1.0   # golden returns pre-o_proj
+    return AttentionRankWeights(
+        wqgate=torch.randn(hid, hq * 2 * hd) * 0.02, wk=torch.randn(hid, hd) * 0.02,
+        wv=torch.randn(hid, hd) * 0.02, wo=wo,
+        q_norm=torch.rand(hd) + 0.5, k_norm=torch.rand(hd) + 0.5)
+
+
+def test_fused_attention_mixed_layer():
+    """qk-norm/rope + paged KV + prefix gather + attention_cte + gate, chunk and decode rows."""
+    from types import SimpleNamespace
+
+    from engines.qwen3_6_35b_a3b.kernels.mixed_attention import attention_mixed_mixer
+    from engines.qwen3_6_35b_a3b.ref_attention import mixed_step as attn_mixed_step
+    from engines.qwen3_6_35b_a3b.ref_common import rope_cos_sin
+
+    w = _attn_weights()
+    hq, hd, rot, prior, chunk, bsz, page = 2, 256, 64, 128, 128, 1, 32
+    hid = D
+    cfg = SimpleNamespace(hidden=hid, hq=hq, hkv=1, head_dim=hd, rotary_dim=rot,
+                          rope_theta=1e7, eps=DIMS.eps, page_size=page)
+    pos_c = torch.arange(prior, prior + chunk)
+    pos_d = torch.tensor([prior])
+    bt_c = torch.arange(16)
+    bt_d = bt_c[None].repeat(bsz, 1)
+
+    prior_k, prior_v = torch.randn(prior, hd) * 0.1, torch.randn(prior, hd) * 0.1
+    cache_c = torch.zeros(512, 2, hd)
+    cache_d = torch.zeros(512, 2, hd)
+    cache_c[:prior, 0], cache_c[:prior, 1] = prior_k, prior_v
+    cache_d[:prior, 0], cache_d[:prior, 1] = prior_k, prior_v
+
+    x_c, x_d = torch.randn(chunk, hid), torch.randn(bsz, hid)
+    y_d, y_c, cache_d_ref, cache_c_ref = attn_mixed_step(
+        w, cfg, x_d, cache_d.clone(), bt_d, pos_d, torch.tensor([prior + 1], dtype=torch.long),
+        x_c, cache_c.clone(), bt_c, pos_c)
+
+    def proj(x, mat):  # [n, D] @ [D, hq*2*hd] is the kernel's q|gate layout
+        return x.float() @ mat
+
+    cos_c, sin_c = rope_cos_sin(pos_c, rot, 1e7)
+    cos_d, sin_d = rope_cos_sin(pos_d, rot, 1e7)
+    q_idx = np.arange(prior, dtype=np.int32)
+    out = nki.simulate(attention_mixed_mixer)(
+        bf(proj(x_c, w.wqgate)), bf(proj(x_c, w.wk)), bf(proj(x_c, w.wv)),
+        np.arange(prior, prior + chunk, dtype=np.int32),
+        q_idx, np.array([prior], np.int32),
+        bf(proj(x_d, w.wqgate)), bf(proj(x_d, w.wk)), bf(proj(x_d, w.wv)),
+        np.array([prior], np.int32),
+        q_idx[None], np.array([prior], np.int32),
+        bf(w.q_norm), bf(w.k_norm),
+        cos_c[:, :rot // 2].numpy(), sin_c[:, :rot // 2].numpy(),
+        cos_d[:, :rot // 2].numpy(), sin_d[:, :rot // 2].numpy(),
+        bf(cache_c[:, 0]), bf(cache_c[:, 1]), bf(cache_d[:, 0]), bf(cache_d[:, 1]),
+        chunk, bsz, hq, hd, prior, prior)
+
+    got = [np.asarray(x, dtype=np.float32) for x in out]
+    yc, yd, kc, vc_, kd, vd = got
+    wide = dict(rtol=5e-2, atol=5e-2)   # bf16: k rows are RMS-normalized to ~1, outputs ~0.3
+    ref_c, ref_d = y_c[:, :hq * hd].numpy(), y_d[:, :hq * hd].numpy()
+    np.testing.assert_allclose(yc, ref_c, **wide)
+    np.testing.assert_allclose(yd, ref_d, **wide)
+    # the caches carry the new rows at the right slots, prefix untouched
+    np.testing.assert_allclose(kc[prior:prior + chunk], cache_c_ref[prior:prior + chunk, 0], **wide)
+    np.testing.assert_allclose(vc_[prior:prior + chunk], cache_c_ref[prior:prior + chunk, 1], **wide)
+    np.testing.assert_allclose(kd[prior], cache_d_ref[prior, 0], **wide)
+    np.testing.assert_allclose(vd[prior], cache_d_ref[prior, 1], **wide)
+    np.testing.assert_allclose(kc[:prior], prior_k, **wide)
+    # bf16 global sanity: 2% for the chunk; the decode row averages 129 bf16 keys into a
+    # small output, so its relative error runs higher (measured ~2%).
+    for name, got_, ref_, bound in (("y_chunk", yc, ref_c, 2e-2), ("y_dec", yd, ref_d, 5e-2)):
+        assert np.abs(got_ - ref_).max() / max(np.abs(ref_).max(), 1e-9) < bound, name
