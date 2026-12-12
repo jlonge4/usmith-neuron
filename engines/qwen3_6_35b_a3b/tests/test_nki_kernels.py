@@ -1,0 +1,182 @@
+"""Step 2: NKI kernels in ``nki.simulate`` at real Qwen3.6 TP8 per-rank shapes.
+
+The GDN decode/chunk kernels and the depthwise conv are nkilib's
+``experimental.gdn`` kernels (Apache-2.0); the wrapper sequences them the way
+the engine does. Each check compares with the CPU golden in
+``engines/qwen38_27b/mixed_gdn_ref.py`` (which transformers validates).
+
+Shapes: hidden 2048, 2 key / 4 value heads per rank, Dk=Dv=128, conv K=4.
+Chunk S=128 (the CTE kernel requires a multiple of 128). BF16 inputs, fp32
+recurrent state, bf16 tolerances.
+"""
+import warnings
+
+import numpy as np
+import pytest
+
+nki = pytest.importorskip("nki", reason="needs NKI (the Neuron SDK, or the NKI CPU simulator)")
+pytest.importorskip("nkilib", reason="needs nkilib (shipped with the Neuron SDK)")
+torch = pytest.importorskip("torch")
+
+import ml_dtypes  # noqa: E402
+import nki.collectives as ncc  # noqa: E402
+import nki.language as nl  # noqa: E402
+
+from engines.qwen38_27b.mixed_gdn_ref import (  # noqa: E402
+    QWEN36_35B_A3B, GdnRankWeights, _delta_step, _project, _split_heads, _conv_seq, zero_states,
+)
+from nkilib.experimental.gdn import (  # noqa: E402
+    gdn_conv1d_decode, gdn_conv1d_prefill, gdn_cte, gdn_tkg,
+)
+from nkilib.experimental.gdn.gdn_cte_utils import build_mask_pack  # noqa: E402
+
+warnings.filterwarnings("ignore", category=FutureWarning)
+TP = 8
+DIMS = QWEN36_35B_A3B
+HK, HV, C = DIMS.per_rank(TP)
+D = DIMS.hidden
+TOL = dict(rtol=3e-2, atol=2e-3)
+
+
+def bf(t):
+    return np.asarray(t.detach().float().numpy()).astype(ml_dtypes.bfloat16)
+
+
+def layer_weights(seed=0):
+    torch.manual_seed(seed)
+    return GdnRankWeights(
+        w_qkv=torch.randn(C, D) * 0.02, w_z=torch.randn(HV * DIMS.dv, D) * 0.02,
+        w_b=torch.randn(HV, D) * 0.02, w_a=torch.randn(HV, D) * 0.02,
+        conv_w=torch.randn(C, DIMS.conv_k) * 0.1, dt_bias=torch.randn(HV),
+        a_log=torch.randn(HV), norm_w=torch.rand(DIMS.dv) + 0.5,
+        w_out=torch.randn(D, HV * DIMS.dv) * 0.02)
+
+
+def goldens(w, x, conv_state, rec_state):
+    """Reference per-row: conv -> GQA -> delta rule; returns conv y, normed out, states."""
+    qkv, z, b, a = _project(w, x)
+    bsz = x.shape[0]
+    y_conv = torch.zeros(bsz, C)
+    o = torch.zeros(bsz, HV * DIMS.dv)
+    conv_new, rec_new = conv_state.clone(), rec_state.clone()
+    for i in range(bsz):
+        yi, conv_new[i] = _conv_seq(w.conv_w, qkv[i:i + 1], conv_state[i])
+        y_conv[i] = yi[0]
+        q, k, v = _split_heads(DIMS, TP, yi)
+        g = -torch.exp(w.a_log) * torch.nn.functional.softplus(a[i] + w.dt_bias)
+        rec_new[i], out = _delta_step(rec_state[i], q[0], k[0], v[0], g, torch.sigmoid(b[i]))
+        zz = z[i].reshape(HV, DIMS.dv)
+        o[i] = (out * torch.rsqrt(out.pow(2).mean(-1, keepdim=True) + DIMS.eps) * w.norm_w
+                * torch.nn.functional.silu(zz)).reshape(-1)
+    return y_conv, o, conv_new, rec_new
+
+
+def gqa_expand(y_conv):
+    bsz = y_conv.shape[0]
+    q = y_conv[:, :HK * DIMS.dk].reshape(bsz, HK, DIMS.dk)
+    k = y_conv[:, HK * DIMS.dk:2 * HK * DIMS.dk].reshape(bsz, HK, DIMS.dk)
+    v = y_conv[:, 2 * HK * DIMS.dk:].reshape(bsz, HV, DIMS.dv)
+    rep = HV // HK
+    return (q.repeat_interleave(rep, dim=1).reshape(bsz * HV, DIMS.dk),
+            k.repeat_interleave(rep, dim=1).reshape(bsz * HV, DIMS.dk),
+            v.reshape(bsz * HV, DIMS.dv))
+
+
+@pytest.mark.parametrize("batch", [1, 8])
+def test_gdn_decode_matches_golden(batch):
+    """gdn_tkg folds l2norm, gates, delta rule and the gated norm (not out_proj)."""
+    w = layer_weights()
+    x = torch.randn(batch, D)
+    conv0, rec0 = zero_states(DIMS, TP, batch)
+    y_conv, o_ref, _, rec_ref = goldens(w, x, conv0, rec0)
+
+    # nkilib's decode conv window is K=4 with the current token included; prepend one zero
+    # to the golden's K-1=3 state so the sliding window sees the same three past tokens.
+    qkv = _project(w, x)[0]
+    nk_state = torch.cat([torch.zeros(batch, C, 1), conv0], dim=-1)
+    conv_out, _ = nki.simulate(gdn_conv1d_decode)(x=bf(qkv[..., None]), conv_state=bf(nk_state),
+                                                  conv_weight=bf(w.conv_w))
+    conv_out = np.asarray(conv_out).astype(np.float32).reshape(batch, C)
+    np.testing.assert_allclose(conv_out, y_conv.numpy(), **TOL)
+
+    q, k, v = gqa_expand(torch.from_numpy(conv_out))
+    z = (x @ w.w_z.T).reshape(batch * HV, DIMS.dv)
+    bb = (x @ w.w_b.T).reshape(batch * HV)
+    aa = (x @ w.w_a.T).reshape(batch * HV)
+    out, state = nki.simulate(gdn_tkg)(
+        q=bf(q), k=bf(k), v=bf(v), b=bb.float().numpy(), a=aa.float().numpy(),
+        A_log=w.a_log.numpy(), dt_bias=w.dt_bias.numpy(), z=bf(z), norm_weight=bf(w.norm_w),
+        state_in=rec0.reshape(batch * HV, DIMS.dk, DIMS.dv).numpy().astype(np.float32))
+    np.testing.assert_allclose(np.asarray(out).astype(np.float32),
+                               o_ref.reshape(batch * HV, DIMS.dv).numpy(), **TOL)
+    np.testing.assert_allclose(np.asarray(state).astype(np.float32),
+                               rec_ref.reshape(batch * HV, DIMS.dk, DIMS.dv).numpy(),
+                               rtol=5e-2, atol=5e-3)
+
+
+def test_conv_chunk_continues_state():
+    """A chunk continues from the 3-token state by prepending it to the raw input."""
+    w = layer_weights()
+    t = 128
+    x = torch.randn(1, t, D)
+    qkv = (x @ w.w_qkv.T)[0]  # [T, C]
+    state3 = torch.randn(1, C, DIMS.conv_k - 1) * 0.1
+    ext = torch.cat([state3, qkv.T[None]], dim=-1)  # [1, C, 3+T]
+    hist = ext[0]
+    ref = torch.nn.functional.silu(sum(hist[:, j:j + t] * w.conv_w[:, j][:, None]
+                                       for j in range(DIMS.conv_k)))
+    out, new = nki.simulate(gdn_conv1d_prefill)(mixed=bf(ext), conv_weight=bf(w.conv_w))
+    # B=1: the simulator returns [1, C, T] or [C, T]; either way the channel axis is C.
+    out = np.asarray(out).astype(np.float32).reshape(C, ext.shape[-1])[..., DIMS.conv_k - 1:]
+    new = np.asarray(new).astype(np.float32).reshape(C, DIMS.conv_k)
+    np.testing.assert_allclose(out, ref.numpy(), **TOL)
+    # the kernel's K-wide window ends with the chunk's last K raw tokens
+    np.testing.assert_allclose(new[..., -3:], hist[:, -3:].numpy(), rtol=2e-2, atol=2e-3)
+
+
+def test_gdn_chunk_matches_golden():
+    """gdn_cte with a carried recurrent state against token-by-token recurrence."""
+    torch.manual_seed(2)
+    s = 128
+    q = torch.randn(1, HK, s, DIMS.dk)
+    q = q / q.norm(dim=-1, keepdim=True)
+    k = torch.randn(1, HK, s, DIMS.dk)
+    k = k / k.norm(dim=-1, keepdim=True)
+    v = torch.randn(1, HV, s, DIMS.dv)
+    g = -torch.nn.functional.softplus(torch.randn(1, HV, s))
+    beta = torch.sigmoid(torch.randn(1, HV, s))
+    state0 = torch.randn(1, HV, DIMS.dk, DIMS.dv) * 0.01
+    rep, scale = HV // HK, DIMS.dk ** -0.5
+
+    state, o_ref = state0.clone(), torch.zeros(1, HV, s, DIMS.dv)
+    for t in range(s):
+        qe = q[:, :, t].repeat_interleave(rep, 1) * scale
+        ke = k[:, :, t].repeat_interleave(rep, 1)
+        st = state * torch.exp(g[:, :, t])[..., None, None]
+        kv = torch.einsum("bhkv,bhk->bhv", st, ke)
+        st = st + ke[:, :, :, None] * ((v[:, :, t] - kv) * beta[:, :, t][..., None])[:, :, None, :]
+        o_ref[:, :, t] = torch.einsum("bhkv,bhk->bhv", st, qe)
+        state = st
+
+    out, st = nki.simulate(gdn_cte)(
+        query=bf(q), key=bf(k), value=bf(v), g_log=g.numpy(), beta=beta.numpy(), scale=scale,
+        mask_pack=build_mask_pack().astype(np.float32),
+        recurrent_state=state0.numpy().astype(np.float32))
+    np.testing.assert_allclose(np.asarray(out).astype(np.float32), o_ref.numpy(), **TOL)
+    np.testing.assert_allclose(np.asarray(st).astype(np.float32), state.numpy(), rtol=5e-2, atol=5e-3)
+
+
+@nki.jit
+def _all_reduce(x):
+    out = nl.ndarray(x.shape, dtype=x.dtype, buffer=nl.shared_hbm)
+    ncc.all_reduce(srcs=[x], dsts=[out], replica_group=ncc.ReplicaGroup([list(range(TP))]), op=nl.add)
+    return out
+
+
+def test_collective_all_reduce_multi_rank():
+    xs = [(np.arange(2 * 128, dtype=np.float32).reshape(2, 128) + r).astype(ml_dtypes.bfloat16)
+          for r in range(TP)]
+    outs = nki.multi_rank_simulate(_all_reduce, world_size=TP, per_rank_inputs=[((x,), {}) for x in xs])
+    expected = np.sum(np.stack([x.astype(np.float32) for x in xs]), axis=0)
+    np.testing.assert_allclose(np.asarray(outs[0]).astype(np.float32), expected,
+                               rtol=2e-2, atol=1e-1)

@@ -18,9 +18,11 @@ layout:                             # per TP rank
 
 buckets:
   decode: [1, 8]
-  prefill: [512]
+  prefill: [1024, 2048, 3072]       # ridge at C3072 (T003); 512 kept only as the comparison point
   mixed:                            # decode rows + one prefill chunk, one program
-    - {batch: 8, chunk: 512}
+    - {batch: 8, chunk: 1024}
+    - {batch: 8, chunk: 2048}
+    - {batch: 8, chunk: 3072}
 
 budget:
   neuron_cores: 8

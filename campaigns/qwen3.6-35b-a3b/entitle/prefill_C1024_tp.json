@@ -1,0 +1,7132 @@
+{
+  "program": "qwen36.prefill.C1024",
+  "hw": "trn2-lnc1",
+  "context": {
+    "prefix": 0
+  },
+  "roofs": {
+    "P[bf16]": "78.60T spec",
+    "P[fp8]": "158.00T spec",
+    "P[fp32]": "20.00T spec",
+    "BW": "311G measured"
+  },
+  "floor_ideal_us": 29262.51277491961,
+  "floor_as_written_us": 46350.034770223276,
+  "floor_critical_path_us": 41444.92085730003,
+  "W_total_flops": 704612925440.0,
+  "Q_mandatory_bytes": 8616046560.0,
+  "t_collectives_us": 1558.1829999999982,
+  "warnings": [
+    "no measured all_gather latency on trn2-lnc1: collective floors are link bandwidth only"
+  ],
+  "by_kernel_us": {
+    "moe_experts_tp": 26973.01607717042,
+    "linear": 7462.979005129981,
+    "add": 4855.142893890676,
+    "rmsnorm_1p": 2158.934430868168,
+    "all_reduce": 1557.503999999998,
+    "sigmoid_mul": 1180.3328617363352,
+    "moe_router": 676.4326688102899,
+    "gdn_conv": 407.7561414790995,
+    "gdn_delta": 355.6028295819937,
+    "gdn_gated_norm": 303.47112540192904,
+    "attn_prefill": 136.74178117048348,
+    "qk_norm_rope_gated": 134.8650803858521,
+    "kv_write": 67.43254019292606,
+    "silu_mul": 50.57440514469454,
+    "embed": 26.973016077170417,
+    "argmax": 1.5969131832797427,
+    "all_gather": 0.6789999999999999,
+    "take_last": 0.0
+  },
+  "nodes": [
+    {
+      "node": "embed",
+      "kernel": "embed",
+      "t_best_us": 26.973016077170417,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8388608.0
+    },
+    {
+      "node": "l0.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l0.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l0.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l0.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l0.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l0.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l0.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l0.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l0.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l0.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l0.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l0.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l0.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l0.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l0.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l0.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l0.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l0.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l0.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l0.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l0.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l0.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l1.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l1.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l1.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l1.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l1.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l1.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l1.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l1.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l1.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l1.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l1.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l1.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l1.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l1.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l1.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l1.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l1.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l1.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l1.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l1.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l1.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l1.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l2.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l2.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l2.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l2.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l2.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l2.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l2.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l2.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l2.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l2.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l2.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l2.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l2.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l2.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l2.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l2.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l2.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l2.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l2.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l2.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l2.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l2.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l3.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l3.qgate",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l3.k_proj",
+      "kernel": "linear",
+      "t_best_us": 18.543948553054665,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5767168.0
+    },
+    {
+      "node": "l3.v_proj",
+      "kernel": "linear",
+      "t_best_us": 18.543948553054665,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5767168.0
+    },
+    {
+      "node": "l3.qkn",
+      "kernel": "qk_norm_rope_gated",
+      "t_best_us": 13.486508038585209,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 4194304.0
+    },
+    {
+      "node": "l3.kvw",
+      "kernel": "kv_write",
+      "t_best_us": 6.743254019292604,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 2097152.0
+    },
+    {
+      "node": "l3.attn",
+      "kernel": "attn_prefill",
+      "t_best_us": 13.674178117048346,
+      "bound": "compute",
+      "W": 1074790400.0,
+      "Q": 3145728.0
+    },
+    {
+      "node": "l3.ogate",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 10.114881028938907,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145728.0
+    },
+    {
+      "node": "l3.o_proj",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l3.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l3.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l3.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l3.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l3.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l3.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l3.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l3.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l3.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l3.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l3.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l3.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l3.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l4.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l4.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l4.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l4.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l4.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l4.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l4.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l4.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l4.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l4.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l4.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l4.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l4.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l4.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l4.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l4.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l4.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l4.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l4.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l4.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l4.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l4.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l5.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l5.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l5.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l5.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l5.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l5.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l5.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l5.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l5.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l5.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l5.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l5.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l5.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l5.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l5.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l5.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l5.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l5.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l5.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l5.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l5.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l5.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l6.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l6.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l6.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l6.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l6.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l6.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l6.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l6.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l6.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l6.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l6.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l6.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l6.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l6.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l6.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l6.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l6.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l6.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l6.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l6.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l6.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l6.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l7.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l7.qgate",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l7.k_proj",
+      "kernel": "linear",
+      "t_best_us": 18.543948553054665,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5767168.0
+    },
+    {
+      "node": "l7.v_proj",
+      "kernel": "linear",
+      "t_best_us": 18.543948553054665,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5767168.0
+    },
+    {
+      "node": "l7.qkn",
+      "kernel": "qk_norm_rope_gated",
+      "t_best_us": 13.486508038585209,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 4194304.0
+    },
+    {
+      "node": "l7.kvw",
+      "kernel": "kv_write",
+      "t_best_us": 6.743254019292604,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 2097152.0
+    },
+    {
+      "node": "l7.attn",
+      "kernel": "attn_prefill",
+      "t_best_us": 13.674178117048346,
+      "bound": "compute",
+      "W": 1074790400.0,
+      "Q": 3145728.0
+    },
+    {
+      "node": "l7.ogate",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 10.114881028938907,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145728.0
+    },
+    {
+      "node": "l7.o_proj",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l7.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l7.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l7.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l7.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l7.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l7.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l7.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l7.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l7.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l7.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l7.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l7.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l7.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l8.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l8.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l8.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l8.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l8.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l8.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l8.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l8.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l8.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l8.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l8.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l8.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l8.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l8.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l8.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l8.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l8.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l8.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l8.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l8.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l8.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l8.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l9.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l9.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l9.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l9.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l9.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l9.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l9.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l9.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l9.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l9.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l9.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l9.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l9.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l9.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l9.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l9.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l9.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l9.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l9.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l9.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l9.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l9.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l10.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l10.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l10.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l10.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l10.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l10.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l10.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l10.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l10.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l10.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l10.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l10.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l10.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l10.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l10.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l10.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l10.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l10.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l10.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l10.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l10.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l10.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l11.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l11.qgate",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l11.k_proj",
+      "kernel": "linear",
+      "t_best_us": 18.543948553054665,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5767168.0
+    },
+    {
+      "node": "l11.v_proj",
+      "kernel": "linear",
+      "t_best_us": 18.543948553054665,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5767168.0
+    },
+    {
+      "node": "l11.qkn",
+      "kernel": "qk_norm_rope_gated",
+      "t_best_us": 13.486508038585209,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 4194304.0
+    },
+    {
+      "node": "l11.kvw",
+      "kernel": "kv_write",
+      "t_best_us": 6.743254019292604,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 2097152.0
+    },
+    {
+      "node": "l11.attn",
+      "kernel": "attn_prefill",
+      "t_best_us": 13.674178117048346,
+      "bound": "compute",
+      "W": 1074790400.0,
+      "Q": 3145728.0
+    },
+    {
+      "node": "l11.ogate",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 10.114881028938907,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145728.0
+    },
+    {
+      "node": "l11.o_proj",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l11.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l11.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l11.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l11.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l11.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l11.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l11.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l11.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l11.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l11.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l11.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l11.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l11.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l12.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l12.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l12.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l12.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l12.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l12.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l12.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l12.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l12.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l12.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l12.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l12.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l12.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l12.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l12.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l12.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l12.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l12.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l12.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l12.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l12.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l12.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l13.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l13.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l13.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l13.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l13.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l13.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l13.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l13.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l13.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l13.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l13.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l13.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l13.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l13.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l13.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l13.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l13.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l13.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l13.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l13.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l13.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l13.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l14.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l14.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l14.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l14.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l14.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l14.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l14.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l14.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l14.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l14.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l14.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l14.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l14.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l14.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l14.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l14.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l14.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l14.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l14.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l14.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l14.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l14.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l15.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l15.qgate",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l15.k_proj",
+      "kernel": "linear",
+      "t_best_us": 18.543948553054665,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5767168.0
+    },
+    {
+      "node": "l15.v_proj",
+      "kernel": "linear",
+      "t_best_us": 18.543948553054665,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5767168.0
+    },
+    {
+      "node": "l15.qkn",
+      "kernel": "qk_norm_rope_gated",
+      "t_best_us": 13.486508038585209,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 4194304.0
+    },
+    {
+      "node": "l15.kvw",
+      "kernel": "kv_write",
+      "t_best_us": 6.743254019292604,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 2097152.0
+    },
+    {
+      "node": "l15.attn",
+      "kernel": "attn_prefill",
+      "t_best_us": 13.674178117048346,
+      "bound": "compute",
+      "W": 1074790400.0,
+      "Q": 3145728.0
+    },
+    {
+      "node": "l15.ogate",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 10.114881028938907,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145728.0
+    },
+    {
+      "node": "l15.o_proj",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l15.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l15.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l15.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l15.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l15.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l15.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l15.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l15.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l15.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l15.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l15.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l15.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l15.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l16.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l16.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l16.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l16.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l16.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l16.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l16.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l16.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l16.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l16.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l16.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l16.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l16.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l16.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l16.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l16.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l16.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l16.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l16.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l16.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l16.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l16.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l17.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l17.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l17.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l17.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l17.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l17.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l17.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l17.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l17.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l17.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l17.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l17.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l17.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l17.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l17.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l17.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l17.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l17.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l17.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l17.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l17.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l17.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l18.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l18.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l18.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l18.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l18.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l18.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l18.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l18.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l18.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l18.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l18.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l18.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l18.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l18.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l18.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l18.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l18.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l18.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l18.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l18.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l18.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l18.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l19.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l19.qgate",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l19.k_proj",
+      "kernel": "linear",
+      "t_best_us": 18.543948553054665,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5767168.0
+    },
+    {
+      "node": "l19.v_proj",
+      "kernel": "linear",
+      "t_best_us": 18.543948553054665,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5767168.0
+    },
+    {
+      "node": "l19.qkn",
+      "kernel": "qk_norm_rope_gated",
+      "t_best_us": 13.486508038585209,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 4194304.0
+    },
+    {
+      "node": "l19.kvw",
+      "kernel": "kv_write",
+      "t_best_us": 6.743254019292604,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 2097152.0
+    },
+    {
+      "node": "l19.attn",
+      "kernel": "attn_prefill",
+      "t_best_us": 13.674178117048346,
+      "bound": "compute",
+      "W": 1074790400.0,
+      "Q": 3145728.0
+    },
+    {
+      "node": "l19.ogate",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 10.114881028938907,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145728.0
+    },
+    {
+      "node": "l19.o_proj",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l19.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l19.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l19.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l19.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l19.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l19.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l19.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l19.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l19.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l19.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l19.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l19.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l19.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l20.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l20.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l20.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l20.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l20.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l20.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l20.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l20.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l20.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l20.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l20.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l20.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l20.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l20.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l20.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l20.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l20.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l20.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l20.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l20.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l20.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l20.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l21.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l21.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l21.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l21.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l21.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l21.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l21.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l21.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l21.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l21.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l21.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l21.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l21.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l21.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l21.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l21.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l21.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l21.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l21.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l21.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l21.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l21.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l22.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l22.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l22.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l22.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l22.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l22.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l22.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l22.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l22.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l22.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l22.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l22.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l22.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l22.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l22.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l22.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l22.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l22.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l22.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l22.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l22.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l22.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l23.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l23.qgate",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l23.k_proj",
+      "kernel": "linear",
+      "t_best_us": 18.543948553054665,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5767168.0
+    },
+    {
+      "node": "l23.v_proj",
+      "kernel": "linear",
+      "t_best_us": 18.543948553054665,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5767168.0
+    },
+    {
+      "node": "l23.qkn",
+      "kernel": "qk_norm_rope_gated",
+      "t_best_us": 13.486508038585209,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 4194304.0
+    },
+    {
+      "node": "l23.kvw",
+      "kernel": "kv_write",
+      "t_best_us": 6.743254019292604,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 2097152.0
+    },
+    {
+      "node": "l23.attn",
+      "kernel": "attn_prefill",
+      "t_best_us": 13.674178117048346,
+      "bound": "compute",
+      "W": 1074790400.0,
+      "Q": 3145728.0
+    },
+    {
+      "node": "l23.ogate",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 10.114881028938907,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145728.0
+    },
+    {
+      "node": "l23.o_proj",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l23.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l23.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l23.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l23.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l23.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l23.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l23.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l23.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l23.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l23.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l23.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l23.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l23.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l24.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l24.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l24.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l24.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l24.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l24.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l24.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l24.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l24.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l24.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l24.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l24.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l24.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l24.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l24.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l24.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l24.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l24.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l24.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l24.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l24.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l24.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l25.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l25.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l25.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l25.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l25.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l25.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l25.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l25.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l25.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l25.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l25.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l25.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l25.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l25.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l25.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l25.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l25.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l25.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l25.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l25.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l25.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l25.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l26.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l26.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l26.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l26.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l26.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l26.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l26.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l26.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l26.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l26.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l26.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l26.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l26.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l26.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l26.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l26.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l26.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l26.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l26.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l26.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l26.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l26.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l27.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l27.qgate",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l27.k_proj",
+      "kernel": "linear",
+      "t_best_us": 18.543948553054665,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5767168.0
+    },
+    {
+      "node": "l27.v_proj",
+      "kernel": "linear",
+      "t_best_us": 18.543948553054665,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5767168.0
+    },
+    {
+      "node": "l27.qkn",
+      "kernel": "qk_norm_rope_gated",
+      "t_best_us": 13.486508038585209,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 4194304.0
+    },
+    {
+      "node": "l27.kvw",
+      "kernel": "kv_write",
+      "t_best_us": 6.743254019292604,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 2097152.0
+    },
+    {
+      "node": "l27.attn",
+      "kernel": "attn_prefill",
+      "t_best_us": 13.674178117048346,
+      "bound": "compute",
+      "W": 1074790400.0,
+      "Q": 3145728.0
+    },
+    {
+      "node": "l27.ogate",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 10.114881028938907,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145728.0
+    },
+    {
+      "node": "l27.o_proj",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l27.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l27.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l27.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l27.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l27.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l27.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l27.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l27.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l27.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l27.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l27.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l27.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l27.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l28.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l28.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l28.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l28.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l28.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l28.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l28.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l28.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l28.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l28.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l28.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l28.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l28.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l28.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l28.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l28.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l28.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l28.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l28.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l28.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l28.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l28.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l29.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l29.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l29.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l29.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l29.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l29.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l29.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l29.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l29.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l29.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l29.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l29.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l29.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l29.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l29.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l29.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l29.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l29.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l29.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l29.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l29.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l29.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l30.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l30.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l30.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l30.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l30.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l30.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l30.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l30.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l30.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l30.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l30.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l30.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l30.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l30.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l30.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l30.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l30.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l30.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l30.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l30.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l30.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l30.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l31.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l31.qgate",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l31.k_proj",
+      "kernel": "linear",
+      "t_best_us": 18.543948553054665,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5767168.0
+    },
+    {
+      "node": "l31.v_proj",
+      "kernel": "linear",
+      "t_best_us": 18.543948553054665,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5767168.0
+    },
+    {
+      "node": "l31.qkn",
+      "kernel": "qk_norm_rope_gated",
+      "t_best_us": 13.486508038585209,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 4194304.0
+    },
+    {
+      "node": "l31.kvw",
+      "kernel": "kv_write",
+      "t_best_us": 6.743254019292604,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 2097152.0
+    },
+    {
+      "node": "l31.attn",
+      "kernel": "attn_prefill",
+      "t_best_us": 13.674178117048346,
+      "bound": "compute",
+      "W": 1074790400.0,
+      "Q": 3145728.0
+    },
+    {
+      "node": "l31.ogate",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 10.114881028938907,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145728.0
+    },
+    {
+      "node": "l31.o_proj",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l31.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l31.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l31.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l31.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l31.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l31.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l31.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l31.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l31.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l31.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l31.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l31.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l31.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l32.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l32.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l32.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l32.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l32.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l32.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l32.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l32.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l32.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l32.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l32.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l32.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l32.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l32.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l32.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l32.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l32.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l32.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l32.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l32.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l32.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l32.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l33.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l33.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l33.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l33.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l33.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l33.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l33.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l33.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l33.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l33.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l33.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l33.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l33.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l33.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l33.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l33.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l33.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l33.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l33.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l33.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l33.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l33.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l34.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l34.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l34.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l34.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l34.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l34.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l34.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l34.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l34.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l34.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l34.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l34.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l34.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l34.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l34.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l34.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l34.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l34.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l34.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l34.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l34.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l34.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l35.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l35.qgate",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l35.k_proj",
+      "kernel": "linear",
+      "t_best_us": 18.543948553054665,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5767168.0
+    },
+    {
+      "node": "l35.v_proj",
+      "kernel": "linear",
+      "t_best_us": 18.543948553054665,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5767168.0
+    },
+    {
+      "node": "l35.qkn",
+      "kernel": "qk_norm_rope_gated",
+      "t_best_us": 13.486508038585209,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 4194304.0
+    },
+    {
+      "node": "l35.kvw",
+      "kernel": "kv_write",
+      "t_best_us": 6.743254019292604,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 2097152.0
+    },
+    {
+      "node": "l35.attn",
+      "kernel": "attn_prefill",
+      "t_best_us": 13.674178117048346,
+      "bound": "compute",
+      "W": 1074790400.0,
+      "Q": 3145728.0
+    },
+    {
+      "node": "l35.ogate",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 10.114881028938907,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145728.0
+    },
+    {
+      "node": "l35.o_proj",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l35.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l35.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l35.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l35.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l35.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l35.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l35.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l35.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l35.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l35.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l35.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l35.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l35.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l36.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l36.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l36.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l36.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l36.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l36.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l36.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l36.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l36.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l36.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l36.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l36.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l36.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l36.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l36.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l36.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l36.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l36.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l36.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l36.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l36.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l36.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l37.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l37.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l37.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l37.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l37.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l37.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l37.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l37.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l37.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l37.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l37.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l37.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l37.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l37.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l37.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l37.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l37.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l37.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l37.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l37.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l37.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l37.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l38.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l38.qkv",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l38.z",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l38.b",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l38.a",
+      "kernel": "linear",
+      "t_best_us": 13.565530546623794,
+      "bound": "memory",
+      "W": 16777216.0,
+      "Q": 4218880.0
+    },
+    {
+      "node": "l38.conv",
+      "kernel": "gdn_conv",
+      "t_best_us": 13.591871382636656,
+      "bound": "memory",
+      "W": 8388608.0,
+      "Q": 4227072.0
+    },
+    {
+      "node": "l38.delta",
+      "kernel": "gdn_delta",
+      "t_best_us": 11.853427652733119,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 3686416.0
+    },
+    {
+      "node": "l38.gnorm",
+      "kernel": "gdn_gated_norm",
+      "t_best_us": 10.115704180064307,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145984.0
+    },
+    {
+      "node": "l38.out",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l38.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l38.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l38.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l38.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l38.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l38.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l38.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l38.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l38.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l38.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l38.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l38.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l38.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l39.ln1",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l39.qgate",
+      "kernel": "linear",
+      "t_best_us": 54.64334982188295,
+      "bound": "compute",
+      "W": 4294967296.0,
+      "Q": 10485760.0
+    },
+    {
+      "node": "l39.k_proj",
+      "kernel": "linear",
+      "t_best_us": 18.543948553054665,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5767168.0
+    },
+    {
+      "node": "l39.v_proj",
+      "kernel": "linear",
+      "t_best_us": 18.543948553054665,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5767168.0
+    },
+    {
+      "node": "l39.qkn",
+      "kernel": "qk_norm_rope_gated",
+      "t_best_us": 13.486508038585209,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 4194304.0
+    },
+    {
+      "node": "l39.kvw",
+      "kernel": "kv_write",
+      "t_best_us": 6.743254019292604,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 2097152.0
+    },
+    {
+      "node": "l39.attn",
+      "kernel": "attn_prefill",
+      "t_best_us": 13.674178117048346,
+      "bound": "compute",
+      "W": 1074790400.0,
+      "Q": 3145728.0
+    },
+    {
+      "node": "l39.ogate",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 10.114881028938907,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 3145728.0
+    },
+    {
+      "node": "l39.o_proj",
+      "kernel": "linear",
+      "t_best_us": 27.321674910941475,
+      "bound": "compute",
+      "W": 2147483648.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l39.ar_attn",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l39.res1",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l39.ln2",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 26.98618649517685,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8392704.0
+    },
+    {
+      "node": "l39.router",
+      "kernel": "moe_router",
+      "t_best_us": 16.910816720257237,
+      "bound": "memory",
+      "W": 1073741824.0,
+      "Q": 5259264.0
+    },
+    {
+      "node": "l39.experts",
+      "kernel": "moe_experts_tp",
+      "t_best_us": 674.3254019292605,
+      "bound": "memory",
+      "W": 6442450944.0,
+      "Q": 209715200.0
+    },
+    {
+      "node": "l39.shared_gu",
+      "kernel": "linear",
+      "t_best_us": 16.015228295819938,
+      "bound": "memory",
+      "W": 536870912.0,
+      "Q": 4980736.0
+    },
+    {
+      "node": "l39.shared_act",
+      "kernel": "silu_mul",
+      "t_best_us": 1.2643601286173634,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 393216.0
+    },
+    {
+      "node": "l39.shared_down",
+      "kernel": "linear",
+      "t_best_us": 14.750868167202572,
+      "bound": "memory",
+      "W": 268435456.0,
+      "Q": 4587520.0
+    },
+    {
+      "node": "l39.shared_gate",
+      "kernel": "linear",
+      "t_best_us": 13.506263665594854,
+      "bound": "memory",
+      "W": 4194304.0,
+      "Q": 4200448.0
+    },
+    {
+      "node": "l39.shared_scale",
+      "kernel": "sigmoid_mul",
+      "t_best_us": 26.979601286173633,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 8390656.0
+    },
+    {
+      "node": "l39.moe_sum",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "l39.ar_moe",
+      "kernel": "all_reduce",
+      "t_best_us": 19.468799999999998,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 7340032.0
+    },
+    {
+      "node": "l39.res2",
+      "kernel": "add",
+      "t_best_us": 40.45952411575563,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12582912.0
+    },
+    {
+      "node": "take_last",
+      "kernel": "take_last",
+      "t_best_us": 0.0,
+      "bound": "compute",
+      "W": 0.0,
+      "Q": 0
+    },
+    {
+      "node": "final_norm",
+      "kernel": "rmsnorm_1p",
+      "t_best_us": 0.039511254019292605,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 12288.0
+    },
+    {
+      "node": "lm_head",
+      "kernel": "linear",
+      "t_best_us": 409.02255948553056,
+      "bound": "memory",
+      "W": 127139840.0,
+      "Q": 127206016.0
+    },
+    {
+      "node": "lm_gather",
+      "kernel": "all_gather",
+      "t_best_us": 0.6789999999999999,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 434560.0
+    },
+    {
+      "node": "sample",
+      "kernel": "argmax",
+      "t_best_us": 1.5969131832797427,
+      "bound": "memory",
+      "W": 0.0,
+      "Q": 496640.0
+    }
+  ]
+}

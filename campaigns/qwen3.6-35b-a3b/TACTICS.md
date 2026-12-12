@@ -8,3 +8,17 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - entitlement: usmith entitle --hardware trn2-lnc1 --tp 8 --moe-layout {tp,ep}; entitl*/decode_B{1,8}_*.json, prefill_C512_*.json
 - lesson: TP chosen (campaign.yaml moe_layout: tp). Floors TP vs EP: B1 3247.6 vs 3251.1 us; B8 9395.3 vs 9423.9 us; C512 28763.3 vs 30598.3 us. Expert weight bytes are equal (n*k slices of 1/8 width equals whole experts), both layouts take one all-reduce per layer, and EP adds two all-to-alls per layer (1.8 ms at C512) plus an unpriced all-to-all latency (~0.6 ms at B1). Execution risk not priced by the floor: TP's expert GEMM is 64 columns wide, so keep EP as the fallback if a 1-layer device profile shows the TE under-filling.
 - evidence: `campaigns/qwen3.6-35b-a3b/entitle/decode_B1_tp.txt`, `campaigns/qwen3.6-35b-a3b/entitle/decode_B1_ep.txt`, `campaigns/qwen3.6-35b-a3b/entitle/decode_B8_tp.txt`, `campaigns/qwen3.6-35b-a3b/entitle/decode_B8_ep.txt`, `campaigns/qwen3.6-35b-a3b/entitle/prefill_C512_tp.txt`, `campaigns/qwen3.6-35b-a3b/entitle/prefill_C512_ep.txt`
+
+## T002 [deployment] TP expert slices must be exported contiguously (DMA row-size condition on T001) -- **kept**
+- when: 2026-12-12T15:58:34+00:00
+- copy-probe bandwidth at short vs long rows (GB/s), campaign T032: 108.0 -> 234.0 (+116.7%)
+- entitlement: T001 floors assume 311 GB/s; T032 probe: 108 GB/s at 768 B rows, 234 GB/s at 16 KB rows
+- lesson: Qualifies T001. At TP8 an expert slice is 64 intermediate columns wide: in checkpoint layout gate/up stream as 128 B rows and down as a 64-column band, so expert reads could run at about half the 311 GB/s the floor assumes. TP stays the choice only if usmith export writes each rank's gate, up and down slice for every expert as one contiguous block per expert, in the >=16 KB row regime. That is now a requirement of the export step. If export cannot guarantee it, EP8's whole 2 MB expert blocks plus the all-to-all is likely cheaper than the DMA penalty.
+- evidence: `campaigns/qwen3.6-35b-a3b/entitle/decode_B1_tp.json`
+
+## T003 [deployment] Prefill chunk bucket: 512 -> 1024/2048/3072 (weight stream amortization) -- **kept**
+- when: 2026-12-12T15:58:34+00:00
+- prefill floor per token (us), TP8: 56.2 -> 10.2 (-81.9%)
+- entitlement: usmith entitle prefill at C=512..4096: W/Q 41, 82, 166, 251, 339 FLOP/B against a bf16 ridge of 253
+- lesson: Chunk floor: C512 28.76 ms (56.2 us/token), C1024 29.26 (28.6), C2048 30.26 (14.8), C3072 31.26 (10.2), C4096 41.80 (10.2, now compute-bound at W/P=37.5 ms). W/Q reaches the 253 FLOP/B ridge at C3072. Buckets chosen: 1024, 2048, 3072. Mixed-step B=8 floors (the gap a running stream sees while a prompt is chunked in): C1024 38.66 ms, C2048 39.66 ms, C3072 40.65 ms vs 38.16 ms at C512; the extra chunk is almost free on the floor, so take the throughput.
+- evidence: `campaigns/qwen3.6-35b-a3b/entitle/prefill_C1024_tp.json`, `campaigns/qwen3.6-35b-a3b/entitle/prefill_C2048_tp.json`, `campaigns/qwen3.6-35b-a3b/entitle/prefill_C3072_tp.json`, `campaigns/qwen3.6-35b-a3b/entitle/prefill_C4096_tp.json`, `campaigns/qwen3.6-35b-a3b/entitle/mixed_B8_C1024_tp.json`, `campaigns/qwen3.6-35b-a3b/entitle/mixed_B8_C2048_tp.json`, `campaigns/qwen3.6-35b-a3b/entitle/mixed_B8_C3072_tp.json`
