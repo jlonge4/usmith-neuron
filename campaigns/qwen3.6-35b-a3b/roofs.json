@@ -1,0 +1,8 @@
+{
+  "hardware": "trn2-lnc1",
+  "hbm_bw": 311000000000.0,
+  "note": "scripts/probe/hbm_roof.py copy kernel, 512 MiB HBM->HBM per core, all 8 NeuronCores at once (nrt_time_tp tp=8), median 3.447 ms over 20 runs, trn2.3xlarge, 2026-12-11: 311 GB/s per core, 2.49 TB/s for the chip, counting read + write bytes. One core alone measures 622 GB/s (1.724 ms) and two cores of an HBM pair 320 GB/s each (3.358 ms), so a core's bandwidth halves when its pair neighbor is busy; TP8 decode keeps every core busy. Replaces 648 GB/s (one core, neighbor idle, 2026-12-09). Added 2026-12-12: all_reduce latency 8 us from methodology/DEVICE.md (8-rank all-reduce of 8 KB, 8-11 us, 4-layer TP8 decode profile, 2026-12-11).",
+  "collective_latency": {
+    "all_reduce": 8e-06
+  }
+}

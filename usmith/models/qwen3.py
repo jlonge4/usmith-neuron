@@ -85,6 +85,7 @@ class Layout:
     max_pages_per_seq: int = 64
     dtype: str = "bf16"
     kv_dtype: str = "bf16"
+    moe_layout: str = "tp"  # MoE models: "tp" (every expert split) or "ep" (whole experts per rank)
 
     @property
     def num_slots(self) -> int:

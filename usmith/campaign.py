@@ -32,14 +32,17 @@ class Campaign:
         return list(self.cfg["buckets"]["prefill"])
 
 
-def load(path: str | Path, hardware: str | None = None, tp: int | None = None) -> Campaign:
-    """``hardware`` and ``tp`` override campaign.yaml for analysis on another target (for example the
-    trn2 host a Phase 0 runs on). Roofs from the campaign's roofs file apply only when the file names
-    that hardware (``Hardware.with_overrides``)."""
+def load(path: str | Path, hardware: str | None = None, tp: int | None = None,
+         moe_layout: str | None = None) -> Campaign:
+    """``hardware``, ``tp`` and ``moe_layout`` override campaign.yaml for analysis on another
+    target (for example the trn2 host a Phase 0 runs on). Roofs from the campaign's roofs file
+    apply only when the file names that hardware (``Hardware.with_overrides``)."""
     p = Path(path)
     cfg = yaml.safe_load((p / "campaign.yaml").read_text())
     hw = get_hardware(hardware or cfg["hardware"], p / cfg.get("roofs", "roofs.json"))
     lay = Layout(**cfg["layout"])
     if tp:
         lay = replace(lay, tp=tp)
+    if moe_layout:
+        lay = replace(lay, moe_layout=moe_layout)
     return Campaign(p, cfg, hw, lay)
