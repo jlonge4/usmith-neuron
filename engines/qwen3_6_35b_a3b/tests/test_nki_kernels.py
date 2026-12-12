@@ -180,3 +180,49 @@ def test_collective_all_reduce_multi_rank():
     expected = np.sum(np.stack([x.astype(np.float32) for x in xs]), axis=0)
     np.testing.assert_allclose(np.asarray(outs[0]).astype(np.float32), expected,
                                rtol=2e-2, atol=1e-1)
+
+
+# ------------------------------------------------------------------ attention core
+# nkilib's attention_tkg needs q/k pre-loaded in SBUF for its block-KV path, so it cannot be
+# called standalone from HBM. attention_cte takes dense K/V (prior + active) and accepts
+# seqlen_q=1, which covers both the chunk and a decode row at real TP8 shapes.
+def _attn_ref(q, k_prior, v_prior, k_active, v_active, scale):
+    K = torch.cat([k_prior[0], k_active[0]], dim=0)
+    V = torch.cat([v_prior[0], v_active[0]], dim=0)
+    n_q, n_prior = q.shape[1], k_prior.shape[1]
+    key_pos = torch.arange(K.shape[0])
+    query_pos = n_prior + torch.arange(n_q)
+    mask = key_pos[None, :] <= query_pos[:, None]
+    sc = torch.einsum("hqd,kd->hqk", q, K) * scale
+    p = torch.softmax(sc.masked_fill(~mask[None], float("-inf")).float(), -1)
+    return torch.einsum("hqk,kd->hqd", p, V)
+
+
+def test_attention_prefill_with_prefix():
+    from nkilib.core.attention.attention_cte import attention_cte
+
+    torch.manual_seed(7)
+    h, s, d, prior = 2, 128, 256, 128
+    q = torch.randn(h, s, d) * 0.1
+    kp, vp = torch.randn(1, prior, d) * 0.1, torch.randn(1, prior, d) * 0.1
+    ka, va = torch.randn(1, s, d) * 0.1, torch.randn(1, s, d) * 0.1
+    ref = _attn_ref(q, kp, vp, ka, va, d ** -0.5)
+    out = nki.simulate(attention_cte)(
+        q=bf(q), k=bf(ka), v=bf(va), scale=d ** -0.5, causal_mask=True, tp_k=True,
+        k_prior=bf(kp), v_prior=bf(vp), prior_used_len=np.array([prior], np.int32))
+    np.testing.assert_allclose(np.asarray(out).astype(np.float32), ref.numpy(), **TOL)
+
+
+def test_attention_decode_row_with_prefix():
+    from nkilib.core.attention.attention_cte import attention_cte
+
+    torch.manual_seed(8)
+    h, d, prior = 2, 256, 128
+    q = torch.randn(h, 1, d) * 0.1
+    kp, vp = torch.randn(1, prior, d) * 0.1, torch.randn(1, prior, d) * 0.1
+    ka, va = torch.randn(1, 1, d) * 0.1, torch.randn(1, 1, d) * 0.1
+    ref = _attn_ref(q, kp, vp, ka, va, d ** -0.5)
+    out = nki.simulate(attention_cte)(
+        q=bf(q), k=bf(ka), v=bf(va), scale=d ** -0.5, causal_mask=True, tp_k=True,
+        k_prior=bf(kp), v_prior=bf(vp), prior_used_len=np.array([prior], np.int32))
+    np.testing.assert_allclose(np.asarray(out).astype(np.float32), ref.numpy(), **TOL)

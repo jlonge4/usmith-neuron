@@ -78,10 +78,19 @@ Validated at real TP8 per-rank shapes against the NumPy/torch goldens:
 | GDN chunk prefill (chunked delta rule) | `nkilib.experimental.gdn.gdn_cte` | S=128 carried state: out 3.5e-4 vs mean 3.3e-3; state 2.9e-3 vs mean 4.1e-2 |
 | depthwise conv decode | `nkilib.experimental.gdn.gdn_conv1d_decode` | out 2.0e-4 vs scale 4.2e-2 |
 | depthwise conv chunk | `nkilib.experimental.gdn.gdn_conv1d_prefill` (3-token carried state prepended) | out 3.6e-4 vs scale 7.5e-2 |
+| attention core, prefill | `nkilib.core.attention.attention_cte` (dense prior + active K/V, causal) | C=128 + 128 prior, 2 q / 1 kv head, d=256: max 1.1e-3 vs scale 2.7e-1 |
+| attention core, decode row | same kernel with `seqlen_q=1` + `k_prior`/`prior_used_len` | 8.3e-5 vs scale 3.0e-2 |
+| all-reduce | `nki.collectives.all_reduce` in `multi_rank_simulate` | world=8, bf16 sum within bf16 rounding |
 
-Remaining: full-attention qk-norm/partial-rope + paged KV + core attention,
-MoE router/experts, collectives in `multi_rank_simulate`, then the fused
-mixed programs, CPU compile, HBM-pair lint, `pyref`, and the device checklist.
+`attention_tkg`'s block-KV path requires q/k pre-loaded in SBUF, so it cannot
+be called standalone from HBM. `attention_cte` with prefix caching covers both
+the chunk and a decode row, so v0 uses it for both (one call per decode row
+until a batched TKG path exists).
+
+Remaining: the qk norm + partial-rope prep kernel (attention_cte takes
+already-normed/rope'd q/k), the paged-cache gather that feeds attention_cte,
+MoE router/experts (moe_tkg simulation running), then the fused mixed programs,
+CPU compile, HBM-pair lint, `pyref`, and the device checklist.
 
 ## Questions for the human
 
