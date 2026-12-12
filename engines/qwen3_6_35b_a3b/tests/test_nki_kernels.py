@@ -39,7 +39,9 @@ TOL = dict(rtol=3e-2, atol=2e-3)
 
 
 def bf(t):
-    return np.asarray(t.detach().float().numpy()).astype(ml_dtypes.bfloat16)
+    if hasattr(t, "detach"):
+        t = t.detach().float().numpy()
+    return np.asarray(t, dtype=np.float32).astype(ml_dtypes.bfloat16)
 
 
 def layer_weights(seed=0):
@@ -340,3 +342,50 @@ def test_collective_all_gather_multi_rank():
     outs = nki.multi_rank_simulate(_all_gather, world_size=TP, per_rank_inputs=[((x,), {}) for x in xs])
     expected = np.concatenate([x.astype(np.float32) for x in xs], axis=0)
     np.testing.assert_allclose(np.asarray(outs[0]).astype(np.float32), expected, rtol=2e-2, atol=1e-1)
+
+
+# ------------------------------------------------------------------ paged KV write
+def test_paged_kv_write():
+    from engines.qwen3_6_35b_a3b.kernels.kv_write import kv_write
+
+    torch.manual_seed(11)
+    slots_n, d, rows = 512, 256, 256
+    kc, vc = torch.randn(slots_n, d) * 0.1, torch.randn(slots_n, d) * 0.1
+    kn, vn = torch.randn(rows, d) * 0.1, torch.randn(rows, d) * 0.1
+    slots = torch.randperm(slots_n)[:rows].to(torch.int32)
+    refk, refv = kc.clone(), vc.clone()
+    refk[slots.long()] = kn
+    refv[slots.long()] = vn
+    ok, ov = nki.simulate(kv_write)(k_new=bf(kn), v_new=bf(vn), slots=slots.numpy(),
+                                    k_cache=bf(kc), v_cache=bf(vc))
+    np.testing.assert_allclose(np.asarray(ok).astype(np.float32), refk.numpy(), rtol=2e-2, atol=2e-3)
+    np.testing.assert_allclose(np.asarray(ov).astype(np.float32), refv.numpy(), rtol=2e-2, atol=2e-3)
+
+
+# ------------------------------------------------------------------ MoE router
+def test_router_topk():
+    """Softmax over 256 experts, top-8, renormalized (norm_topk_prob)."""
+    from nkilib.core.router_topk.router_topk import router_topk
+    from nkilib.core.utils.common_types import RouterActFnType
+
+    rng = np.random.default_rng(12)
+    t, h, e, k = 8, D, 256, 8
+    x = (rng.standard_normal((t, h)) * 0.02).astype(np.float32)
+    w = (rng.standard_normal((h, e)) * 0.02).astype(np.float32)
+    logits = x @ w
+    p = np.exp(logits - logits.max(1, keepdims=True))
+    p /= p.sum(1, keepdims=True)
+    idx = np.argsort(-p, 1)[:, :k]
+    val = np.take_along_axis(p, idx, 1)
+    val = val / val.sum(1, keepdims=True)
+    aff = np.zeros((t, e), np.float32)
+    for i in range(t):
+        aff[i, idx[i]] = val[i]
+    r_logits, r_idx, r_aff = nki.simulate(router_topk)(
+        x=bf(x), w=bf(w), w_bias=np.zeros((1, e), np.float32),
+        router_logits=np.zeros((t, e), np.float32), expert_affinities=np.zeros((t, e), np.float32),
+        expert_index=np.zeros((t, k), np.int32), act_fn=RouterActFnType.SOFTMAX, k=k,
+        x_hbm_layout=1, x_sb_layout=0, router_pre_norm=True, norm_topk_prob=True)
+    assert np.array_equal(np.asarray(r_idx), idx)
+    np.testing.assert_allclose(np.asarray(r_aff).astype(np.float32), aff, rtol=5e-2, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(r_logits).astype(np.float32), logits, rtol=5e-2, atol=1e-4)

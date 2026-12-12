@@ -83,6 +83,8 @@ Validated at real TP8 per-rank shapes against the NumPy/torch goldens:
 | qk norm + partial rotary | own `engines/qwen3_6_35b_a3b/kernels/qk_norm_rope.py` | fp32 exact (5.5e-7); bf16 5.4e-2 on a scale of 9.5 (0.6%) |
 | MoE selective experts (TP) | `nkilib.core.moe.moe_tkg.moe_tkg` | T=8, 256 experts x 64 columns, top-8: passes bf16 tolerance (T=2 max 6.5e-7) |
 | paged-cache gather | `nkilib.experimental.misc.gather` | 256 rows from a 512-slot paged cache |
+| paged KV write | own `engines/qwen3_6_35b_a3b/kernels/kv_write.py` (indirect DMA store) | 256 rows into a 512-slot cache; 1.0e-3 vs scale 4.6e-1 |
+| MoE router | `nkilib.core.router_topk.router_topk` | top-8 indices exact, renormalized affinities match, logits 1.5e-4 |
 | all-reduce | `nki.collectives.all_reduce` in `multi_rank_simulate` | world=8, bf16 sum within bf16 rounding |
 | all-gather | `nki.collectives.all_gather` in `multi_rank_simulate` | HBM supports collective_dim=0 only: shard is `[vocab/tp, tokens]`, gathered to `[vocab, tokens]` |
 
@@ -91,10 +93,10 @@ be called standalone from HBM. `attention_cte` with prefix caching covers both
 the chunk and a decode row, so v0 uses it for both (one call per decode row
 until a batched TKG path exists).
 
-Remaining in step 2: the KV write/scatter into the paged cache (NKI has no
-indirect store primitive, so the candidates are `misc.scatter_add` onto a
-zeroed target or a custom kernel). Then step 3 (fused mixed programs), CPU
-compile, HBM-pair lint, `pyref`, and the device checklist.
+Step 2 is complete: 15 NKI tests pass at real TP8 per-rank shapes, plus the
+8 goldens. Next is step 3 (one fused mixed program per layer type, simulated at
+1 and 2 layers), then CPU compile, HBM-pair lint, `pyref`, and the device
+checklist.
 
 ## Questions for the human
 
