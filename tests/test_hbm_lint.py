@@ -51,8 +51,9 @@ def test_engine_kernels_pass_the_lint():
     assert found == [], "\n".join(found)
 
 
-def test_lowerer_outputs_are_not_shared_pair_buffers():
-    # The generated step allocates per-rank outputs; a shared pair buffer would
-    # be a race, so the lowering must use private HBM (or the lint must flag it).
+def test_lowerer_entry_arguments_are_annotated():
+    # NEFF entry arguments are ABI-required shared_hbm; the lint must only accept
+    # them with the explicit annotation. Intermediates stay private (nl.hbm).
     src = (ROOT / "usmith" / "graph" / "lower_nki.py").read_text()
-    assert "buffer=nl.shared_hbm" not in src or "hbm-lint: allowed" in src
+    assert "hbm-lint: allowed (NEFF entry argument)" in src
+    assert "buffer=nl.hbm" in src

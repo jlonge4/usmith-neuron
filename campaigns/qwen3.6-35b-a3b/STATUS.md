@@ -113,7 +113,28 @@ verifies. Its building-block kernels are all validated at real shapes (step 2).
 The remaining work is composing them into one NKI step per layer type and
 simulating 1-2 layers against the goldens.
 
-Next after that: step 4 CPU compile, step 6 `pyref`, step 7 checklist.
+## Step 4: CPU compile (partial)
+
+`engines/qwen3_6_35b_a3b/compile_cpu.py` compiles a kernel with `nki.execute`
+(neuronx-cc) on this CPU box and records wall time, peak RSS and NEFF size. The
+expected terminal error is `ImportError: nki.runtime is not available` (libnrt
+is absent); the NEFF is written first. Per-kernel results (real TP8 shapes):
+
+| kernel | wall | peak RSS | NEFF |
+|---|---|---|---|
+| qk_norm_rope (T=128) | 7.3 s | 171 MB | 35.8 KB |
+| gdn_tkg (B=8) | 5.1 s | 174 MB | 159.2 KB |
+| attention_cte (C=128 + 128 prior) | 4.3 s | 173 MB | 36.7 KB |
+| moe_tkg (T=8, 256 x 64) | 14.6 s | 605 MB | 155.9 KB |
+
+JSON records: `compile/<kernel>.json`. This pipeline's allocation report is
+empty (peak SBUF 0), so SBUF use must come from a full device-host
+`neuronx-cc` run. The 1/2-layer and 40-layer *program* builds await the fused
+step kernels (step 3); the MoE compile alone peaks at 605 MB on a ~1 GB host,
+so the full 40-layer build will need more memory (the issue allows stopping at
+2 layers and reporting peak RSS).
+
+Next: step 3 fused programs, then step 6 `pyref`, step 7 checklist.
 
 ## Questions for the human
 

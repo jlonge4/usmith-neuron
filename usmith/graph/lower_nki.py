@@ -75,7 +75,7 @@ def lower(prog: Program, kernel_map: dict, func_name: str = "step") -> str:
         f"def {func_name}({', '.join(ident(t.name) for t in params)}):",
     ]
     for t in outs:
-        L.append(f"    {ident(t.name)} = nl.ndarray({t.shape}, dtype={_NL_DTYPE[t.dtype]}, buffer=nl.hbm)")
+        L.append(f"    {ident(t.name)} = nl.ndarray({t.shape}, dtype={_NL_DTYPE[t.dtype]}, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)")
     declared = {t.name for t in params} | {t.name for t in outs}
     for n in prog.nodes:
         for w in n.writes:

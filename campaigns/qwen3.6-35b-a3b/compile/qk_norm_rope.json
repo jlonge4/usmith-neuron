@@ -1,0 +1,8 @@
+{
+  "kernel": "qk_norm_rope",
+  "result": "ImportError: nki.runtime is not available on this platform. The Neuron Runtime (libnrt) is only shipped for amd64 Linux. Compile NKI ",
+  "wall_s": 7.28,
+  "peak_rss_mb": 170.7,
+  "neff_bytes": 35772,
+  "sbuf": "not reported by nki.execute's minimal pipeline (0)"
+}

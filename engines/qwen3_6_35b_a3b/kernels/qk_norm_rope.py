@@ -25,8 +25,10 @@ def _norm_rope_tile(x_hbm, w_hbm, cos_hbm, sin_hbm, eps: float, T: int, D: int, 
     nisa.activation(red, op=nl.rsqrt, data=red, scale=1.0 / D, bias=eps)
     nisa.tensor_scalar(x, x, op0=nl.multiply, operand0=red)
 
-    w = nl.ndarray((1, D), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_w")
-    nisa.dma_copy(dst=w, src=w_hbm.reshape((1, D)))
+    # Broadcast the [D] gamma over the token partitions with a zero row stride; the
+    # compiler rejects a [T,D] x [1,D] tensor_tensor even though the simulator broadcasts it.
+    w = nl.ndarray((T, D), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_w")
+    nisa.dma_copy(dst=w, src=w_hbm.ap(pattern=[[0, T], [1, D]], offset=0))
     nisa.tensor_scalar(w, w, op0=nl.add, operand0=1.0)
     nisa.tensor_tensor(x, x, w, nl.multiply)
 
@@ -63,9 +65,9 @@ def qk_norm_rope_gated(qgate, k, q_w, k_w, cos, sin, eps: float = 1e-6):
     hkv = KC // D
     rot = cos.shape[1] * 2
 
-    q_out = nl.ndarray((T, hq * D), dtype=qgate.dtype, buffer=nl.hbm)
-    gate_out = nl.ndarray((T, hq * D), dtype=qgate.dtype, buffer=nl.hbm)
-    k_out = nl.ndarray((T, hkv * D), dtype=k.dtype, buffer=nl.hbm)
+    q_out = nl.ndarray((T, hq * D), dtype=qgate.dtype, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    gate_out = nl.ndarray((T, hq * D), dtype=qgate.dtype, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    k_out = nl.ndarray((T, hkv * D), dtype=k.dtype, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
 
     for h in nl.affine_range(hq):
         base = h * 2 * D
