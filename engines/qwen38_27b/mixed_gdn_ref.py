@@ -16,8 +16,8 @@ Layer (transformers' Qwen3_5GatedDeltaNet, the Qwen3.5 / Qwen3.8 linear-attentio
 
 Tensor parallelism (row of heads per rank): rank r owns key heads [r*Hk/tp, ...), value heads [r*Hv/tp, ...),
 the matching conv channels, z/a/b rows, A_log/dt_bias entries, and the matching columns of W_out. Each rank's
-y is a partial sum; the all-reduce of the 8 partials is the layer output. At Qwen3.8-27B TP8: 2 key heads and
-6 value heads per rank (trnrt's kernels/gdn_decode.py assumes the same split).
+y is a partial sum; the all-reduce of the 8 partials is the layer output. At TP8: Qwen3.8-27B has 2 key and 6 value heads per
+rank (the split trnrt's kernels/gdn_decode.py assumes); Qwen3.6-35B-A3B has 2 key and 4 value heads.
 
 State layouts per rank (what a kernel reads and writes in place):
     conv_state  [C_r, K - 1]       the last K-1 pre-conv qkv inputs, oldest first; C_r = 2*Hk_r*dk + Hv_r*dv
@@ -50,6 +50,7 @@ class GdnDims:
 
 
 QWEN38_27B = GdnDims()  # from Qwen/Qwen3.8-27B config.json text_config (linear_* fields)
+QWEN36_35B_A3B = GdnDims(hidden=2048, k_heads=16, v_heads=32)  # Qwen/Qwen3.6-35B-A3B: TP8 = 2 key, 4 value heads a rank
 
 
 @dataclass

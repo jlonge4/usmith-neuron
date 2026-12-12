@@ -1,6 +1,6 @@
 """The mixed-step Gated DeltaNet reference against transformers' Qwen3_5GatedDeltaNet at Qwen3.8-27B's real shapes.
 
-Ground truth is the transformers layer run on whole sequences with no cache, so nothing here trusts a cache API.
+Runs at Qwen3.8-27B and Qwen3.6-35B-A3B shapes (same layer, different head counts). Ground truth is the transformers layer run on whole sequences with no cache, so nothing here trusts a cache API.
 Each check sums the 8 TP8 rank partials (the all-reduce) and compares with the full layer at the positions the
 reference produced:
   * a prompt prefilled as two chunks, the first padded into its bucket, continuing conv and recurrent state;
@@ -16,15 +16,22 @@ pytest.importorskip("transformers.models.qwen3_5", reason="needs transformers wi
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig  # noqa: E402
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet  # noqa: E402
 
-from engines.qwen38_27b.mixed_gdn_ref import QWEN38_27B, mixed_step, shard_hf_layer, zero_states  # noqa: E402
+from engines.qwen38_27b.mixed_gdn_ref import QWEN36_35B_A3B, QWEN38_27B, mixed_step, shard_hf_layer, zero_states  # noqa: E402
 
 TP = 8
-D = QWEN38_27B
+D = QWEN38_27B  # rebound per model by the `dims` fixture
 TOL = dict(rtol=2e-4, atol=2e-5)
 
 
+@pytest.fixture(scope="module", params=[QWEN38_27B, QWEN36_35B_A3B], ids=["qwen3.8-27b", "qwen3.6-35b-a3b"])
+def dims(request):
+    global D
+    D = request.param
+    return D
+
+
 @pytest.fixture(scope="module")
-def layer():
+def layer(dims):
     torch.manual_seed(0)
     cfg = Qwen3_5TextConfig(
         hidden_size=D.hidden, linear_num_key_heads=D.k_heads, linear_num_value_heads=D.v_heads,
