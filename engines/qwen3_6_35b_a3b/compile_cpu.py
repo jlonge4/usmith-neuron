@@ -80,7 +80,26 @@ def _moe():
     ), {}
 
 
-CASES = {"qk_norm_rope": _qk_norm_rope, "gdn_tkg": _gdn, "attention_cte": _attention, "moe_tkg": _moe}
+def _gdn_mixed():
+    from engines.qwen3_6_35b_a3b.kernels.mixed_gdn import gdn_mixed_mixer
+    from nkilib.experimental.gdn.gdn_cte_utils import build_mask_pack
+    rng = np.random.default_rng(0)
+    d, hk, hv, dk, dv, bsz, chunk = 2048, 2, 4, 128, 128, 1, 128
+    cc = 2 * hk * dk + hv * dv
+    f32 = lambda *shape: rng.standard_normal(shape).astype(np.float32) * 0.02
+    return gdn_mixed_mixer, (
+        _bf(f32(chunk, cc)), _bf(f32(chunk, hv * dv)), f32(chunk, hv), f32(chunk, hv),
+        _bf(f32(bsz, cc)), _bf(f32(bsz, hv * dv)), f32(bsz, hv), f32(bsz, hv),
+        _bf(rng.standard_normal((cc, 4)) * 0.1), rng.standard_normal(hv).astype(np.float32),
+        rng.standard_normal(hv).astype(np.float32), _bf(rng.random(dv) + 0.5),
+        _bf(f32(cc, 3)), np.zeros((hv, dk, dv), np.float32),
+        _bf(f32(bsz, cc, 3)), np.zeros((bsz, hv, dk, dv), np.float32),
+        build_mask_pack().astype(np.float32), chunk, bsz, hk, hv, dk, dv,
+    ), {}
+
+
+CASES = {"qk_norm_rope": _qk_norm_rope, "gdn_tkg": _gdn, "attention_cte": _attention,
+         "moe_tkg": _moe, "gdn_mixed": _gdn_mixed}
 
 
 def main():

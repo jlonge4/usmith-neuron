@@ -29,3 +29,10 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - entitlement: Qwen3-8B T15 (issue #1): two TP ranks on one HBM pair overwrote shared_hbm intermediates; the simulator runs ranks in separate processes and cannot see it
 - lesson: usmith.graph.hbm_lint scans kernel source: nl.shared_hbm is a violation unless inside private_shared_hbm() or annotated '# hbm-lint: allowed' for a real collective. lower_nki now emits nl.hbm for per-rank step outputs; qk_norm_rope uses nl.hbm; nkilib calls must be wrapped with usmith.kernels.nki_utils.private_shared_hbm. 6 lint tests pass, and the qk-norm/rope simulator tests still pass with private buffers.
 - evidence: `tests/test_hbm_lint.py`, `usmith/graph/hbm_lint.py`
+
+## T005 [kernel] Fused mixed GDN layer: chunk conv+delta and decode conv+gdn_tkg in one NEFF -- **kept**
+- when: 2026-12-12T16:26:59+00:00
+- relative error vs the token-by-token golden (chunk / decode): 100.0 -> 0.83 (-99.2%)
+- entitlement: Not a speed measurement: correctness at real TP8 shapes (chunk 128 + 1 decode row)
+- lesson: Two traps. (1) gdn_cte requires L2-normalised q/k (norm ~1), not RMS-normalised: an RMS kernel left norm ~sqrt(128)=11, q.k left [-1,1], and the chunked inverse produced NaNs (32768) and 1e28 values. rms=False in _norm_tile fixed it. (2) NEFF entry arguments must be shared_hbm, but nested kernels run under private_shared_hbm and return private-HBM states; every returned state is copied into a shared_hbm output buffer. Result: y_chunk 0.83%, y_dec 1.3%, conv states 0.24%, recurrent states ~1.1% vs the recurrence; NEFF compiles in 7.2 s / 172 MB / 179 KB on CPU. Attention and MoE fused mixed layers still to build.
+- evidence: `engines/qwen3_6_35b_a3b/tests/test_mixed_layers.py`, `campaigns/qwen3.6-35b-a3b/compile/gdn_mixed.json`

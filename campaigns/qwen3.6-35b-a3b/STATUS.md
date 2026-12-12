@@ -110,8 +110,22 @@ nkilib calls. 6 lint tests pass.
 
 The graph-IR mixed program (`build_mixed`, B decode rows + one chunk) builds and
 verifies. Its building-block kernels are all validated at real shapes (step 2).
-The remaining work is composing them into one NKI step per layer type and
-simulating 1-2 layers against the goldens.
+
+**Gated DeltaNet mixed layer: done.** `kernels/mixed_gdn.py:gdn_mixed_mixer` runs
+the chunk through conv prefill + in-kernel L2 normalisation + `gdn_cte` + gated
+norm, and the decode rows through conv decode + `gdn_tkg`, returning both
+outputs and the carried states. At real TP8 shapes (chunk 128 + 1 decode row) it
+matches the token-by-token golden at 0.83% (chunk) / 1.3% (decode), with conv
+states at 0.24% and recurrent states at ~1.1%. It compiles to a NEFF on CPU in
+7.2 s / 172 MB / 179 KB.
+
+Two findings (T005): `gdn_cte` needs a true L2 norm on q/k (an RMS norm left
+q.k outside [-1,1] and produced NaNs/1e28 values), and NEFF entry arguments must
+be shared_hbm even though nested kernels return private-HBM states, so every
+returned state is copied into a shared output buffer.
+
+**Remaining:** attention and MoE fused mixed layers, then the 1/2-layer step
+programs.
 
 ## Step 4: CPU compile (partial)
 
