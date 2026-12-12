@@ -47,12 +47,52 @@ def test_tactics_log(tmp_path):
         tactics.add(tmp_path, direction="x", category="kernel", outcome="kept")  # kept needs numbers
     tactics.add(tmp_path, direction="fuse add+rmsnorm", category="between", outcome="kept",
                 metric="decode step us", before=7000, after=6900, entitlement="pred -15us, got -100us",
-                lesson="boundary cost dominated, not bytes")
+                lesson="boundary cost dominated, not bytes", predicted_ms=6.985, floor_ms=6.18,
+                basis="one fewer kernel boundary per layer, same bytes")
     tactics.add(tmp_path, direction="fp32 rope tables", category="kernel", outcome="dropped", lesson="no gain")
     md = (tmp_path / "TACTICS.md").read_text()
     assert "T001 [between] fuse add+rmsnorm -- **kept**" in md and "-1.4%" in md
     assert [e["id"] for e in tactics.search(tmp_path, "rmsnorm")] == [1]
     assert [e["id"] for e in tactics.search(tmp_path, outcome="dropped")] == [2]
+    assert "- predicted: 6.985 ms vs floor 6.18 ms (1.13x the floor); basis: one fewer kernel boundary" in md
+
+
+def test_kept_change_needs_prediction_or_correctness_reason(tmp_path):
+    kw = dict(direction="fused moe", outcome="kept", before=1.0, after=1.0)
+    with pytest.raises(ValueError, match="--predicted-ms, --floor-ms, --basis"):
+        tactics.add(tmp_path, category="kernel", **kw)
+    with pytest.raises(ValueError, match="--basis"):
+        tactics.add(tmp_path, category="deployment", predicted_ms=40.0, floor_ms=38.0, **kw)
+    with pytest.raises(ValueError, match="exclusive"):
+        tactics.add(tmp_path, category="kernel", predicted_ms=40.0, floor_ms=38.0, basis="b",
+                    correctness_only="lint", **kw)
+    with pytest.raises(ValueError, match="positive"):
+        tactics.add(tmp_path, category="between", predicted_ms=0.0, floor_ms=38.0, basis="b", **kw)
+    # allowed: a prediction, a correctness-only reason, any serving change, and dropped/inconclusive entries
+    tactics.add(tmp_path, category="kernel", predicted_ms=40.0, floor_ms=38.0, basis="one moe_cte call", **kw)
+    tactics.add(tmp_path, category="between", correctness_only="HBM-pair lint, no step-time change", **kw)
+    tactics.add(tmp_path, category="serving", **kw)
+    tactics.add(tmp_path, direction="tiled moe_tkg", category="kernel", outcome="dropped")
+    md = (tmp_path / "TACTICS.md").read_text()
+    assert "correctness only (no step-time change): HBM-pair lint" in md
+    rows = list(tactics.read(tmp_path))
+    assert rows[0]["predicted_over_floor"] == pytest.approx(40 / 38)
+
+
+def test_prediction_gap_warning():
+    assert tactics.prediction_warning(40.0, 38.0) is None
+    assert tactics.prediction_warning(None, 38.0) is None
+    # the T008 case: a 3072-token chunk tiled through moe_tkg re-reads the experts 24 times
+    w = tactics.prediction_warning(24 * 27.0, 37.5)
+    assert w.startswith("PREDICTION GAP") and "17.3x" in w and "re-read weights" in w
+
+
+def test_tactic_cli_prints_gap_warning(tmp_path, capsys):
+    tactics.main(["add", str(tmp_path), "--direction", "tiled moe_tkg prefill", "--category", "kernel",
+                  "--outcome", "kept", "--before", "1", "--after", "1", "--predicted-ms", "648",
+                  "--floor-ms", "37.5", "--basis", "24 tiles of 128 tokens, each streams ~all experts"])
+    out = capsys.readouterr().out
+    assert "PREDICTION GAP" in out and "17.3x" in out
 
 
 def test_gates_runner(tmp_path):

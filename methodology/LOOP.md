@@ -45,7 +45,8 @@ and this file, then continue from STATUS.
 * Propose one to three directions. Each must state:
   * the class: kernel, between, deployment or serving;
   * the mechanism (which cause it removes);
-  * a **predicted** new step time computed from W/Q and the attribution;
+  * a **predicted** new step time computed from W/Q and the attribution, for the code as it will be
+    called (a library kernel tiled into N calls moves N times its per-call bytes);
   * how it will be measured, and which gates it risks.
 * Prefer directions that remove the largest attributed gap. Prefer reuse of past wins (TACTICS).
 * Generate each brief with `usmith brief` (methodology/BRIEF.md).
@@ -87,6 +88,11 @@ and this file, then continue from STATUS.
   gates pass. Otherwise drop or revert.
 * Log every direction, kept or not:
   `usmith tactic add <campaign> --direction ... --category ... --outcome ... --metric ... --before ... --after ... --entitlement "pred X us, got Y us, miss because ..." --lesson ...`
+  A **kept** kernel, between or deployment entry is refused without `--predicted-ms`, `--floor-ms`
+  and `--basis` (how the code *as called* moves its bytes: tiles, calls per step, re-reads), or
+  `--correctness-only REASON` for a change that does not alter step time. A prediction above 2x the floor
+  prints PREDICTION GAP: name the Q term the floor does not see, and look for a kernel or layout that
+  removes it, before building on that choice.
 * Commit kept changes with the tactic id in the message.
 
 ## 7. Update STATUS.md

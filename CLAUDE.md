@@ -55,7 +55,7 @@ usmith gates     campaigns/<c> [--milestone] [--review-passed yes --review-notes
 usmith brief     campaigns/<c> --direction ... --class kernel --nodes ... --base <sha> --host ... --cores ... --port ... --owns ...
 usmith lease     acquire|check|release|show --cores <pair> --port <p> --owner <name>   # on the device host
 usmith audit     campaigns/<c> --config <hw>:<tp>     # before saying the record is captured: TACTICS ids, floors, unmerged work
-usmith tactic    add campaigns/<c> --direction ... --category kernel|between|deployment|serving --outcome kept|dropped ...
+usmith tactic    add campaigns/<c> --direction ... --category kernel|between|deployment|serving --outcome kept|dropped ... [--predicted-ms P --floor-ms F --basis "..." | --correctness-only "..."]
 python -m pytest -q tests                              # factory tests (CPU)
 ```
 
@@ -65,3 +65,4 @@ python -m pytest -q tests                              # factory tests (CPU)
 * Compare against an untuned baseline.
 * Leave a direction out of TACTICS because it failed. Failed directions are the most useful entries.
 * Trust a measured point that beats its entitlement. Fix the roof or the Q table first.
+* Validate a kernel that carries state between steps with one step only (methodology/DEVICE.md: 256-step rollout).

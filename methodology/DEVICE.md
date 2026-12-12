@@ -53,6 +53,23 @@ Facts from putting all decoder layers of a model in one NEFF with nkilib's trans
 | For a 2048-token bucket the kernel prints `reducing block length 32->16` and halves its block length internally. | compile log |
 | In the fork, `_rearrange_indices_for_batched_dma` names its DMA `v_idx_deinterleave_store_g{G}_n{N}` with no per-call index. At a 64-token prefill chunk it runs more than once per layer, so the names collide. Wrap it only around the prefill trace. Never patch site-packages. | fork source |
 
+## Kernels that carry state between steps
+
+A kernel whose output state is read back on the next step (a linear-attention or Gated DeltaNet
+recurrent state, a short-conv history, a KV cache it writes itself) is validated over **at least 256
+consecutive steps, each fed its own previous state**, not one step. A one-step check cannot see error
+that compounds: a decay that is 0.5% off passes a one-step test and drifts several-fold over a reply.
+
+```
+from usmith.kernels.rollout import rollout, assert_no_drift
+errs = rollout(kernel_step, ref_step, state0, inputs)   # step(state, x) -> (out, new_state)
+assert_no_drift(errs, max_rel=...)                       # bounded late error, no growth (tests/test_rollout.py)
+print(errs.summary())                                    # put this line in the step comment / TACTICS lesson
+```
+
+Run it in `nki.simulate` before the device, and again on the device with the kernel's real dtypes.
+Keep recurrent state fp32 end to end, including any SBUF staging, unless the model's reference is not fp32.
+
 ## Rules for agents on a shared host
 
 * Agent worktrees are created from `main`. Before working, check out the campaign branch head
