@@ -176,3 +176,44 @@ def test_fused_attention_mixed_layer():
     # small output, so its relative error runs higher (measured ~2%).
     for name, got_, ref_, bound in (("y_chunk", yc, ref_c, 2e-2), ("y_dec", yd, ref_d, 5e-2)):
         assert np.abs(got_ - ref_).max() / max(np.abs(ref_).max(), 1e-9) < bound, name
+
+
+def test_fused_moe_mixed_layer():
+    """Router top-8 + selected experts for a chunk and the decode rows, TP8 partials."""
+    from engines.qwen3_6_35b_a3b.kernels.mixed_moe import moe_mixed_mixer
+
+    torch.manual_seed(6)
+    hq_dummy, hd, hid = 2, 256, D            # hid = 2048, experts sliced to 64 columns per rank
+    e, k, il = 256, 8, 64
+    chunk, bsz = 8, 2
+    x_c = torch.randn(chunk, hid)            # unit-scale activations, like the real model
+    x_d = torch.randn(bsz, hid)
+    router_w = torch.randn(hid, e) * 0.02
+    w_gu = torch.randn(e, hid, 2, il) * 0.02
+    w_d = torch.randn(e, il, hid) * 0.02
+    w_bias = torch.zeros(1, e)
+
+    def golden(x):
+        logits = x.float() @ router_w
+        p = torch.softmax(logits, -1)
+        val, idx = p.topk(k, dim=-1)
+        val = val / val.sum(-1, keepdim=True)
+        out = torch.zeros(x.shape[0], hid)
+        for i in range(x.shape[0]):
+            for j in range(k):
+                ei = int(idx[i, j])
+                gu = x[i].float() @ w_gu[ei].reshape(hid, 2 * il)
+                out[i] += ((gu[:il] / (1 + torch.exp(-gu[:il]))) * gu[il:]) @ w_d[ei] * val[i, j]
+        return out
+
+    ref_c, ref_d = golden(x_c), golden(x_d)
+    yc, yd = nki.simulate(moe_mixed_mixer)(
+        bf(x_c), bf(x_d), bf(router_w), w_bias.numpy().astype(np.float32),
+        bf(w_gu), bf(w_d), chunk, bsz, hid, e, k)
+    yc, yd = np.asarray(yc, np.float32), np.asarray(yd, np.float32)
+    # bf16: the partial output is ~0.1 in scale, so its ULP covers most of atol.
+    tol = dict(rtol=5e-2, atol=1e-3)
+    np.testing.assert_allclose(yc, ref_c.numpy(), **tol)
+    np.testing.assert_allclose(yd, ref_d.numpy(), **tol)
+    for name, got_, ref_ in (("chunk", yc, ref_c.numpy()), ("decode", yd, ref_d.numpy())):
+        assert np.abs(got_ - ref_).max() / max(np.abs(ref_).max(), 1e-9) < 2e-2, name

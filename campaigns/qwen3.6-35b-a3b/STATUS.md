@@ -140,7 +140,24 @@ allocated once up front (no allocation inside the loop); NEFF outputs must be
 scratchpad reference (an extra `permute` on an already token-major tensor), not
 in the kernel - the same code validates against the real golden.
 
-**Remaining:** MoE fused mixed layer, then the 1/2-layer step programs.
+**Routed-experts mixed layer: done.** `kernels/mixed_moe.py` routes (softmax,
+top-8, renormalized) and runs the selected 256 experts x 64 columns for the
+chunk and the decode rows in one kernel. The chunk and the decode rows are one
+token set, so the kernel assembles `[chunk+bsz, H]`, calls the router and the
+experts once, and splits the output. At real TP8 expert shapes (8 chunk tokens
++ 2 decode rows) it matches the routed-expert golden within bf16
+(rtol 5e-2, atol 1e-3; 1.25% of scale globally). Compiles on CPU in 401 s /
+572 MB / 2.0 MB NEFF.
+
+Constraint (T008): nkilib's `moe_tkg` supports batch\*seqlen <= 128 for the
+selective-expert path, so a 1024+ token prefill chunk must be tiled through it
+in 128-token tiles. The mixed program keeps this as one call site inside an
+affine loop (two call sites fail on nkilib's fixed buffer names).
+
+**Remaining:** the 1/2-layer step programs. Lowering a program needs NKI for
+the graph's generic nodes (`linear`, `add`, `rmsnorm_1p`, `silu_mul`,
+`sigmoid_mul`, `embed`, `argmax`, `all_reduce`, `all_gather`); only the fused
+mixers are written so far. That is the next block of work.
 
 ## Step 4: CPU compile (partial)
 
@@ -157,6 +174,7 @@ is absent); the NEFF is written first. Per-kernel results (real TP8 shapes):
 | moe_tkg (T=8, 256 x 64) | 14.3 s | 572 MB | 155.9 KB |
 | gdn_mixed (chunk 128 + B=1) | 4.2 s | 174 MB | 179.0 KB |
 | attention_mixed (chunk 128 + B=8, 128 prefix) | 6.4 s | 175 MB | 150.4 KB |
+| moe_mixed (chunk 120 + B=8 = 128 tokens) | 401 s | 572 MB | 2.0 MB |
 
 JSON records: `compile/<kernel>.json`. `nki.execute` finds the compiler on
 `PATH`, so run these with the venv's `bin/` first, e.g.

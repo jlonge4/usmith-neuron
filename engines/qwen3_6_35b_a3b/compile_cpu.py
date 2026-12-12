@@ -124,8 +124,23 @@ def _attention_mixed():
     ), {}
 
 
+def _moe_mixed():
+    from engines.qwen3_6_35b_a3b.kernels.mixed_moe import moe_mixed_mixer
+    rng = np.random.default_rng(0)
+    # moe_tkg caps batch*seqlen at 128 for the selective-expert path
+    hid, e, k, il, chunk, bsz = 2048, 256, 8, 64, 120, 8
+    f32 = lambda *shape: (rng.standard_normal(shape) * 0.02).astype(np.float32)
+    return moe_mixed_mixer, (
+        _bf(rng.standard_normal((chunk, hid))), _bf(rng.standard_normal((bsz, hid))),
+        _bf(f32(hid, e)), np.zeros((1, e), np.float32),
+        _bf(f32(e, hid, 2, il)), _bf(f32(e, il, hid)),
+        chunk, bsz, hid, e, k,
+    ), {}
+
+
 CASES = {"qk_norm_rope": _qk_norm_rope, "gdn_tkg": _gdn, "attention_cte": _attention,
-         "moe_tkg": _moe, "gdn_mixed": _gdn_mixed, "attention_mixed": _attention_mixed}
+         "moe_tkg": _moe, "gdn_mixed": _gdn_mixed, "attention_mixed": _attention_mixed,
+         "moe_mixed": _moe_mixed}
 
 
 def main():
