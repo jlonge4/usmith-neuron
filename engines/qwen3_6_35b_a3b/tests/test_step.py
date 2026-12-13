@@ -107,7 +107,7 @@ class Model:
         self.layers = []
         for i, kind in enumerate(kinds):
             L = {"kind": kind, "ln1": norm1p(gen), "ln2": norm1p(gen),
-                 "router": rbf(torch.randn(D, E, generator=gen) * 0.02),
+                 "router": rbf(torch.randn(D, E, generator=gen) * 0.1),  # peaked like a trained router; 0.02 gave 8th/9th near-ties
                  "sgate": (torch.randn(1, D, generator=gen) * 0.02).float(),
                  "moe": [moe_rank(gen) for _ in range(TP)]}
             if kind == "g":
@@ -185,6 +185,11 @@ def golden(m, tokens, positions, slots, shared=True):
         xn = rms1p(h, L["ln2"])
         probs = torch.softmax(xn @ L["router"], dim=-1)
         val, idx = probs.topk(TOPK, dim=-1)
+        top9 = probs.topk(TOPK + 1, dim=-1).values
+        gap = float(((top9[:, TOPK - 1] - top9[:, TOPK]) / top9[:, TOPK - 1]).min())
+        print(f"router 8th/9th relative gap {gap:.3f}")
+        # a near-tie lets the device's lower-precision router pick the 9th expert (validation, 2026-12-13)
+        assert gap > 0.02, "router near-tie: the golden's expert choice is not determined"
         val = val / val.sum(-1, keepdim=True)
         sg = torch.sigmoid(xn @ L["sgate"][0])
         part = torch.zeros(B, D)
