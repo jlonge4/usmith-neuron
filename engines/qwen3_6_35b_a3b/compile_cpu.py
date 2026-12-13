@@ -94,7 +94,7 @@ def _gdn_mixed():
         rng.standard_normal(hv).astype(np.float32), _bf(rng.random(dv) + 0.5),
         _bf(f32(cc, 3)), np.zeros((hv, dk, dv), np.float32),
         _bf(f32(bsz, cc, 3)), np.zeros((bsz, hv, dk, dv), np.float32),
-        build_mask_pack().astype(np.float32), chunk, bsz, hk, hv, dk, dv,
+        build_mask_pack().astype(np.float32), np.array([[chunk]], np.int32), chunk, bsz, hk, hv, dk, dv,
     ), {}
 
 

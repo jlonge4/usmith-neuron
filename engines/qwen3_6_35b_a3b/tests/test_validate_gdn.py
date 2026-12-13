@@ -128,14 +128,15 @@ def decode_call(w, qkv, z, b, a, conv, rec):
         bf(conv), f32(rec), bsz, HK, HV, DK, DV)
 
 
-def mixed_call(w, chunk_in, dec_in, conv_c, rec_c, conv_d, rec_d, chunk):
+def mixed_call(w, chunk_in, dec_in, conv_c, rec_c, conv_d, rec_d, chunk, n=None):
     qc, zc, bc, ac = chunk_in
     qd, zd, bd, ad = dec_in
     return nki.simulate(gdn_mixed_mixer)(
         bf(qc), bf(zc), f32(bc), f32(ac), bf(qd), bf(zd), f32(bd), f32(ad),
         bf(w.conv_w), f32(w.dt_bias), f32(w.a_log), bf(w.norm_w),
         bf(conv_c), f32(rec_c), bf(conv_d), f32(rec_d),
-        build_mask_pack().astype(np.float32), chunk, qd.shape[0], HK, HV, DK, DV)
+        build_mask_pack().astype(np.float32), np.array([[chunk if n is None else n]], np.int32),
+        chunk, qd.shape[0], HK, HV, DK, DV)
 
 
 def report(name, err, tol):
@@ -218,23 +219,24 @@ def test_mixed_kernel_does_not_change_its_inputs():
     out = nki.simulate(gdn_mixed_mixer)(
         bf(qc), bf(zc), f32(bc), f32(ac), bf(qd), bf(zd), f32(bd), f32(ad), bf(w.conv_w), f32(w.dt_bias),
         f32(w.a_log), bf(w.norm_w), bf(conv_c), rec_in, bf(torch.zeros(1, C, 3)),
-        f32(torch.zeros(1, HV, DK, DV)), build_mask_pack().astype(np.float32), 128, 1, HK, HV, DK, DV)
+        f32(torch.zeros(1, HV, DK, DV)), build_mask_pack().astype(np.float32), np.array([[128]], np.int32), 128, 1, HK, HV, DK, DV)
     changed = not np.array_equal(rec_in, rec_c.numpy())
     print(f"rec_state_c overwritten in place: {changed}")
     assert not changed, "gdn_mixed_mixer wrote its rec_state_c input in place"
 
 
-@pytest.mark.parametrize("pad", ["junk", "zero"])
-def test_padded_chunk_leaves_state_of_real_tokens(pad):
+@pytest.mark.parametrize("pad,n", [("junk", 100), ("zero", 100), ("junk", 2)])
+def test_padded_chunk_leaves_state_of_real_tokens(pad, n):
     """A 128-token bucket holding a 100-token chunk: the carried states must be those of the 100 tokens.
 
-    The engine pads a chunk to its bucket. The kernel has no chunk-length input, so padded rows run
-    through the conv and the recurrence. Zero pad rows still decay the state (g = -exp(A_log) *
-    softplus(dt_bias) is not 0), so zeroing the pad does not make it inert either.
+    The engine pads a chunk to its bucket. Before the chunk-length input (T010) pad rows ran through
+    the recurrence: junk pad gave state error 0.60, zero pad 0.24 (zero rows still decay the state:
+    g = -exp(A_log) * softplus(dt_bias) is not 0). The kernel now zeroes g and beta on pad rows and
+    takes the conv state from the last 3 real tokens.
     """
     w = weights()
     conv_c, rec_c = warm_state(w, 300, seed=8)
-    n, chunk = 100, 128
+    chunk = 128  # n = 2: the new conv state keeps one row of the old state
     torch.manual_seed(5)
     x = torch.randn(chunk, D)
     if pad == "zero":
@@ -244,7 +246,7 @@ def test_padded_chunk_leaves_state_of_real_tokens(pad):
     conv_d, rec_d = warm_state(w, 40, seed=9)
     real = tuple(t[:n] for t in chunk_in)
     y_ref, c_ref, r_ref = run_golden(w, *real, conv_c, rec_c, chunk_precision=True)
-    yc, _, cn_c, rn_c, _, _ = mixed_call(w, chunk_in, dec_in, conv_c, rec_c, conv_d[None], rec_d[None], chunk)
+    yc, _, cn_c, rn_c, _, _ = mixed_call(w, chunk_in, dec_in, conv_c, rec_c, conv_d[None], rec_d[None], chunk, n)
     report("padded chunk y (real rows)", rel_l2(f32(yc)[:n], y_ref), OUT_TOL)
     report("padded chunk rec", rel_l2(f32(rn_c).reshape(HV, DK, DV), r_ref), STATE_TOL)
     assert np.array_equal(bf(f32(cn_c).reshape(C, 3)), bf(c_ref)), "padded chunk conv state"

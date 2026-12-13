@@ -84,7 +84,7 @@ def test_fused_gdn_mixed_layer(bsz):
         bf(w.conv_w), w.dt_bias.float(), w.a_log.float(), bf(w.norm_w),
         bf(conv_c), rec_c.numpy().astype(np.float32),
         bf(conv_d), rec_d.numpy().astype(np.float32),
-        build_mask_pack().astype(np.float32), chunk, bsz, HK, HV, DIMS.dk, DV)
+        build_mask_pack().astype(np.float32), np.array([[chunk]], np.int32), chunk, bsz, HK, HV, DIMS.dk, DV)
     got = [x.float().numpy() if hasattr(x, "float") else np.asarray(x, dtype=np.float32) for x in out]
     yc, yd, cn_c, rn_c, cn_d, rn_d = got
     wide = dict(rtol=5e-2, atol=5e-2)   # outputs have a scale of ~5; bf16 ULP ~0.03

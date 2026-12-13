@@ -160,13 +160,33 @@ def _copy_heads(conv_c, c0, heads, chunk, d, dst, tile_max):
             nisa.dma_copy(dst=dst[0, h, s0:s0 + tile, 0:d], src=x)
 
 
-def _gates(b_c, a_c, dt_bias, a_log, hv, chunk, g_out, beta_out, tile_max):
+def _real_mask(chunk_len, s0, tile):
+    """[tile, 1] f32: 1 where token s0 + p < chunk_len (a [1, 1] int32 HBM tensor), else 0."""
+    li = nl.ndarray((tile, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=li, src=chunk_len.ap(pattern=[[0, tile], [1, 1]], offset=0))
+    lf = nl.ndarray((tile, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=lf, src=li)
+    pi = nl.ndarray((tile, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.iota(pi, [[0, 1]], offset=s0, channel_multiplier=1)
+    m = nl.ndarray((tile, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=m, src=pi)
+    nisa.tensor_tensor(m, m, lf, nl.less)
+    return m
+
+
+def _gates(b_c, a_c, dt_bias, a_log, hv, chunk, g_out, beta_out, tile_max, chunk_len=None):
+    """beta = sigmoid(b), g = -exp(A_log) * softplus(a + dt_bias). With ``chunk_len``, both are 0 on
+    pad rows (T010): g = 0 keeps the state (no decay) and beta = 0 makes the delta update zero, so the
+    recurrent state passes through the pad unchanged."""
     for h in nl.affine_range(hv):
         for s0 in nl.affine_range(0, chunk, tile_max):
             tile = min(tile_max, chunk - s0)
+            m = _real_mask(chunk_len, s0, tile) if chunk_len is not None else None
             bt = nl.ndarray((tile, 1), dtype=nl.float32, buffer=nl.sbuf)
             nisa.dma_copy(dst=bt, src=b_c[s0:s0 + tile, h:h + 1])
             nisa.activation(bt, op=nl.sigmoid, data=bt)
+            if m is not None:
+                nisa.tensor_tensor(bt, bt, m, nl.multiply)
             nisa.dma_copy(dst=beta_out[0, h, s0:s0 + tile].reshape((tile, 1)), src=bt)
             at = nl.ndarray((tile, 1), dtype=nl.float32, buffer=nl.sbuf)
             nisa.dma_copy(dst=at, src=a_c[s0:s0 + tile, h:h + 1])
@@ -179,6 +199,8 @@ def _gates(b_c, a_c, dt_bias, a_log, hv, chunk, g_out, beta_out, tile_max):
             nisa.activation(al, op=nl.exp, data=al)
             nisa.tensor_scalar(at, at, op0=nl.multiply, operand0=al)
             nisa.tensor_scalar(at, at, op0=nl.multiply, operand0=-1.0)
+            if m is not None:
+                nisa.tensor_tensor(at, at, m, nl.multiply)
             nisa.dma_copy(dst=g_out[0, h, s0:s0 + tile].reshape((tile, 1)), src=at)
 
 
@@ -201,9 +223,13 @@ def _gated_norm(o, z, norm_w, hv, chunk, dv, y, eps, tile_max):
 
 @nki.jit
 def gdn_mixed_mixer(qkv_c, z_c, b_c, a_c, qkv_d, z_d, b_d, a_d, conv_w, dt_bias, a_log, norm_w,
-                    conv_state_c, rec_state_c, conv_state_d, rec_state_d, mask_pack,
+                    conv_state_c, rec_state_c, conv_state_d, rec_state_d, mask_pack, chunk_len,
                     chunk: int, bsz: int, hk: int, hv: int, dk: int, dv: int):
-    """One GDN layer's mixer for a chunk + B decode rows; returns outputs then updated states."""
+    """One GDN layer's mixer for a chunk + B decode rows; returns outputs then updated states.
+
+    ``chunk_len`` [1, 1] int32: the chunk's real length (<= chunk, the bucket). Pad rows leave both
+    states alone (T010): their gates are zeroed and the conv state is the last 3 real raw inputs.
+    Pad-row outputs are not meaningful."""
     cc = 2 * hk * dk + hv * dv
     y_d, conv_d_new, rec_d_new = gdn_decode_mixer(
         qkv_d, z_d, b_d, a_d, conv_w, dt_bias, a_log, norm_w, conv_state_d, rec_state_d,
@@ -228,14 +254,29 @@ def gdn_mixed_mixer(qkv_c, z_c, b_c, a_c, qkv_d, z_d, b_d, a_d, conv_w, dt_bias,
 
     g = nl.ndarray((1, hv, chunk), dtype=nl.float32, buffer=nl.hbm, name="c_g")
     beta = nl.ndarray((1, hv, chunk), dtype=nl.float32, buffer=nl.hbm, name="c_beta")
-    _gates(b_c, a_c, dt_bias, a_log, hv, chunk, g, beta, 128)
+    _gates(b_c, a_c, dt_bias, a_log, hv, chunk, g, beta, 128, chunk_len)
     o_c, rec_c_new = _gdn_cte(q, k, v, g, beta, scale=dk ** -0.5, mask_pack=mask_pack,
                               recurrent_state=rec_state_c.reshape((1, hv, dk, dv)))
 
     y_c = nl.ndarray((chunk, hv * dv), dtype=qkv_c.dtype, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
     _gated_norm(o_c, z_c, norm_w, hv, chunk, dv, y_c, 1e-6, 128)
     conv_c_new = nl.ndarray((cc, 3), dtype=qkv_c.dtype, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
-    nisa.dma_copy(dst=conv_c_new, src=new4_c[0, 0:cc, 1:4])
+    # conv state = raw inputs of the last 3 real tokens: rows [len, len + 3) of the token-major
+    # [old state (3 rows) | chunk] staging buffer (covers len < 3, where old state rows remain)
+    seq = nl.ndarray((3 + chunk, cc), dtype=qkv_c.dtype, buffer=nl.hbm, name="c_seq")
+    old = nl.ndarray((3, cc), dtype=qkv_c.dtype, buffer=nl.sbuf, name="c_old")
+    nisa.dma_copy(dst=old, src=conv_state_c.ap(pattern=[[1, 3], [3, cc]], offset=0))
+    nisa.dma_copy(dst=seq[0:3, 0:cc], src=old)
+    for s0 in range(0, chunk, 128):
+        tl = min(128, chunk - s0)
+        rows = nl.ndarray((tl, cc), dtype=qkv_c.dtype, buffer=nl.sbuf, name=f"c_rows{s0}")
+        nisa.dma_copy(dst=rows, src=qkv_flat[s0:s0 + tl, 0:cc])
+        nisa.dma_copy(dst=seq[3 + s0:3 + s0 + tl, 0:cc], src=rows)
+    li = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf, name="c_len")
+    nisa.dma_copy(dst=li, src=chunk_len)
+    last = nl.ndarray((3, cc), dtype=qkv_c.dtype, buffer=nl.sbuf, name="c_last")
+    nisa.dma_copy(dst=last, src=seq.ap(pattern=[[cc, 3], [1, cc]], offset=0, scalar_offset=li))
+    nisa.dma_copy(dst=conv_c_new.ap(pattern=[[1, 3], [3, cc]], offset=0), src=last)
     rec_c_out = nl.ndarray((1, hv, dk, dv), dtype=nl.float32, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
     nisa.dma_copy(dst=rec_c_out, src=rec_c_new)
     return y_c, y_d, conv_c_new, rec_c_out, conv_d_new, rec_d_new
