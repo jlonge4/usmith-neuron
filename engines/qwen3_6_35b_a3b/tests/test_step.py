@@ -155,7 +155,7 @@ def golden(m, tokens, positions, slots, shared=True):
                     qkv, z, bb, a = proj(w, xn[b:b + 1])
                     y, cn, rn = step_golden(w, qkv[0], z[0], bb[0], a[0], conv[b], rec[b])
                     ys.append(y), cs.append(rbf(cn)), rs.append(rn)
-                part += rbf(rbf(torch.stack(ys)) @ w_out)
+                part = rbf(part + rbf(rbf(torch.stack(ys)) @ w_out))  # the all-reduce adds in bf16
                 st.append((torch.stack(cs), torch.stack(rs)))
             states.append(st)
             rows.append(None)
@@ -177,7 +177,7 @@ def golden(m, tokens, positions, slots, shared=True):
                     att = torch.softmax((q @ K.T) * HD ** -0.5, dim=-1) @ Vv
                     ys.append(rbf((att * torch.sigmoid(gate)).reshape(-1)))
                     nk.append((k, v))
-                part += rbf(torch.stack(ys) @ w_o)
+                part = rbf(part + rbf(torch.stack(ys) @ w_o))
                 rr.append(nk)
             rows.append(rr)
             states.append(None)
@@ -198,7 +198,7 @@ def golden(m, tokens, positions, slots, shared=True):
                 for e, wt in sel:
                     gu = xn[b] @ w_gu[e].reshape(D, 2 * IE)
                     out[b] += (silu(gu[:IE]) * gu[IE:]) @ w_d[e] * wt
-            part += rbf(out)
+            part = rbf(part + rbf(out))
         h = rbf(h + rbf(part))
         hs.append(h)
     xn = rms1p(h, m.final_norm)
