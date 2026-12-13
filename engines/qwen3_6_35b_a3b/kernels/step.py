@@ -166,7 +166,7 @@ def moe_block(i, h, B, group, ln2, router_w, router_b, w_gu, w_d, w_sgate):
         RouterActFnType,
     )
 
-    t, s = f"L{i}", f"S{i}"  # t: the mixer bodies' names; s: this function's own
+    s = f"S{i}"
     xn = rms1p(h, ln2, f"{s}_xm", B)
     logits = nl.ndarray((B, E), dtype=nl.float32, buffer=nl.hbm, name=f"{s}_rl")
     aff = nl.ndarray((B, E), dtype=nl.float32, buffer=nl.hbm, name=f"{s}_ra")
