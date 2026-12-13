@@ -148,7 +148,7 @@ def golden(m, tokens, positions, slots, shared=True):
         if L["kind"] == "g":
             st = []
             for r in range(TP):
-                w, w_in, w_out = L["gdn"][r]
+                w, _w_in, w_out = L["gdn"][r]
                 conv, rec = L["state"][r]
                 ys, cs, rs = [], [], []
                 for b in range(B):

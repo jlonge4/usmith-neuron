@@ -221,17 +221,20 @@ def head_body(h, B, group, norm1p, lm_head, vocab_base):
     logits = gemv(xn, lm_head, "head", B, out_dtype=nl.float32)
     with private_shared_hbm():
         vals, idx = cascaded_max(logits.reshape((B, vr)))
-    v = nl.copy(nl.load(vals.reshape((B, 1))), dtype=nl.float32)
-    gi = nl.add(nl.copy(nl.load(idx.reshape((B, 1))), dtype=nl.float32), nl.load(vocab_base))
-    pk = nl.ndarray((B, 2), dtype=nl.float32, buffer=nl.hbm, name="head_pk")
-    nisa.dma_copy(dst=pk.ap(pattern=[[2, B], [1, 1]], offset=0), src=v)
-    nisa.dma_copy(dst=pk.ap(pattern=[[2, B], [1, 1]], offset=1), src=gi)
-    g = nl.ndarray((TP * B, 2), dtype=nl.float32, buffer=nl.shared_hbm, name="head_g")  # hbm-lint: allowed (collective output)
-    ncc.all_gather(srcs=[pk], dsts=[g], replica_group=group, collective_dim=0)
+    # SBUF collective inputs (at LNC1 a collective source must not be shared HBM); one gather for the
+    # per-rank max values and one for their global indices: gv[b, r], gx[b, r] = rank r's (max, index)
+    v = nl.ndarray((B, 1), dtype=nl.float32, buffer=nl.sbuf, name="head_v")
+    nisa.dma_copy(dst=v, src=vals.reshape((B, 1)))
+    ix = nl.ndarray((B, 1), dtype=nl.float32, buffer=nl.sbuf, name="head_ix")
+    nisa.dma_copy(dst=ix, src=idx.reshape((B, 1)))
+    vb = nl.ndarray((B, 1), dtype=nl.float32, buffer=nl.sbuf, name="head_vb")
+    nisa.dma_copy(dst=vb, src=vocab_base)
+    gi = nl.ndarray((B, 1), dtype=nl.float32, buffer=nl.sbuf, name="head_gi")
+    nisa.tensor_tensor(gi, ix, vb, nl.add)
     gv = nl.ndarray((B, TP), dtype=nl.float32, buffer=nl.sbuf, name="head_gv")
     gx = nl.ndarray((B, TP), dtype=nl.float32, buffer=nl.sbuf, name="head_gx")
-    nisa.dma_copy(dst=gv, src=g.ap(pattern=[[2, B], [2 * B, TP]], offset=0))
-    nisa.dma_copy(dst=gx, src=g.ap(pattern=[[2, B], [2 * B, TP]], offset=1))
+    ncc.all_gather(srcs=[v], dsts=[gv], replica_group=group, collective_dim=1)
+    ncc.all_gather(srcs=[gi], dsts=[gx], replica_group=group, collective_dim=1)
     mx = nl.max(gv, axis=1, keepdims=True)
     eq = nl.ndarray((B, TP), dtype=nl.float32, buffer=nl.sbuf, name="head_eq")
     nisa.tensor_scalar(dst=eq, data=gv, op0=nl.equal, operand0=mx)
@@ -292,7 +295,7 @@ def step_source(kinds, bsz, prior_max):
         f"    group = ncc.ReplicaGroup([list(range({TP}))])",
         "    h, cos, sin = prep_body(tokens, positions, embed, cos_table, sin_table)",
         *body,
-        "    h_out = nl.ndarray((B, %d), dtype=nl.bfloat16, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)" % D,
+        f"    h_out = nl.ndarray((B, {D}), dtype=nl.bfloat16, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)",
         "    nisa.dma_copy(dst=h_out, src=h)",
         f"    return (head_body(h, B, group, final_norm, lm_head, vocab_base), h_out, {', '.join(states)})",
         "",
