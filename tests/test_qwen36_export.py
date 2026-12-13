@@ -371,7 +371,7 @@ def test_usmith_export_cli(tmp_path):
 
 
 def test_step_globals_rotary_and_vocab_base(hub_export):
-    _, m, ranks = hub_export
+    _, _m, ranks = hub_export
     max_pos = LAYOUT["page_size"] * LAYOUT["max_pages_per_seq"]
     inv = 1.0 / (1e7 ** (np.arange(0, 64, 2) / 64))
     for r, w in enumerate(ranks):
