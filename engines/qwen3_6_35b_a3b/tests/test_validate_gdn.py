@@ -52,9 +52,12 @@ def rbf(t):
 
 
 def f32(x):
+    """fp32 numpy copy. A copy, because gdn_mixed_mixer writes the chunk's new recurrent state into
+    its rec_state_c input in place (besides returning it); a shared buffer would advance the
+    golden's state too."""
     if hasattr(x, "detach"):
-        return x.detach().float().numpy()
-    return np.asarray(x).astype(np.float32)
+        return np.array(x.detach().float().numpy(), dtype=np.float32, copy=True)
+    return np.array(x, dtype=np.float32, copy=True)
 
 
 def rel_l2(got, ref):
@@ -137,11 +140,14 @@ def test_state_matters_negative_control():
     qkv, z, b, a = proj(w, torch.randn(1, D))
     y, _, r = step_golden(w, qkv[0], z[0], b[0], a[0], conv, rec)
     y0, _, r0 = step_golden(w, qkv[0], z[0], b[0], a[0], torch.zeros_like(conv), torch.zeros_like(rec))
-    w5 = GdnRankWeights(**{**w.__dict__, "a_log": w.a_log + np.log(1.05)})
-    y5, _, r5 = step_golden(w5, qkv[0], z[0], b[0], a[0], conv, rec)
     assert rel_l2(y0, y) > 10 * OUT_TOL and rel_l2(r0, r) > 10 * STATE_TOL
-    # one step of a 5% decay error moves the state of the fast-decay heads beyond the bound
-    assert rel_l2(r5, r) > STATE_TOL, rel_l2(r5, r)
+    # a 5% decay error over 64 tokens moves the state beyond the bound (one step does not: 3e-3)
+    w5 = GdnRankWeights(**{**w.__dict__, "a_log": w.a_log + np.log(1.05)})
+    seq = proj(w, torch.randn(64, D))
+    _, _, r_ok = run_golden(w, *seq, conv, rec)
+    _, _, r_bad = run_golden(w5, *seq, conv, rec)
+    print(f"5% decay error over 64 tokens: state rel L2 {rel_l2(r_bad, r_ok):.2e}")
+    assert rel_l2(r_bad, r_ok) > STATE_TOL
 
 
 @pytest.mark.parametrize("bsz", [1, 8])
@@ -173,8 +179,8 @@ def test_mixed_chunk_continues_warm_state(chunk, bsz):
     torch.manual_seed(4)
     chunk_in = proj(w, torch.randn(chunk, D))
     dec_in = proj(w, torch.randn(bsz, D))
-    yc, yd, cn_c, rn_c, cn_d, rn_d = mixed_call(w, chunk_in, dec_in, conv_c, rec_c, conv_d, rec_d, chunk)
     y_ref, c_ref, r_ref = run_golden(w, *chunk_in, conv_c, rec_c)
+    yc, yd, cn_c, rn_c, cn_d, rn_d = mixed_call(w, chunk_in, dec_in, conv_c, rec_c, conv_d, rec_d, chunk)
     report(f"chunk {chunk} y", rel_l2(yc, y_ref), OUT_TOL)
     report(f"chunk {chunk} y last 128", rel_l2(f32(yc)[-128:], y_ref[-128:]), OUT_TOL)
     report(f"chunk {chunk} rec", rel_l2(f32(rn_c).reshape(HV, DK, DV), r_ref), STATE_TOL)
@@ -184,6 +190,27 @@ def test_mixed_chunk_continues_warm_state(chunk, bsz):
     report(f"mixed decode y B={bsz}", rel_l2(yd, torch.stack([r[0] for r in ref_d])), OUT_TOL)
     report(f"mixed decode rec B={bsz}",
            rel_l2(f32(rn_d).reshape(bsz, HV, DK, DV), torch.stack([r[2] for r in ref_d])), STATE_TOL)
+
+
+def test_mixed_kernel_does_not_change_its_inputs():
+    """gdn_mixed_mixer overwrites rec_state_c with the chunk's new state (found in validation).
+
+    The engine must treat the chunk's input state buffer as consumed, or the kernel must copy it.
+    This records the current behaviour so a change to it is noticed.
+    """
+    w = weights()
+    conv_c, rec_c = warm_state(w, 100, seed=12)
+    chunk_in, dec_in = proj(w, torch.randn(128, D)), proj(w, torch.randn(1, D))
+    rec_in = rec_c.numpy().astype(np.float32)  # passed without a copy
+    qc, zc, bc, ac = chunk_in
+    qd, zd, bd, ad = dec_in
+    out = nki.simulate(gdn_mixed_mixer)(
+        bf(qc), bf(zc), f32(bc), f32(ac), bf(qd), bf(zd), f32(bd), f32(ad), bf(w.conv_w), f32(w.dt_bias),
+        f32(w.a_log), bf(w.norm_w), bf(conv_c), rec_in, bf(torch.zeros(1, C, 3)),
+        f32(torch.zeros(1, HV, DK, DV)), build_mask_pack().astype(np.float32), 128, 1, HK, HV, DK, DV)
+    changed = not np.array_equal(rec_in, rec_c.numpy())
+    print(f"rec_state_c overwritten in place: {changed}")
+    assert not changed, "gdn_mixed_mixer wrote its rec_state_c input in place"
 
 
 @pytest.mark.parametrize("pad", ["junk", "zero"])
@@ -204,9 +231,9 @@ def test_padded_chunk_leaves_state_of_real_tokens(pad):
     chunk_in = proj(w, x)
     dec_in = proj(w, torch.randn(1, D))
     conv_d, rec_d = warm_state(w, 40, seed=9)
-    yc, _, cn_c, rn_c, _, _ = mixed_call(w, chunk_in, dec_in, conv_c, rec_c, conv_d[None], rec_d[None], chunk)
     real = tuple(t[:n] for t in chunk_in)
     y_ref, c_ref, r_ref = run_golden(w, *real, conv_c, rec_c)
+    yc, _, cn_c, rn_c, _, _ = mixed_call(w, chunk_in, dec_in, conv_c, rec_c, conv_d[None], rec_d[None], chunk)
     report("padded chunk y (real rows)", rel_l2(f32(yc)[:n], y_ref), OUT_TOL)
     report("padded chunk rec", rel_l2(f32(rn_c).reshape(HV, DK, DV), r_ref), STATE_TOL)
     assert np.array_equal(bf(f32(cn_c).reshape(C, 3)), bf(c_ref)), "padded chunk conv state"
