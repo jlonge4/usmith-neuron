@@ -102,3 +102,10 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - when: 2026-12-13T04:16:31+00:00, commit `8895d3e`
 - real-shape gg step us; g 1213->1350: 1619.0 -> 1878.0 (+16.0%)
 - lesson: Correct in the simulator but slower: the gate-up expert gather (indirect into a [128,16,1152] SBUF tile) ran on GpSimd software DGE at ~167 us/layer with both 3D and 2D indirect sources, plus ~200 us unattributed GpSimd; 48 x 512-column matmuls took 47 us. Retry with one 2D [128,2048] SBUF tile per expert (like the down gather, 5 us) before dropping
+
+## T016 [kernel] Prefill MoE: single-core blockwise experts with on-device block metadata (replaces T008's 128-token moe_tkg tiles for a 1024-token chunk) -- **kept**
+- when: 2026-12-13T14:41:43+00:00, commit `f60808f`
+- expert weight MB read per rank per layer, C=1024 (T008 tiles / blockwise): 1580.0 -> 197.0 (-87.5%)
+- entitlement: predicted ~0.97 ms/layer MoE (~300 MB/rank: 197 MB weights, 32 MB token gathers, 64 MB routed write+combine read, 8 MB shared/IO at 311 GB/s) vs 0.63 ms weight floor; PE ~16 x 128-col matmuls + 16 transposes per block x ~256 real blocks, to be checked on device
+- lesson: nkilib moe_cte TRN2 variants are LNC2-only: shard_on_block reads block_to_expert with stride 2 (half the blocks at LNC1), shard_on_i sendrecv's partials to core 1-shard_id. Kept moe_cte's weight layout [E,H,2,I]/[E,I,H] and metadata format. Metadata needs no sort: one-hot M, rank = strict-lower ones matmul, nb = ceil(count/128) by compares, starts by a triangular matmul over experts, indirect scatter of slot and token ids; pads out of range so gathers/weight loads/scatters skip them (oob_mode.skip). Static bound N = T*K/B + E = 320 blocks; ~256 real at uniform routing. Decode can read the same layout with 4 KB/partition (h = p*16 + j), so one export layout serves both. Compiles on the CPU box in 37 s / 603 MB (the 401 s case was moe_tkg).
+- evidence: `engines/qwen3_6_35b_a3b/kernels/moe_prefill.py`, `engines/qwen3_6_35b_a3b/tests/test_moe_prefill.py`, `campaigns/qwen3.6-35b-a3b/compile/moe_prefill.json`
