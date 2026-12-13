@@ -200,6 +200,26 @@ so the full 40-layer build will need more memory (the issue allows stopping at
 
 Next: step 3 fused programs, then step 6 `pyref`, step 7 checklist.
 
+## Decode step on device (2026-12-12, branch qwen36-validate)
+
+Fused TP8 decode step (`kernels/step.py`) passes the 8-rank simulator test (g, g+a) and matches on
+device (h rel L2 8e-3 to 9e-3, tokens equal on all ranks; attention-only stays at ~1e-2, open).
+Real-shape timing (vocab 248320, KV 65536, context 2048, B=1), median of 100:
+
+| build | us |
+|---|---|
+| g (1 DeltaNet + MoE) | 1213 |
+| gg | 1619 |
+| a (1 attention + MoE) | 1203 |
+| aa | 1630 |
+
+DeltaNet+MoE 406 us/layer, attention+MoE 427 us/layer, fixed ~800 us: about 17.3 ms per 40-layer
+step projected (floor 3.25 ms). Largest remaining cost: moe_tkg gate-up (90 us/layer, 256 one-column
+matmuls with a weight load each) and down (47 us). A fused MoE gemv was tried and reverted (TACTICS).
+
+Next: MoE gate-up with per-expert 2D gathers (hardware DGE), then the 40-layer build, checkpoint
+export, Rust engine run, accuracy gates, c=1 bench. Box stopped; deploy key deleted.
+
 ## Questions for the human
 
 None.
