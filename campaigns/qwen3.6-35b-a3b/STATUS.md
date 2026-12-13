@@ -220,6 +220,33 @@ matmuls with a weight load each) and down (47 us). A fused MoE gemv was tried an
 Next: MoE gate-up with per-expert 2D gathers (hardware DGE), then the 40-layer build, checkpoint
 export, Rust engine run, accuracy gates, c=1 bench. Box stopped; deploy key deleted.
 
+## MoE + prefill CPU work (2026-12-13, branch qwen36-moe, issue #6 comments of 13:02 / 13:19)
+
+Done on the CPU box (simulator + compile):
+
+* **Prefill MoE** `kernels/moe_prefill.py` (T016). nkilib `moe_cte` is LNC2-only on TRN2
+  (`shard_on_block` reads block_to_expert with stride 2; `shard_on_i` sendrecv's partials to core
+  1 - shard_id), so this is a single-core blockwise kernel on moe_cte's layout (`w_gu [E,H,2,I]`,
+  `w_d [E,I,H]`). Routing metadata built on device without a sort (exact vs NumPy at T=1024, uniform and
+  skewed); each expert's weights read once per chunk (~197 MB/rank/layer vs ~1.58 GB with T008's
+  128-token moe_tkg tiles). T=1024 / E=256 matches the golden at rel L2 0.29%; router path passes with
+  an 8th/9th gap check. CPU compile T=1024: 37 s, 603 MB, 0.99 MB NEFF (no big host needed).
+  Predicted ~0.97 ms/layer (300 MB at 311 GB/s) vs 0.63 ms weight floor: measure on device.
+* **Decode MoE** `kernels/moe_decode.py`: reads the same layout with h = p*16 + j, one 4 KB-per-partition
+  DMA per expert (2D target), 8 routed + shared expert into one PSUM. B=1 and B=8 pass in the simulator.
+  One export layout serves decode and prefill. Wired into `step.py` behind `USMITH_Q36_MOE=gather`
+  (default still `tkg`): **test_step.py is OOM-killed on this 1 GB box for both paths**, so run
+  `USMITH_Q36_MOE=gather pytest engines/qwen3_6_35b_a3b/tests/test_step.py` on the device host, then time g/gg.
+* **T010 fixed**: `gdn_mixed_mixer(..., mask_pack, chunk_len, ...)`; g = beta = 0 on pad rows, conv state
+  from the last 3 real tokens. Padded 100/128 (junk, zero) and 2/128 pass, conv state bit-exact.
+  Pre-existing, unchanged: chunk-1024 rec 5.32e-3 vs a 5e-3 bound; rec_state_c written in place.
+* EP / all-to-all-v considered and not taken: activations are replicated under TP so EP needs no
+  dispatch, and HBM holds only one layout; EP decode at B=1 reads ~3x the expert bytes (T001 stands).
+
+Next: device check of the gather path + g/gg timing; prefill-only program (C=1024) with moe_prefill and
+bench TTFT vs vllm-neuron PR #68 (228.9 ms); DeltaNet per-head DMA collapse (decode proposal 2);
+DMA-count lint (proposal "Harness").
+
 ## Questions for the human
 
 None.
