@@ -19,13 +19,23 @@ Neuron host only: imports nki.
 """
 from __future__ import annotations
 
+import contextlib
+import os
+
 import nki.collectives as ncc
 import nki.isa as nisa
 import nki.language as nl
 
 from engines.qwen3_6_35b_a3b.kernels.mixed_attention import attention_decode_body
 from engines.qwen3_6_35b_a3b.kernels.mixed_gdn import gdn_decode_body
-from usmith.kernels.nki_utils import private_shared_hbm, sbuf_name_scope
+from usmith.kernels.nki_utils import private_shared_hbm
+from usmith.kernels.nki_utils import sbuf_name_scope as _sbuf_name_scope
+
+NO_SCOPE = os.environ.get("USMITH_Q36_NO_SCOPE") == "1"  # diagnostic: no nkilib SBUF name prefixes
+
+
+def sbuf_name_scope(prefix):
+    return contextlib.nullcontext() if NO_SCOPE else _sbuf_name_scope(prefix)
 
 TP = 8
 D = 2048
