@@ -23,8 +23,8 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
-from engines.qwen3_6_35b_a3b.kernels.qk_norm_rope import qk_norm_rope_gated
 from engines.qwen3_6_35b_a3b.kernels.kv_write import kv_write
+from engines.qwen3_6_35b_a3b.kernels.qk_norm_rope import qk_norm_rope_gated
 from usmith.kernels.nki_utils import private_shared_hbm
 
 
@@ -90,11 +90,6 @@ def attention_mixed_mixer(qgate_c, k_c, v_c, slots_c, prior_idx_c, prior_len_c,
     flat_c = nl.ndarray((chunk, hq * d), dtype=dt, buffer=nl.hbm, name="fc")
     tile_c = nl.ndarray((128, hq * d), dtype=nl.float32, buffer=nl.sbuf, name="tc")
     gtile_c = nl.ndarray((128, hq * d), dtype=nl.float32, buffer=nl.sbuf, name="tcg")
-    q_row = nl.ndarray((hq, 1, d), dtype=dt, buffer=nl.hbm, name="qrow")
-    stage_r = nl.ndarray((hq, 1, d), dtype=dt, buffer=nl.hbm, name="sr")
-    flat_r = nl.ndarray((1, hq * d), dtype=dt, buffer=nl.hbm, name="fr")
-    tile_r = nl.ndarray((1, hq * d), dtype=nl.float32, buffer=nl.sbuf, name="tr")
-    gtile_r = nl.ndarray((1, hq * d), dtype=nl.float32, buffer=nl.sbuf, name="trg")
 
     # chunk: qk prep, cache write, prefix gather, attention, gated epilogue
     q_c, kq_c, gate_c = _qk(qgate_c, k_c, q_w, k_w, cos_c, sin_c, 1e-6, "c")
@@ -108,7 +103,23 @@ def attention_mixed_mixer(qgate_c, k_c, v_c, slots_c, prior_idx_c, prior_len_c,
     _epilogue(o_c, gate_c, y_c, stage_c, flat_c, tile_c, gtile_c, chunk, hq, d)
 
     # decode rows: one attention call per row (different prior lengths)
-    q_d, kq_d, gate_d = _qk(qgate_d, k_d, q_w, k_w, cos_d, sin_d, 1e-6, "d")
+    attention_decode_body(qgate_d, k_d, v_d, slots_d, prior_idx_d, prior_len_d, q_w, k_w, cos_d, sin_d,
+                          k_cache_d, v_cache_d, y_d, bsz, hq, d, prior_max, "d")
+    return y_c, y_d, k_cache_c, v_cache_c, k_cache_d, v_cache_d
+
+
+def attention_decode_body(qgate_d, k_d, v_d, slots_d, prior_idx_d, prior_len_d, q_w, k_w, cos_d, sin_d,
+                          k_cache_d, v_cache_d, y_d, bsz: int, hq: int, d: int, prior_max: int, tag: str):
+    """Decode rows of the attention mixer, writing y_d [bsz, hq*d] (gated, pre-o_proj) and the new
+    K/V rows into the caches in place. ``tag`` prefixes buffer names (one call per layer in a step)."""
+    dt = qgate_d.dtype
+    scale = d ** -0.5
+    q_row = nl.ndarray((hq, 1, d), dtype=dt, buffer=nl.hbm, name=f"{tag}_qrow")
+    stage_r = nl.ndarray((hq, 1, d), dtype=dt, buffer=nl.hbm, name=f"{tag}_sr")
+    flat_r = nl.ndarray((1, hq * d), dtype=dt, buffer=nl.hbm, name=f"{tag}_fr")
+    tile_r = nl.ndarray((1, hq * d), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_tr")
+    gtile_r = nl.ndarray((1, hq * d), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_trg")
+    q_d, kq_d, gate_d = _qk(qgate_d, k_d, q_w, k_w, cos_d, sin_d, 1e-6, tag)
     _kv(kq_d, v_d, slots_d, k_cache_d, v_cache_d)
     for r in nl.affine_range(bsz):
         for h in nl.affine_range(hq):
@@ -119,4 +130,4 @@ def attention_mixed_mixer(qgate_c, k_c, v_c, slots_c, prior_idx_c, prior_len_c,
                     kr, vr, prior_len_d[r:r + 1], scale, 1)
         _epilogue(o_r, gate_d[r:r + 1, 0:hq * d], y_d[r:r + 1, 0:hq * d],
                   stage_r, flat_r, tile_r, gtile_r, 1, hq, d)
-    return y_c, y_d, k_cache_c, v_cache_c, k_cache_d, v_cache_d
+    return y_d

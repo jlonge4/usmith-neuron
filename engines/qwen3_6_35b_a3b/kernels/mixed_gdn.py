@@ -54,23 +54,32 @@ def _split_and_expand(conv_out, bsz, hk, hv, dk, dv, rep, tag):
 def gdn_decode_mixer(qkv, z, b, a, conv_w, dt_bias, a_log, norm_w, conv_state, rec_state,
                      bsz: int, hk: int, hv: int, dk: int, dv: int):
     """Fused decode-only mixer for B rows; returns (y [B,Hv*Dv], conv_state, rec_state)."""
+    return gdn_decode_body(qkv, z, b, a, conv_w, dt_bias, a_log, norm_w, conv_state, rec_state,
+                           bsz, hk, hv, dk, dv, "d")
+
+
+def gdn_decode_body(qkv, z, b, a, conv_w, dt_bias, a_log, norm_w, conv_state, rec_state,
+                    bsz: int, hk: int, hv: int, dk: int, dv: int, tag: str):
+    """The decode mixer as a traced body; ``tag`` prefixes its buffer names so a step program can
+    call it once per layer. Called from a step kernel inside ``private_shared_hbm``, its outputs are
+    private HBM."""
     cc = 2 * hk * dk + hv * dv
     rep = hv // hk
 
     # nkilib's decode convolution window is K=4 with the current token included;
     # prepend one zero to the golden's K-1=3 state so the window is the same.
-    state4 = nl.ndarray((bsz, cc, 4), dtype=qkv.dtype, buffer=nl.hbm, name="d_state4")
+    state4 = nl.ndarray((bsz, cc, 4), dtype=qkv.dtype, buffer=nl.hbm, name=f"{tag}_state4")
     zero = nl.ndarray((128, cc, 1), dtype=qkv.dtype, buffer=nl.sbuf)
     nisa.memset(zero, value=0)
     nisa.dma_copy(dst=state4[0:bsz, 0:cc, 0:1], src=zero[0:bsz, 0:cc, 0:1])
     nisa.dma_copy(dst=state4[0:bsz, 0:cc, 1:4], src=conv_state)
     conv_out, new4 = _conv_decode(qkv.reshape((bsz, cc, 1)), state4, conv_w)
 
-    q, k, v = _split_and_expand(conv_out, bsz, hk, hv, dk, dv, rep, "d")
+    q, k, v = _split_and_expand(conv_out, bsz, hk, hv, dk, dv, rep, tag)
 
-    zf = nl.ndarray((bsz * hv, dv), dtype=z.dtype, buffer=nl.hbm, name="d_z")
-    bf = nl.ndarray((bsz * hv,), dtype=b.dtype, buffer=nl.hbm, name="d_b")
-    af = nl.ndarray((bsz * hv,), dtype=a.dtype, buffer=nl.hbm, name="d_a")
+    zf = nl.ndarray((bsz * hv, dv), dtype=z.dtype, buffer=nl.hbm, name=f"{tag}_z")
+    bf = nl.ndarray((bsz * hv,), dtype=b.dtype, buffer=nl.hbm, name=f"{tag}_b")
+    af = nl.ndarray((bsz * hv,), dtype=a.dtype, buffer=nl.hbm, name=f"{tag}_a")
     for i in nl.affine_range(bsz):
         for h in nl.affine_range(hv):
             r = nl.ndarray((1, dv), dtype=z.dtype, buffer=nl.sbuf)

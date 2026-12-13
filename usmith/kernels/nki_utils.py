@@ -22,3 +22,31 @@ def private_shared_hbm():
         yield
     finally:
         nl.shared_hbm = shared
+
+
+@contextmanager
+def sbuf_name_scope(prefix: str, manager_cls=None):
+    """Prefix every SBUF allocation name made by nkilib while tracing one library call.
+
+    nkilib kernels (``moe_tkg``) build their own ``SbufManager`` and name buffers with fixed
+    strings, so calling the same kernel twice in one step program fails with "duplicate op name".
+    Inside this context each new manager starts with ``prefix`` and a kernel's own
+    ``set_name_prefix(p)`` becomes ``prefix + p``, so names from two calls never collide.
+    ``manager_cls`` defaults to ``nkilib.core.utils.allocator.SbufManager``.
+    """
+    if manager_cls is None:
+        from nkilib.core.utils.allocator import SbufManager as manager_cls  # ty: ignore[unresolved-import]
+    orig_init, orig_set = manager_cls.__init__, manager_cls.set_name_prefix
+
+    def init(self, *a, **k):
+        orig_init(self, *a, **k)
+        self.prefix = prefix
+
+    def set_prefix(self, p):
+        self.prefix = prefix + p
+
+    manager_cls.__init__, manager_cls.set_name_prefix = init, set_prefix
+    try:
+        yield
+    finally:
+        manager_cls.__init__, manager_cls.set_name_prefix = orig_init, orig_set
