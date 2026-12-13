@@ -304,8 +304,8 @@ def moe_experts(i, xn, aff, idx, w_gu, w_d, w_sgu, w_sd, w_sgate, B):
             ef.append(e)
             ie = row_index(e, 128, p128, 128, f"{n}_gi{j}")
             nisa.dma_copy(dst=wt[0:128, 0:KT, j * GU:(j + 1) * GU],
-                          src=gu_rows.ap(pattern=[[KT * GU, 128], [1, KT * GU]], offset=0,
-                                         vector_offset=ie, indirect_dim=0))  # 2D: a 3D source went to software DGE
+                          src=gu_rows.ap(pattern=[[KT * GU, 128], [GU, KT], [1, GU]], offset=0,
+                                         vector_offset=ie, indirect_dim=0))
         nisa.dma_copy(dst=wt[0:128, 0:KT, TOPK * GU:NB * GU],
                       src=w_sgu.ap(pattern=[[KT * GU, 128], [GU, KT], [1, GU]], offset=0))
         # down weights, chunk c = experts 2c and 2c + 1 (rows e * 64 + p % 64); the last chunk is shared
