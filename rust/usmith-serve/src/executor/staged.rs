@@ -24,15 +24,52 @@ use serde::Deserialize;
 use super::Phase;
 
 /// Names the engine writes every step (`StepInputs::named`); prefill's `block_table` is
-/// stored as `block_tables` when the program has no `block_table` tensor.
-pub const ENGINE_INPUTS: [&str; 6] = [
+/// stored as `block_tables` when the program has no `block_table` tensor, and likewise its
+/// `state_slot` as `state_slots` (prefill:1 runs the decode program). `state_slots` / `state_slot`
+/// (int32 state slot per decode row / for the chunk) exist only for models with per-sequence state.
+pub const ENGINE_INPUTS: [&str; 8] = [
     "tokens",
     "positions",
     "slots",
     "block_tables",
     "block_table",
     "seq_lens",
+    "state_slots",
+    "state_slot",
 ];
+
+/// The step input a program reads for engine input `name`: a prefill step's `block_table` and
+/// `state_slot` go to the decode program's `block_tables` / `state_slots` when the program has only
+/// those (prefill:1 runs the decode NEFF).
+pub fn input_key(name: &str, has: impl Fn(&str) -> bool) -> &str {
+    match name {
+        "block_table" if !has("block_table") => "block_tables",
+        "state_slot" if !has("state_slot") => "state_slots",
+        n => n,
+    }
+}
+
+/// Per-sequence state tensors (resident kind `seq_state`): `[state_slots, ...]`, one row per state
+/// slot. Returns the common slot count, or an error if the leading axes disagree.
+pub fn state_slot_count<'a>(shapes: impl IntoIterator<Item = (&'a str, &'a [usize])>) -> Result<Option<usize>> {
+    let mut n: Option<(usize, &str)> = None;
+    for (name, shape) in shapes {
+        let lead = *shape.first().with_context(|| format!("seq_state {name} has no slot axis"))?;
+        match n {
+            None => n = Some((lead, name)),
+            Some((m, other)) if m != lead => {
+                bail!("seq_state {name} has {lead} slots, {other} has {m}")
+            }
+            _ => {}
+        }
+    }
+    if let Some((m, name)) = n
+        && m < 2
+    {
+        bail!("seq_state {name}: {m} slots, need >= 2 (slot 0 is scratch)");
+    }
+    Ok(n.map(|(m, _)| m))
+}
 
 /// Inputs computed on the host from the engine inputs for a head-major paged KV cache
 /// `[pages, heads, page_size, d]` (the layout nkilib's attention_block_tkg reads):
@@ -329,6 +366,51 @@ pub fn step_input_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_slot_inputs_and_slot_count() {
+        let has = |n: &str| n == "state_slots" || n == "block_tables";
+        assert_eq!(input_key("state_slot", has), "state_slots");
+        assert_eq!(input_key("block_table", has), "block_tables");
+        assert_eq!(input_key("state_slot", |_| true), "state_slot");
+        assert_eq!(input_key("tokens", has), "tokens");
+        let c = CallSpec { neff: "x".into(), bind: HashMap::new(), ranks: 0 };
+        assert_eq!(resolve(&c, "state_slots", |_| false, false), Target::Input("state_slots".into()));
+        assert_eq!(resolve(&c, "state_slot", |_| false, true), Target::Input("state_slot".into()));
+        let (a, b) = ([9usize, 1024, 3], [9usize, 4, 128, 128]);
+        assert_eq!(state_slot_count([("c", &a[..]), ("r", &b[..])]).unwrap(), Some(9));
+        assert_eq!(state_slot_count(std::iter::empty()).unwrap(), None);
+        let bad = [8usize, 4, 128, 128];
+        assert!(state_slot_count([("c", &a[..]), ("r", &bad[..])]).is_err());
+        let one = [1usize, 3];
+        assert!(state_slot_count([("c", &one[..])]).is_err());
+    }
+
+    #[test]
+    fn qwen36_export_programs_parse() {
+        // the form usmith/runtime/export_qwen36.py writes
+        let p = progs(
+            r#"{"decode:8": {"calls": [{"neff": "decode_8", "bind": {"output_0": "next_tokens"}}],
+                              "paged_kv": {"heads": 1, "page_size": 32}},
+                "mixed:8": {"calls": [{"neff": "mixed_8", "bind": {"output_0": "next_tokens"}}],
+                             "paged_kv": {"heads": 1, "page_size": 32, "prior": 4096, "chunk": 1024}}}"#,
+        );
+        let neffs: HashMap<String, String> = [("decode_8", "neff/step_decode_8.neff"), ("mixed_8", "neff/step_mixed_8.neff")]
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect();
+        let (plans, index, _) = plans(&p, &neffs).unwrap();
+        let m = &plans[index[&(Phase::Mixed, 8)][0]];
+        assert_eq!(m.paged_kv.as_ref().map(|k| (k.prior, k.chunk)), Some((4096, 1024)));
+        assert_eq!(
+            resolve(&m.calls[0], "output_0", |_| false, true),
+            Target::Activation(NEXT_TOKENS.into())
+        );
+        assert_eq!(
+            resolve(&m.calls[0], "l0_conv_state", |n| n == "l0_conv_state", true),
+            Target::Resident("l0_conv_state".into())
+        );
+    }
 
     #[test]
     fn zero_prior_fits_only_a_chunk_at_position_zero() {
