@@ -82,10 +82,21 @@ def proj(w, x):
     return rbf(qkv), rbf(z), b.float(), a.float()
 
 
-def step_golden(w, qkv, z, b, a, conv, rec):
+def _split_bf16(yi):
+    """_split_heads with q, k (after the L2 norm) and v rounded to bf16, as the chunk kernel stores
+    them before gdn_cte (a bf16 model does the same)."""
+    rep = HV // HK
+    q, k, v = torch.split(yi, [HK * DK, HK * DK, HV * DV], dim=-1)
+    l2 = lambda t: t * torch.rsqrt((t * t).sum(-1, keepdim=True) + 1e-6)
+    q = rbf(l2(q.reshape(-1, HK, DK))).repeat_interleave(rep, dim=1) / DK ** 0.5
+    k = rbf(l2(k.reshape(-1, HK, DK))).repeat_interleave(rep, dim=1)
+    return q, k, rbf(v.reshape(-1, HV, DV))
+
+
+def step_golden(w, qkv, z, b, a, conv, rec, chunk_precision=False):
     """One token of the mixer from precomputed projections; returns (y [Hv*Dv], conv, rec)."""
     yi, cn = _conv_seq(w.conv_w, qkv[None], conv)
-    q, k, v = _split_heads(DIMS, TP, yi)
+    q, k, v = (_split_bf16 if chunk_precision else lambda t: _split_heads(DIMS, TP, t))(yi)
     g = -torch.exp(w.a_log) * torch.nn.functional.softplus(a + w.dt_bias)
     rn, o = _delta_step(rec, q[0], k[0], v[0], g, torch.sigmoid(b))
     y = (o * torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + DIMS.eps) * w.norm_w
@@ -93,10 +104,10 @@ def step_golden(w, qkv, z, b, a, conv, rec):
     return y, cn, rn
 
 
-def run_golden(w, qkv, z, b, a, conv, rec):
+def run_golden(w, qkv, z, b, a, conv, rec, chunk_precision=False):
     ys = []
     for t in range(qkv.shape[0]):
-        y, conv, rec = step_golden(w, qkv[t], z[t], b[t], a[t], conv, rec)
+        y, conv, rec = step_golden(w, qkv[t], z[t], b[t], a[t], conv, rec, chunk_precision)
         ys.append(y)
     return torch.stack(ys), conv, rec
 
@@ -179,7 +190,7 @@ def test_mixed_chunk_continues_warm_state(chunk, bsz):
     torch.manual_seed(4)
     chunk_in = proj(w, torch.randn(chunk, D))
     dec_in = proj(w, torch.randn(bsz, D))
-    y_ref, c_ref, r_ref = run_golden(w, *chunk_in, conv_c, rec_c)
+    y_ref, c_ref, r_ref = run_golden(w, *chunk_in, conv_c, rec_c, chunk_precision=True)
     yc, yd, cn_c, rn_c, cn_d, rn_d = mixed_call(w, chunk_in, dec_in, conv_c, rec_c, conv_d, rec_d, chunk)
     report(f"chunk {chunk} y", rel_l2(yc, y_ref), OUT_TOL)
     report(f"chunk {chunk} y last 128", rel_l2(f32(yc)[-128:], y_ref[-128:]), OUT_TOL)
@@ -232,7 +243,7 @@ def test_padded_chunk_leaves_state_of_real_tokens(pad):
     dec_in = proj(w, torch.randn(1, D))
     conv_d, rec_d = warm_state(w, 40, seed=9)
     real = tuple(t[:n] for t in chunk_in)
-    y_ref, c_ref, r_ref = run_golden(w, *real, conv_c, rec_c)
+    y_ref, c_ref, r_ref = run_golden(w, *real, conv_c, rec_c, chunk_precision=True)
     yc, _, cn_c, rn_c, _, _ = mixed_call(w, chunk_in, dec_in, conv_c, rec_c, conv_d[None], rec_d[None], chunk)
     report("padded chunk y (real rows)", rel_l2(f32(yc)[:n], y_ref), OUT_TOL)
     report("padded chunk rec", rel_l2(f32(rn_c).reshape(HV, DK, DV), r_ref), STATE_TOL)
