@@ -85,7 +85,7 @@ def gemv(x, w, name, B, out_dtype=nl.bfloat16, to_sbuf=False):
     xT = nl.ndarray((128, nk * B), dtype=x.dtype, buffer=nl.sbuf, name=f"{name}_xT")
     for kt in range(nk):
         kk = min(128, K - kt * 128)
-        tp = nl.ndarray((kk, B), dtype=nl.float32, buffer=nl.psum)
+        tp = nl.ndarray((kk, B), dtype=x.dtype, buffer=nl.psum)  # transpose keeps the input dtype (gen3+)
         nisa.nc_transpose(dst=tp, data=xs[0:B, kt * 128:kt * 128 + kk])
         nisa.tensor_copy(dst=xT[0:kk, kt * B:(kt + 1) * B], src=tp)
     out = nl.ndarray((B, N), dtype=out_dtype, buffer=nl.sbuf if to_sbuf else nl.hbm, name=f"{name}_out")
