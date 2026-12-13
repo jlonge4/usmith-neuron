@@ -7,8 +7,7 @@ One NEFF per step (the 8B lesson: each collective NEFF launch costs about 0.4 ms
 
 Per layer: RMSNorm (1 + w) -> mixer -> out-proj (row-parallel, partial sums in SBUF) -> SBUF all-reduce
 -> residual -> RMSNorm (1 + w) -> router top-8 + routed experts + shared expert -> SBUF all-reduce ->
-residual. The shared expert is expert 256 of ``moe_tkg``'s weight stack, selected for every token with
-affinity sigmoid(x . w_sgate), so router, routed and shared experts are one library call per layer.
+residual. The shared expert runs beside ``moe_tkg`` as two small matmuls, gated by sigmoid(x . w_sgate).
 
 Every intermediate is private HBM or SBUF (methodology/DEVICE.md: at LNC1 ``shared_hbm`` is one buffer
 per HBM pair). Buffer names carry ``L{i}_`` and nkilib's own SBUF names are prefixed with
@@ -37,7 +36,7 @@ ZW = HV * DV                          # 512
 GDN_N = CONV + ZW + 2 * HV            # in-proj columns: qkv | z | b | a
 HQ, HD, ROT = 2, 256, 64
 ATT_N = HQ * 2 * HD + 2 * HD          # q|gate per head, k, v
-E, TOPK, IE = 256, 8, 64              # routed experts; expert E is the shared expert
+E, TOPK, IE = 256, 8, 64              # routed experts, top-k, intermediate columns per rank
 HEAD_BIG = float(1 << 24)             # above any vocab index; float32 holds every index below it exactly
 
 
@@ -154,10 +153,14 @@ def attn_layer(i, h, B, group, cos, sin, slots, prior_idx, prior_len, prior_max,
     return all_reduce_residual(o, h, group, f"{s}_mix", B, True)
 
 
-def moe_block(i, h, B, group, ln2, router_w, router_b, w_gu, w_d, w_sgate):
-    """Router top-8 + routed experts + shared expert (expert E) + all-reduce + residual.
-    w_gu [E+1, D, 2, IE], w_d [E+1, IE, D] (this rank's 64 intermediate columns of every expert);
-    router_w [D, E], router_b [1, E] fp32, w_sgate [1, D] fp32 (replicated)."""
+def moe_block(i, h, B, group, ln2, router_w, router_b, w_gu, w_d, w_sgu, w_sd, w_sgate):
+    """Router top-8 + routed experts (moe_tkg) + gated shared expert + all-reduce + residual.
+    w_gu [E, D, 2, IE], w_d [E, IE, D] (this rank's 64 intermediate columns of every expert); shared
+    expert w_sgu [D, 2*IE] (gate then up), w_sd [IE, D]; router_w [D, E], router_b [1, E] fp32,
+    w_sgate [1, D] fp32 (replicated).
+
+    The shared expert is not folded into moe_tkg as expert E with top-(K+1): on the device that build
+    computed the router's 8th expert wrongly (validation, 2026-12-13), the simulator did not."""
     from nkilib.core.moe.moe_tkg.moe_tkg import moe_tkg
     from nkilib.core.router_topk.router_topk import router_topk
     from nkilib.core.utils.common_types import (
@@ -175,8 +178,22 @@ def moe_block(i, h, B, group, ln2, router_w, router_b, w_gu, w_d, w_sgate):
         router_topk(x=xn, w=router_w, w_bias=router_b, router_logits=logits, expert_affinities=aff,
                     expert_index=idx, act_fn=RouterActFnType.SOFTMAX, k=TOPK, x_hbm_layout=1,
                     x_sb_layout=0, router_pre_norm=True, norm_topk_prob=True)
+    with private_shared_hbm(), sbuf_name_scope(f"{s}_moe_"):
+        routed = moe_tkg(hidden_input=xn, expert_gate_up_weights=w_gu, expert_down_weights=w_d,
+                         expert_affinities=aff, expert_index=idx, is_all_expert=False,
+                         expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
+                         activation_fn=ActFnType.SiLU)
 
-    # shared-expert gate sigmoid(xn . w_sgate), one value per row
+    # shared expert: silu(xn @ g) * (xn @ u) @ w_sd, scaled by sigmoid(xn . w_sgate)
+    gu = gemv(xn, w_sgu, f"{s}_sgu", B, out_dtype=nl.float32, to_sbuf=True)  # [B, 2*IE]
+    g = nl.ndarray((B, IE), dtype=nl.float32, buffer=nl.sbuf, name=f"{s}_sg_g")
+    nisa.activation(g, op=nl.silu, data=gu[0:B, 0:IE])
+    act = nl.ndarray((B, IE), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{s}_sg_a")
+    nisa.tensor_tensor(act, g, gu[0:B, IE:2 * IE], nl.multiply)
+    act_h = nl.ndarray((B, IE), dtype=nl.bfloat16, buffer=nl.hbm, name=f"{s}_sg_ah")
+    nisa.dma_copy(dst=act_h, src=act)
+    sd = gemv(act_h, w_sd, f"{s}_sd", B, out_dtype=nl.float32, to_sbuf=True)  # [B, D]
+
     xs = nl.ndarray((B, D), dtype=nl.float32, buffer=nl.sbuf, name=f"{s}_sgx")
     nisa.dma_copy(dst=xs, src=xn)
     ws = nl.ndarray((B, D), dtype=nl.float32, buffer=nl.sbuf, name=f"{s}_sgw")
@@ -185,23 +202,13 @@ def moe_block(i, h, B, group, ln2, router_w, router_b, w_gu, w_d, w_sgate):
     sg = nl.ndarray((B, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"{s}_sg")
     nisa.tensor_reduce(dst=sg, op=nl.add, data=xs, axis=1)
     nisa.activation(sg, op=nl.sigmoid, data=sg)
+    nisa.tensor_scalar(sd, sd, op0=nl.multiply, operand0=sg)
 
-    # top-(K+1): the router's K experts plus the shared expert E with affinity sg
-    aff1 = nl.ndarray((B, E + 1), dtype=nl.float32, buffer=nl.hbm, name=f"{s}_ra1")
-    nisa.dma_copy(dst=aff1[0:B, 0:E], src=aff)
-    nisa.dma_copy(dst=aff1[0:B, E:E + 1], src=sg)
-    idx1 = nl.ndarray((B, TOPK + 1), dtype=nl.int32, buffer=nl.hbm, name=f"{s}_ri1")
-    nisa.dma_copy(dst=idx1[0:B, 0:TOPK], src=idx)
-    shared_id = nl.ndarray((B, 1), dtype=nl.int32, buffer=nl.sbuf, name=f"{s}_sid")
-    nisa.memset(shared_id, value=E)
-    nisa.dma_copy(dst=idx1[0:B, TOPK:TOPK + 1], src=shared_id)
-
-    with private_shared_hbm(), sbuf_name_scope(f"{s}_moe_"):
-        out = moe_tkg(hidden_input=xn, expert_gate_up_weights=w_gu, expert_down_weights=w_d,
-                      expert_affinities=aff1, expert_index=idx1, is_all_expert=False,
-                      expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
-                      activation_fn=ActFnType.SiLU)
-    return all_reduce_residual(out.reshape((B, D)), h, group, f"{s}_moe", B, False)
+    rt = nl.ndarray((B, D), dtype=nl.float32, buffer=nl.sbuf, name=f"{s}_rt_sb")
+    nisa.dma_copy(dst=rt, src=routed.reshape((B, D)))
+    tot = nl.ndarray((B, D), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{s}_moe_sb")
+    nisa.tensor_tensor(tot, rt, sd, nl.add)
+    return all_reduce_residual(tot, h, group, f"{s}_moe", B, True)
 
 
 # ------------------------------------------------------------------ prep and head
@@ -256,7 +263,7 @@ GDN_W = ("ln1", "w_in", "conv_w", "dt_bias", "a_log", "norm_w", "w_out")
 GDN_STATE = ("conv_state", "rec_state")
 ATT_W = ("ln1", "w_qkv", "q_norm", "k_norm", "w_o")
 ATT_STATE = ("k_cache", "v_cache")
-MOE_W = ("ln2", "router_w", "router_b", "w_gu", "w_d", "w_sgate")
+MOE_W = ("ln2", "router_w", "router_b", "w_gu", "w_d", "w_sgu", "w_sd", "w_sgate")
 
 
 def layer_args(i, kind):

@@ -224,7 +224,8 @@ def rank_inputs(m, r, tokens, positions, slots, prior_idx, prior_len):
             kc, vc = L["cache"][r]
             states += [bf(kc), bf(vc)]
         w_gu, w_d = L["moe"][r]
-        weights_ += [f32(L["ln2"]), bf(L["router"]), np.zeros((1, E), np.float32), bf(w_gu), bf(w_d), f32(L["sgate"])]
+        weights_ += [f32(L["ln2"]), bf(L["router"]), np.zeros((1, E), np.float32), bf(w_gu[:E]), bf(w_d[:E]),
+                     bf(w_gu[E].reshape(D, 2 * IE)), bf(w_d[E]), f32(L["sgate"])]
     return a + weights_ + states
 
 
