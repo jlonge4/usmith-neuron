@@ -91,3 +91,14 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - entitlement: per-layer floor ~70-75 us; head ~410 us
 - lesson: N/2N builds: DeltaNet+MoE 622 us/layer, attention+MoE 416 us/layer, fixed ~1150 us. 40 layers project to ~24 ms/step (~42 tok/s) vs a 3.25 ms floor. Next: profile one DeltaNet layer; suspects are the slot gather/scatter of the 256 KB recurrent state (512-column DMAs), the per-head DMA loops in the mixer body, and gemv tile sizes.
 - evidence: `campaigns/qwen3.6-35b-a3b/TACTICS.md`
+
+## T014 [kernel] decode step: slot state in one indirect DMA per row (via SBUF), gemv with one weight DMA per 512-column block and x transposed on the tensor engine -- **kept**
+- when: 2026-12-13T04:16:31+00:00, commit `8962c4f`
+- real-shape gg step us (2 DeltaNet+MoE layers); g 1828->1213, a 1536->1203, aa 1952->1630: 2450.0 -> 1619.0 (-33.9%)
+- entitlement: 3247.6
+- lesson: DeltaNet+MoE layer 622 -> 406 us, fixed cost ~1150 -> ~800 us; slot scatter/gather (345 us/layer) gone from the profile. Vector DGE indirect DMA needs an SBUF non-indirect side; nc_transpose PSUM tile must match input dtype
+
+## T015 [kernel] MoE decode as two gemvs (x stationary, 8 routed + shared expert weights streamed, one indirect DMA per expert) replacing moe_tkg's swapped one-column matmuls -- **reverted**
+- when: 2026-12-13T04:16:31+00:00, commit `8895d3e`
+- real-shape gg step us; g 1213->1350: 1619.0 -> 1878.0 (+16.0%)
+- lesson: Correct in the simulator but slower: the gate-up expert gather (indirect into a [128,16,1152] SBUF tile) ran on GpSimd software DGE at ~167 us/layer with both 3D and 2D indirect sources, plus ~200 us unattributed GpSimd; 48 x 512-column matmuls took 47 us. Retry with one 2D [128,2048] SBUF tile per expert (like the down gather, 5 us) before dropping
