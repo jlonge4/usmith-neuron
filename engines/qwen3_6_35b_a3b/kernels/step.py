@@ -244,7 +244,7 @@ def prep_body(tokens, positions, embed, cos_table, sin_table):
 
 def head_body(h, B, group, norm1p, lm_head, vocab_base):
     """Final norm, this rank's vocab columns (fp32 logits), local max, all-gather of (max, global index),
-    global argmax. Ties across ranks pick the lowest index. vocab_base [B, 1] fp32 = rank * V/TP."""
+    global argmax. Ties across ranks pick the lowest index. vocab_base [1, 1] fp32 = rank * V/TP."""
     from nkilib.core.max.cascaded_max import cascaded_max
     vr = lm_head.shape[1]
     xn = rms1p(h, norm1p, "head_xn", B)
@@ -258,7 +258,7 @@ def head_body(h, B, group, norm1p, lm_head, vocab_base):
     ix = nl.ndarray((B, 1), dtype=nl.float32, buffer=nl.sbuf, name="head_ix")
     nisa.dma_copy(dst=ix, src=idx.reshape((B, 1)))
     vb = nl.ndarray((B, 1), dtype=nl.float32, buffer=nl.sbuf, name="head_vb")
-    nisa.dma_copy(dst=vb, src=vocab_base)
+    nisa.dma_copy(dst=vb, src=vocab_base.ap(pattern=[[0, B], [1, 1]], offset=0))
     gi = nl.ndarray((B, 1), dtype=nl.float32, buffer=nl.sbuf, name="head_gi")
     nisa.tensor_tensor(gi, ix, vb, nl.add)
     gv = nl.ndarray((B, TP), dtype=nl.float32, buffer=nl.sbuf, name="head_gv")

@@ -232,7 +232,7 @@ def slot_states(m, r, conv, rec):
 def rank_inputs(m, r, tokens, positions, slots, prior_idx, prior_len):
     a = [tokens.numpy().astype(np.int32), positions.numpy().astype(np.int32), bf(m.embed),
          f32(m.cos), f32(m.sin), slots.numpy().astype(np.int32), prior_idx, prior_len, state_slot_ids(m.bsz),
-         f32(m.final_norm), bf(m.lm_head[r]), np.full((m.bsz, 1), r * (V // TP), np.float32)]
+         f32(m.final_norm), bf(m.lm_head[r]), np.full((1, 1), r * (V // TP), np.float32)]
     weights_, states = [], []
     for L in m.layers:
         if L["kind"] == "g":

@@ -217,6 +217,43 @@ def shard_layer(ck: Checkpoint, cfg: Qwen36Config, i: int, tp: int, r: int, expe
     return out
 
 
+# Step-kernel layout (engines/qwen3_6_35b_a3b/kernels/step.py): names and the tensors it takes.
+STEP_FP32 = {"ln1", "ln2", "final_norm", "w_sgate", "router_b", "dt_bias", "a_log", "cos_table", "sin_table",
+             "vocab_base"}
+ROPE_THETA, ROTARY = 1e7, 64
+
+
+def step_layer(d: dict, linear: bool) -> dict:
+    """One rank's layer tensors in the step kernel's layout: RMSNorm weights as fp32 [1, D] = 1 + w,
+    the DeltaNet in-projections fused [D, qkv | z | b | a], attention q|gate, k, v fused [D, 1536],
+    the router bias (zeros) and the shared-expert gate as fp32 [1, D]."""
+    f32 = lambda a: np.asarray(_f(a), dtype=np.float32)
+    out = {"ln1": (1.0 + f32(d["ln1"]))[None], "ln2": (1.0 + f32(d["ln2"]))[None]}
+    if linear:
+        out["w_in"] = np.concatenate([_f(d["wqkv"]), _f(d["wz"]), _f(d["wb"]), _f(d["wa"])], axis=1)
+        out.update({k: d[k] for k in ("conv_w", "norm_w", "w_out")})
+        out.update({k: f32(d[k]) for k in ("dt_bias", "a_log")})
+    else:
+        out["w_qkv"] = np.concatenate([_f(d["wqgate"]), _f(d["wk"]), _f(d["wv"])], axis=1)
+        out.update({"q_norm": d["q_norm"], "k_norm": d["k_norm"], "w_o": d["wo"]})
+    out.update({"router_w": d["router"], "router_b": np.zeros((1, np.shape(d["router"])[1]), np.float32),
+                "w_gu": d["w_gu"], "w_d": d["w_d"], "w_sgu": d["w_sgu"], "w_sd": d["w_sd"],
+                "w_sgate": f32(d["w_sgate"]).reshape(1, -1)})
+    return out
+
+
+def step_globals(d: dict, tp: int, r: int, max_pos: int) -> dict:
+    """Embedding, head shard, final norm (fp32 1 + w), rotary cos/sin tables [max_pos, ROTARY/2] and
+    this rank's vocab offset [1, 1]."""
+    inv = 1.0 / (ROPE_THETA ** (np.arange(0, ROTARY, 2, dtype=np.float64) / ROTARY))
+    ang = np.arange(max_pos, dtype=np.float64)[:, None] * inv[None]
+    vr = np.shape(d["lm_head"])[1]
+    return {"embed": d["embed"], "lm_head": d["lm_head"],
+            "final_norm": (1.0 + np.asarray(_f(d["norm"]), np.float32))[None],
+            "cos_table": np.cos(ang).astype(np.float32), "sin_table": np.sin(ang).astype(np.float32),
+            "vocab_base": np.full((1, 1), r * vr, np.float32)}
+
+
 def fp32_source(i: int | None, name: str) -> str | None:
     """The HF tensor behind ``name`` when it is one that keeps an fp32 checkpoint dtype (A_log, dt_bias
     and the norm weights); None for every other tensor (cast to the device dtype)."""
@@ -303,7 +340,8 @@ def export_qwen36(ck: Checkpoint, cfg: Qwen36Config, out_dir, *, tp: int, layout
     resident = []
 
     def write(name: str, per_rank: list, src: str | None):
-        dt = "fp32" if src is not None and ck.is_fp32(src) else dtype
+        base = name.split("_", 1)[1] if name[:1] == "l" and name.split("_", 1)[0][1:].isdigit() else name
+        dt = "fp32" if base in STEP_FP32 or (src is not None and ck.is_fp32(src)) else dtype
         files = []
         for r, a in enumerate(per_rank):
             a = np.ascontiguousarray(np.asarray(a).astype(_np_dtype(dt)))
@@ -318,13 +356,15 @@ def export_qwen36(ck: Checkpoint, cfg: Qwen36Config, out_dir, *, tp: int, layout
         resident.append({"name": name, "kind": "weight", "shape": shape, "dtype": dt,
                          "bytes": int(np.prod(shape)) * DTYPE_BYTES[dt], "files": files})
 
-    ranks = [shard_globals(ck, cfg, tp, r) for r in range(tp)]
+    max_pos = layout["page_size"] * layout["max_pages_per_seq"]
+    ranks = [step_globals(shard_globals(ck, cfg, tp, r), tp, r, max_pos) for r in range(tp)]
     for k in ranks[0]:
         write(k, [w[k] for w in ranks], fp32_source(None, k))
     del ranks
     for i in range(cfg.layers):
         experts = ck.experts(i, cfg)  # read once per layer, sliced per rank
-        ranks = [shard_layer(ck, cfg, i, tp, r, experts) for r in range(tp)]
+        ranks = [step_layer(shard_layer(ck, cfg, i, tp, r, experts), cfg.layer_types[i] == LINEAR)
+                 for r in range(tp)]
         for k in ranks[0]:
             write(f"l{i}_{k}", [w[k] for w in ranks], fp32_source(i, k))
         del ranks, experts

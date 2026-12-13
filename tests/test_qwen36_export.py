@@ -96,7 +96,37 @@ def load_ranks(out, manifest) -> list:
             a = np.fromfile(out / f, dtype=_np_dtype(t["dtype"]))
             assert a.nbytes == t["bytes"]
             ranks[r][t["name"]] = a.reshape(t["shape"])
-    return ranks
+    return [unstep(w) for w in ranks]
+
+
+def unstep(w: dict) -> dict:
+    """The step kernel's layout back in the shard functions' names, so the checks below compare each
+    piece with the checkpoint: w_in = [wqkv | wz | wb | wa], w_qkv = [wqgate | wk | wv], norms 1 + w."""
+    out = dict(w)
+    out["norm"] = out.pop("final_norm")[0] - 1.0
+    for k in list(w):
+        L, _, n = k.partition("_")
+        if not (L[:1] == "l" and L[1:].isdigit()):
+            continue
+        L += "_"
+        if n in ("ln1", "ln2"):
+            out[k] = w[k][0] - 1.0
+        elif n == "w_in":
+            c, z, h = w[L + "conv_w"].shape[0], w[L + "w_out"].shape[0], w[L + "dt_bias"].shape[0]
+            m = out.pop(k)
+            out[L + "wqkv"], out[L + "wz"] = m[:, :c], m[:, c:c + z]
+            out[L + "wb"], out[L + "wa"] = m[:, c + z:c + z + h], m[:, c + z + h:]
+        elif n == "w_qkv":
+            hd, m = w[L + "q_norm"].shape[0], out.pop(k)
+            q = 2 * w[L + "w_o"].shape[0]
+            out[L + "wqgate"], out[L + "wk"], out[L + "wv"] = m[:, :q], m[:, q:q + hd], m[:, q + hd:]
+        elif n == "w_o":
+            out[L + "wo"] = out.pop(k)
+        elif n == "router_w":
+            out[L + "router"] = out.pop(k)
+        elif n == "w_sgate":
+            out[k] = w[k].reshape(-1, 1)
+    return out
 
 
 @pytest.fixture(scope="module")
@@ -209,7 +239,7 @@ def test_manifest_states_dtypes_and_programs(hub_export):
             assert f"l{i}_conv_state" not in res
         assert res[f"l{i}_w_gu"]["shape"] == [16, TINY.hidden, 2, 64]
         assert all(t["files"] == [] for t in m["resident"] if t["kind"] != "weight")
-    assert res["l0_wqkv"]["dtype"] == "bf16"
+    assert res["l0_w_in"]["dtype"] == "bf16"
     assert sorted(m["programs"]) == ["decode:1", "decode:8", "mixed:8", "prefill:16", "prefill:32"]
     assert m["programs"]["mixed:8"]["paged_kv"] == {"heads": 1, "page_size": 4, "prior": 32, "chunk": 16}
     assert m["neffs"]["decode_8"] == "neff/step_decode_8.neff"
@@ -287,8 +317,8 @@ def test_matches_the_goldens_on_a_transformers_model(tmp_path):
                       decode_buckets=[1, 8], prefill_buckets=[16])
     ranks = load_ranks(out, m)
     res = {t["name"]: t for t in m["resident"]}
-    assert res["l0_a_log"]["dtype"] == res["l0_ln1"]["dtype"] == res["norm"]["dtype"] == "fp32"  # fp32 checkpoint
-    assert res["l0_wqkv"]["dtype"] == "bf16"
+    assert res["l0_a_log"]["dtype"] == res["l0_ln1"]["dtype"] == res["final_norm"]["dtype"] == "fp32"  # fp32 checkpoint
+    assert res["l0_w_in"]["dtype"] == "bf16"
 
     def eq(got, want, what):
         want = np.asarray(want.detach().float().numpy()).astype(got.dtype)
@@ -298,7 +328,8 @@ def test_matches_the_goldens_on_a_transformers_model(tmp_path):
     for r, w in enumerate(ranks):
         for i, layer in enumerate(model.model.layers):
             L = f"l{i}_"
-            eq(w[L + "ln1"], layer.input_layernorm.weight, "ln1")
+            np.testing.assert_allclose(w[L + "ln1"], layer.input_layernorm.weight.detach().float().numpy(),
+                                       rtol=0, atol=1e-6, err_msg="ln1")
             if cfg.layer_types[i] == "linear_attention":
                 gr = shard_hf_layer(layer.linear_attn, dims, TP, r)
                 for name, want in (("wqkv", gr.w_qkv.T), ("conv_w", gr.conv_w), ("wz", gr.w_z.T), ("wb", gr.w_b.T),
@@ -337,3 +368,15 @@ def test_usmith_export_cli(tmp_path):
     assert (m["tp"], m["state_slots"], m["eos_id"], m["mixed_chunk"]) == (8, 9, 7, 1024)
     assert m["layout"]["page_size"] == 32 and min(m["programs"]) == "decode:1"
     assert len(load_ranks(tmp_path / "out", m)) == 8
+
+
+def test_step_globals_rotary_and_vocab_base(hub_export):
+    _, m, ranks = hub_export
+    max_pos = LAYOUT["page_size"] * LAYOUT["max_pages_per_seq"]
+    inv = 1.0 / (1e7 ** (np.arange(0, 64, 2) / 64))
+    for r, w in enumerate(ranks):
+        assert w["cos_table"].shape == (max_pos, 32) and w["cos_table"].dtype == np.float32
+        np.testing.assert_allclose(w["cos_table"][5], np.cos(5 * inv), rtol=1e-6)
+        np.testing.assert_allclose(w["sin_table"][5], np.sin(5 * inv), rtol=1e-6)
+        assert w["vocab_base"].shape == (1, 1) and w["vocab_base"][0, 0] == r * w["lm_head"].shape[1]
+        assert w["l0_router_b"].dtype == np.float32 and not w["l0_router_b"].any()
