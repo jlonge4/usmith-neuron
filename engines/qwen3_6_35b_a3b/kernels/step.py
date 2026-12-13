@@ -233,21 +233,153 @@ def attn_layer(i, h, B, group, cos, sin, slots, prior_idx, prior_len, prior_max,
     return all_reduce_residual(o, h, group, f"{s}_mix", B, True)
 
 
+def bcast_f32(src, off, R, name):
+    """SBUF fp32 [R, 1]: the int32 src[off] (src flat, HBM) on every one of R partitions."""
+    si = nl.ndarray((R, 1), dtype=nl.int32, buffer=nl.sbuf, name=f"{name}_i")
+    nisa.dma_copy(dst=si, src=src.ap(pattern=[[0, R], [1, 1]], offset=off))
+    sf = nl.ndarray((R, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_f")
+    nisa.tensor_copy(dst=sf, src=si)
+    return sf
+
+
+def part_iota(R, name, mod=None):
+    """SBUF fp32 [R, 1]: the partition index p (p % mod with ``mod``, for mod dividing R)."""
+    io = nl.ndarray((R, 1), dtype=nl.int32, buffer=nl.sbuf, name=f"{name}_ii")
+    nisa.iota(io, [[0, 1]], offset=0, channel_multiplier=1)
+    f = nl.ndarray((R, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_if")
+    nisa.tensor_copy(dst=f, src=io)
+    if mod:
+        for q in range(mod, R, mod):
+            nisa.tensor_scalar(f[q:q + mod], f[q:q + mod], op0=nl.subtract, operand0=float(q))
+    return f
+
+
+def row_index(ef, scale, add, R, name, const=0.0):
+    """SBUF int32 [R, 1] = ef * scale + add (a tile, or None) + const: fp32 math (exact below 2^24)."""
+    t = nl.ndarray((R, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_t")
+    nisa.tensor_scalar(t, ef, op0=nl.multiply, operand0=float(scale), op1=nl.add, operand1=float(const))
+    if add is not None:
+        nisa.tensor_tensor(t, t, add, nl.add)
+    ix = nl.ndarray((R, 1), dtype=nl.int32, buffer=nl.sbuf, name=f"{name}_x")
+    nisa.tensor_copy(dst=ix, src=t)
+    return ix
+
+
+NB = TOPK + 1  # expert blocks per row: the router's 8, then the shared expert
+GU = 2 * IE  # gate-up columns per expert (gate then up)
+KT = D // 128  # k = p * KT + kt: each partition's 16 k values are contiguous rows of the weights
+
+
+def moe_experts(i, xn, aff, idx, w_gu, w_d, w_sgu, w_sd, w_sgate, B):
+    """The 8 routed experts and the shared expert for each row, as two gemvs.
+
+    Gate-up: x [1, D] @ [D, 9 * 128] (the 8 picked experts' [D, 128] blocks, then the shared one).
+    x is the stationary operand and the weights stream as the moving one, 512 columns per matmul,
+    48 matmuls per row (nkilib's selective-expert path swaps the operands: 256 one-column matmuls
+    with a 128 x 128 weight load each). With k = p * 16 + kt, partition p of an expert block is one
+    contiguous 4 KB weight row, so each expert arrives in one indirect DMA (row e * 128 + p).
+
+    Down: act [1, 9 * 64] @ [9 * 64, D], contracted on partitions in 128-row chunks (two experts per
+    chunk); each partition's activation is scaled by its expert's weight first (the router's
+    normalized top-8 affinity, or sigmoid(x . w_sgate) for the shared expert).
+    Returns SBUF bf16 [B, D]."""
+    s = f"S{i}"
+    tot = nl.ndarray((B, D), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{s}_ex_tot")
+    gu_rows = w_gu.reshape((E * 128, KT * GU))
+    d_rows = w_d.reshape((E * IE, D))
+    aff_rows = aff.reshape((B * E, 1))
+    idx_flat = idx.reshape((B * TOPK,))
+    p128 = part_iota(128, f"{s}_p128")
+    p64 = part_iota(128, f"{s}_p64", mod=IE)
+    nc = (NB * IE + 127) // 128
+    for r in range(B):
+        n = f"{s}_ex{r}"
+        xT = nl.ndarray((128, KT), dtype=xn.dtype, buffer=nl.sbuf, name=f"{n}_xT")
+        nisa.dma_copy(dst=xT, src=xn.ap(pattern=[[KT, 128], [1, KT]], offset=r * D))
+        # gate-up weights [128, 16, 9 * 128]: one indirect DMA per routed expert, then the shared block
+        wt = nl.ndarray((128, KT, NB * GU), dtype=w_gu.dtype, buffer=nl.sbuf, name=f"{n}_wt")
+        ef = []
+        for j in range(TOPK):
+            e = bcast_f32(idx_flat, r * TOPK + j, 128, f"{n}_e{j}")
+            ef.append(e)
+            ie = row_index(e, 128, p128, 128, f"{n}_gi{j}")
+            nisa.dma_copy(dst=wt[0:128, 0:KT, j * GU:(j + 1) * GU],
+                          src=gu_rows.ap(pattern=[[KT * GU, 128], [GU, KT], [1, GU]], offset=0,
+                                         vector_offset=ie, indirect_dim=0))
+        nisa.dma_copy(dst=wt[0:128, 0:KT, TOPK * GU:NB * GU],
+                      src=w_sgu.ap(pattern=[[KT * GU, 128], [GU, KT], [1, GU]], offset=0))
+        # down weights, chunk c = experts 2c and 2c + 1 (rows e * 64 + p % 64); the last chunk is shared
+        wd, wq = [], nl.ndarray((128, nc), dtype=nl.float32, buffer=nl.sbuf, name=f"{n}_wq")
+        for c in range(nc):
+            kk = min(128, NB * IE - c * 128)
+            t = nl.ndarray((kk, D), dtype=w_d.dtype, buffer=nl.sbuf, name=f"{n}_wd{c}")
+            if c * 2 < TOPK:
+                ec = nl.ndarray((128, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"{n}_ec{c}")
+                nisa.tensor_copy(dst=ec[0:IE], src=ef[2 * c][0:IE])
+                nisa.tensor_copy(dst=ec[IE:128], src=ef[2 * c + 1][IE:128])
+                di = row_index(ec, IE, p64, 128, f"{n}_di{c}")
+                nisa.dma_copy(dst=t, src=d_rows.ap(pattern=[[D, 128], [1, D]], offset=0, vector_offset=di,
+                                                   indirect_dim=0))
+                aidx = row_index(ec, 1, None, 128, f"{n}_aa{c}", const=float(r * E))
+                nisa.dma_copy(dst=wq[0:128, c:c + 1],
+                              src=aff_rows.ap(pattern=[[1, 128], [1, 1]], offset=0, vector_offset=aidx,
+                                              indirect_dim=0))
+            else:
+                nisa.dma_copy(dst=t, src=w_sd)
+            wd.append((t, kk))
+        # shared-expert gate on the shared chunk's partitions: sigmoid(x . w_sgate)
+        kk_s = wd[-1][1]
+        xs = nl.ndarray((kk_s, D), dtype=nl.float32, buffer=nl.sbuf, name=f"{n}_sgx")
+        nisa.dma_copy(dst=xs, src=xn.ap(pattern=[[0, kk_s], [1, D]], offset=r * D))
+        ws = nl.ndarray((kk_s, D), dtype=nl.float32, buffer=nl.sbuf, name=f"{n}_sgw")
+        nisa.dma_copy(dst=ws, src=w_sgate.ap(pattern=[[0, kk_s], [1, D]], offset=0))
+        nisa.tensor_tensor(xs, xs, ws, nl.multiply)
+        nisa.tensor_reduce(dst=wq[0:kk_s, nc - 1:nc], op=nl.add, data=xs, axis=1)
+        nisa.activation(wq[0:kk_s, nc - 1:nc], op=nl.sigmoid, data=wq[0:kk_s, nc - 1:nc])
+        # gate-up matmuls: per kt, the 1-column x^T stays loaded for the 512-column weight blocks
+        blocks = [(c0, min(c0 + 512, NB * GU)) for c0 in range(0, NB * GU, 512)]
+        ps = [nl.ndarray((1, c1 - c0), dtype=nl.float32, buffer=nl.psum) for c0, c1 in blocks]
+        for kt in range(KT):
+            for (c0, c1), p_ in zip(blocks, ps):
+                nisa.nc_matmul(dst=p_, stationary=xT[0:128, kt:kt + 1], moving=wt[0:128, kt, c0:c1],
+                               accumulate=kt > 0)
+        gu = nl.ndarray((1, NB * GU), dtype=nl.float32, buffer=nl.sbuf, name=f"{n}_gu")
+        for (c0, c1), p_ in zip(blocks, ps):
+            nisa.tensor_copy(dst=gu[0:1, c0:c1], src=p_)
+        act = nl.ndarray((1, NB * IE), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{n}_act")
+        g = nl.ndarray((1, IE), dtype=nl.float32, buffer=nl.sbuf, name=f"{n}_g")
+        for j in range(NB):
+            nisa.activation(g, op=nl.silu, data=gu[0:1, j * GU:j * GU + IE])
+            nisa.tensor_tensor(act[0:1, j * IE:(j + 1) * IE], g, gu[0:1, j * GU + IE:(j + 1) * GU], nl.multiply)
+        # down: act^T chunks on partitions, scaled per partition by the expert weight
+        pd = [nl.ndarray((1, 512), dtype=nl.float32, buffer=nl.psum) for _ in range(D // 512)]
+        for c, (t, kk) in enumerate(wd):
+            tp = nl.ndarray((kk, 1), dtype=nl.bfloat16, buffer=nl.psum)
+            nisa.nc_transpose(dst=tp, data=act[0:1, c * 128:c * 128 + kk])
+            aT = nl.ndarray((kk, 1), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{n}_aT{c}")
+            nisa.tensor_scalar(aT, tp, op0=nl.multiply, operand0=wq[0:kk, c:c + 1])
+            for q, p_ in enumerate(pd):
+                nisa.nc_matmul(dst=p_, stationary=aT, moving=t[0:kk, q * 512:(q + 1) * 512], accumulate=c > 0)
+        if B == 1:
+            for q, p_ in enumerate(pd):
+                nisa.tensor_copy(dst=tot[0:1, q * 512:(q + 1) * 512], src=p_)
+        else:  # a row's result sits on partition 0: through HBM to partition r
+            o = nl.ndarray((1, D), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{n}_o")
+            for q, p_ in enumerate(pd):
+                nisa.tensor_copy(dst=o[0:1, q * 512:(q + 1) * 512], src=p_)
+            oh = nl.ndarray((1, D), dtype=nl.bfloat16, buffer=nl.hbm, name=f"{n}_oh")
+            nisa.dma_copy(dst=oh, src=o)
+            nisa.dma_copy(dst=tot[r:r + 1, 0:D], src=oh)
+    return tot
+
+
 def moe_block(i, h, B, group, ln2, router_w, router_b, w_gu, w_d, w_sgu, w_sd, w_sgate):
-    """Router top-8 + routed experts (moe_tkg) + gated shared expert + all-reduce + residual.
+    """Router top-8 + routed and shared experts (moe_experts) + all-reduce + residual.
     w_gu [E, D, 2, IE], w_d [E, IE, D] (this rank's 64 intermediate columns of every expert); shared
     expert w_sgu [D, 2*IE] (gate then up), w_sd [IE, D]; router_w [D, E], router_b [1, E] fp32,
-    w_sgate [1, D] fp32 (replicated).
-
-    The shared expert is not folded into moe_tkg as expert E with top-(K+1): on the device that build
-    computed the router's 8th expert wrongly (validation, 2026-12-13), the simulator did not."""
-    from nkilib.core.moe.moe_tkg.moe_tkg import moe_tkg
+    w_sgate [1, D] fp32 (replicated)."""
     from nkilib.core.router_topk.router_topk import router_topk
-    from nkilib.core.utils.common_types import (
-        ActFnType,
-        ExpertAffinityScaleMode,
-        RouterActFnType,
-    )
+    from nkilib.core.utils.common_types import RouterActFnType
 
     s = f"S{i}"
     xn = rms1p(h, ln2, f"{s}_xm", B)
@@ -258,36 +390,7 @@ def moe_block(i, h, B, group, ln2, router_w, router_b, w_gu, w_d, w_sgu, w_sd, w
         router_topk(x=xn, w=router_w, w_bias=router_b, router_logits=logits, expert_affinities=aff,
                     expert_index=idx, act_fn=RouterActFnType.SOFTMAX, k=TOPK, x_hbm_layout=1,
                     x_sb_layout=0, router_pre_norm=True, norm_topk_prob=True)
-    with private_shared_hbm(), sbuf_name_scope(f"{s}_moe_"):
-        routed = moe_tkg(hidden_input=xn, expert_gate_up_weights=w_gu, expert_down_weights=w_d,
-                         expert_affinities=aff, expert_index=idx, is_all_expert=False,
-                         expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
-                         activation_fn=ActFnType.SiLU)
-
-    # shared expert: silu(xn @ g) * (xn @ u) @ w_sd, scaled by sigmoid(xn . w_sgate)
-    gu = gemv(xn, w_sgu, f"{s}_sgu", B, out_dtype=nl.float32, to_sbuf=True)  # [B, 2*IE]
-    g = nl.ndarray((B, IE), dtype=nl.float32, buffer=nl.sbuf, name=f"{s}_sg_g")
-    nisa.activation(g, op=nl.silu, data=gu[0:B, 0:IE])
-    act = nl.ndarray((B, IE), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{s}_sg_a")
-    nisa.tensor_tensor(act, g, gu[0:B, IE:2 * IE], nl.multiply)
-    act_h = nl.ndarray((B, IE), dtype=nl.bfloat16, buffer=nl.hbm, name=f"{s}_sg_ah")
-    nisa.dma_copy(dst=act_h, src=act)
-    sd = gemv(act_h, w_sd, f"{s}_sd", B, out_dtype=nl.float32, to_sbuf=True)  # [B, D]
-
-    xs = nl.ndarray((B, D), dtype=nl.float32, buffer=nl.sbuf, name=f"{s}_sgx")
-    nisa.dma_copy(dst=xs, src=xn)
-    ws = nl.ndarray((B, D), dtype=nl.float32, buffer=nl.sbuf, name=f"{s}_sgw")
-    nisa.dma_copy(dst=ws, src=w_sgate.ap(pattern=[[0, B], [1, D]], offset=0))
-    nisa.tensor_tensor(xs, xs, ws, nl.multiply)
-    sg = nl.ndarray((B, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"{s}_sg")
-    nisa.tensor_reduce(dst=sg, op=nl.add, data=xs, axis=1)
-    nisa.activation(sg, op=nl.sigmoid, data=sg)
-    nisa.tensor_scalar(sd, sd, op0=nl.multiply, operand0=sg)
-
-    rt = nl.ndarray((B, D), dtype=nl.float32, buffer=nl.sbuf, name=f"{s}_rt_sb")
-    nisa.dma_copy(dst=rt, src=routed.reshape((B, D)))
-    tot = nl.ndarray((B, D), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{s}_moe_sb")
-    nisa.tensor_tensor(tot, rt, sd, nl.add)
+    tot = moe_experts(i, xn, aff, idx, w_gu, w_d, w_sgu, w_sd, w_sgate, B)
     return all_reduce_residual(tot, h, group, f"{s}_moe", B, True)
 
 
