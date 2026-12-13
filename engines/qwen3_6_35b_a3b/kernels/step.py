@@ -159,15 +159,17 @@ def slot_index(slots, b, R, name):
 
 def slot_rows(state, R, C, slots, B, name):
     """Gather each row's slot of ``state`` (viewed [S * R, C]) into private HBM [B * R, C]: one
-    indirect DMA of R partitions per row (the 256 KB recurrent state in 4 KB rows, not 512 pieces)."""
+    indirect DMA of R partitions per row (the 256 KB recurrent state in 4 KB rows, not 512 pieces).
+    The non-indirect side of a vector-DGE DMA must be SBUF, so each row lands in SBUF first."""
     S = state.shape[0]
     view = state.reshape((S * R, C))
     out = nl.ndarray((B * R, C), dtype=state.dtype, buffer=nl.hbm, name=name)
     idx = []
     for b in range(B):
         ib = slot_index(slots, b, R, f"{name}{b}")
-        nisa.dma_copy(dst=out[b * R:(b + 1) * R, 0:C],
-                      src=view.ap(pattern=[[C, R], [1, C]], offset=0, vector_offset=ib, indirect_dim=0))
+        t = nl.ndarray((R, C), dtype=state.dtype, buffer=nl.sbuf, name=f"{name}{b}_sb")
+        nisa.dma_copy(dst=t, src=view.ap(pattern=[[C, R], [1, C]], offset=0, vector_offset=ib, indirect_dim=0))
+        nisa.dma_copy(dst=out[b * R:(b + 1) * R, 0:C], src=t)
         idx.append(ib)
     return out, idx
 
@@ -177,8 +179,9 @@ def slot_store(state, R, C, rows, idx, B):
     S = state.shape[0]
     view = state.reshape((S * R, C))
     for b in range(B):
-        nisa.dma_copy(dst=view.ap(pattern=[[C, R], [1, C]], offset=0, vector_offset=idx[b], indirect_dim=0),
-                      src=rows[b * R:(b + 1) * R, 0:C])
+        t = nl.ndarray((R, C), dtype=state.dtype, buffer=nl.sbuf)
+        nisa.dma_copy(dst=t, src=rows[b * R:(b + 1) * R, 0:C])
+        nisa.dma_copy(dst=view.ap(pattern=[[C, R], [1, C]], offset=0, vector_offset=idx[b], indirect_dim=0), src=t)
 
 
 # state views: conv [S, CONV, 3] as [S * 8, 384] bf16; recurrent [S, HV, DK, DV] as [S * 64, 1024] fp32
