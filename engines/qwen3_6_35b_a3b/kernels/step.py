@@ -126,10 +126,22 @@ def all_reduce_residual(part, h, group, name, B, in_sbuf):
 
 
 # ------------------------------------------------------------------ layers
-def gdn_layer(i, h, B, group, ln1, w_in, conv_w, dt_bias, a_log, norm_w, w_out, conv_state, rec_state):
-    """Gated DeltaNet mixer + out-proj + all-reduce + residual. conv_state [B, CONV, 3] bf16 and
-    rec_state [B*HV, DK, DV] fp32 are this layer's state tensors, updated in place."""
+def gdn_layer(i, h, B, group, state_slots, ln1, w_in, conv_w, dt_bias, a_log, norm_w, w_out,
+              conv_state, rec_state):
+    """Gated DeltaNet mixer + out-proj + all-reduce + residual.
+
+    conv_state [S, CONV, 3] bf16 and rec_state [S, HV, DK, DV] fp32 hold one row per sequence slot;
+    row b of the step reads and writes slot state_slots[b] in place (padded rows use slot 0, never read
+    for a real row). The host zeroes a slot before a request's first chunk."""
+    from nkilib.experimental.misc.gather import gather
+
+    from engines.qwen3_6_35b_a3b.kernels.kv_write import _store_rows
     t, s = f"L{i}", f"S{i}"  # t: the mixer bodies' names; s: this function's own
+    S = conv_state.shape[0]
+    cw, rw = CONV * 3, HV * DK * DV
+    with private_shared_hbm():
+        conv_rows = gather(conv_state.reshape((S, cw)), 0, state_slots)
+        rec_rows = gather(rec_state.reshape((S, rw)), 0, state_slots)
     xn = rms1p(h, ln1, f"{s}_xn", B)
     p = gemv(xn, w_in, f"{s}_in", B, out_dtype=nl.float32, to_sbuf=True)
     qkv = cols(p, 0, CONV, nl.bfloat16, f"{s}_qkv", B)
@@ -138,9 +150,10 @@ def gdn_layer(i, h, B, group, ln1, w_in, conv_w, dt_bias, a_log, norm_w, w_out, 
     a = cols(p, CONV + ZW + HV, GDN_N, nl.float32, f"{s}_a", B)
     with private_shared_hbm():
         y, conv_new, rec_new = gdn_decode_body(qkv, z, b, a, conv_w, dt_bias, a_log, norm_w,
-                                               conv_state, rec_state, B, HK, HV, DK, DV, t)
-    nisa.dma_copy(dst=conv_state, src=conv_new)
-    nisa.dma_copy(dst=rec_state, src=rec_new)
+                                               conv_rows.reshape((B, CONV, 3)),
+                                               rec_rows.reshape((B * HV, DK, DV)), B, HK, HV, DK, DV, t)
+    _store_rows(conv_state.reshape((S, cw)), conv_new.reshape((B, cw)), state_slots, B, cw)
+    _store_rows(rec_state.reshape((S, rw)), rec_new.reshape((B, rw)), state_slots, B, rw)
     o = gemv(y, w_out, f"{s}_out", B, to_sbuf=True)
     return all_reduce_residual(o, h, group, f"{s}_mix", B, True)
 
@@ -267,7 +280,7 @@ def head_body(h, B, group, norm1p, lm_head, vocab_base):
 
 
 # ------------------------------------------------------------------ entry kernel source
-STEP_IN = ("tokens", "positions", "embed", "cos_table", "sin_table", "slots", "prior_idx", "prior_len")
+STEP_IN = ("tokens", "positions", "embed", "cos_table", "sin_table", "slots", "prior_idx", "prior_len", "state_slots")
 STEP_HEAD = ("final_norm", "lm_head", "vocab_base")
 GDN_W = ("ln1", "w_in", "conv_w", "dt_bias", "a_log", "norm_w", "w_out")
 GDN_STATE = ("conv_state", "rec_state")
@@ -279,7 +292,7 @@ MOE_W = ("ln2", "router_w", "router_b", "w_gu", "w_d", "w_sgu", "w_sd", "w_sgate
 def layer_args(i, kind):
     """Entry arguments of layer i: mixer weights, MoE weights, then the state tensors (updated in place)."""
     w, s = (GDN_W, GDN_STATE) if kind == "g" else (ATT_W, ATT_STATE)
-    return [f"{n}_{i}" for n in (*w, *MOE_W)], [f"{n}_{i}" for n in s]
+    return [f"l{i}_{n}" for n in (*w, *MOE_W)], [f"l{i}_{n}" for n in s]
 
 
 def step_source(kinds, bsz, prior_max, skip_moe=False):
@@ -293,7 +306,7 @@ def step_source(kinds, bsz, prior_max, skip_moe=False):
         states += s
         mixer, moe = w[:-len(MOE_W)], w[-len(MOE_W):]
         if kind == "g":
-            body.append(f"    h = gdn_layer({i}, h, B, group, {', '.join(mixer)}, {', '.join(s)})")
+            body.append(f"    h = gdn_layer({i}, h, B, group, state_slots, {', '.join(mixer)}, {', '.join(s)})")
         else:
             body.append(f"    h = attn_layer({i}, h, B, group, cos, sin, slots, prior_idx, prior_len, "
                         f"{prior_max}, {', '.join(mixer)}, {', '.join(s)})")

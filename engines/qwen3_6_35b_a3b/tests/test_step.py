@@ -40,6 +40,12 @@ HK, HV, DK, DV, CONV = 2, 4, 128, 128, 1024
 HQ, HD, ROT = 2, 256, 64
 E, TOPK, IE = 256, 8, 64
 V, MAX_POS, SLOTS = 4096, 512, 512
+STATE_SLOTS = 9  # DeltaNet state rows per layer: slot 0 scratch, then one per decode row
+
+
+def state_slot_ids(bsz):
+    """Slot of each decode row: not the row index, so a row/slot mix-up fails."""
+    return np.array([(3 + 2 * b) % (STATE_SLOTS - 1) + 1 for b in range(bsz)], np.int32)
 OUT_TOL, STATE_TOL = 1e-2, 5e-3
 
 
@@ -212,9 +218,20 @@ def golden(m, tokens, positions, slots, shared=True):
 
 
 # ------------------------------------------------------------------ kernel inputs
+def slot_states(m, r, conv, rec):
+    """[STATE_SLOTS, ...] state tensors: row b's state at its slot, fixed junk in every other slot."""
+    gen = torch.Generator().manual_seed(900 + r)
+    cs = rbf(torch.randn(STATE_SLOTS, CONV, 3, generator=gen))
+    rs = torch.randn(STATE_SLOTS, HV, DK, DV, generator=gen)
+    sid = torch.from_numpy(state_slot_ids(m.bsz)).long()
+    cs[sid], rs[sid] = conv, rec
+    return f32(cs), f32(rs)
+
+
+
 def rank_inputs(m, r, tokens, positions, slots, prior_idx, prior_len):
     a = [tokens.numpy().astype(np.int32), positions.numpy().astype(np.int32), bf(m.embed),
-         f32(m.cos), f32(m.sin), slots.numpy().astype(np.int32), prior_idx, prior_len,
+         f32(m.cos), f32(m.sin), slots.numpy().astype(np.int32), prior_idx, prior_len, state_slot_ids(m.bsz),
          f32(m.final_norm), bf(m.lm_head[r]), np.full((m.bsz, 1), r * (V // TP), np.float32)]
     weights_, states = [], []
     for L in m.layers:
@@ -222,7 +239,8 @@ def rank_inputs(m, r, tokens, positions, slots, prior_idx, prior_len):
             w, w_in, w_out = L["gdn"][r]
             weights_ += [f32(L["ln1"]), bf(w_in), bf(w.conv_w), f32(w.dt_bias), f32(w.a_log), bf(w.norm_w), bf(w_out)]
             conv, rec = L["state"][r]
-            states += [bf(conv), f32(rec).reshape(m.bsz * HV, DK, DV)]
+            cs, rs = slot_states(m, r, conv, rec)
+            states += [bf(cs), rs]
         else:
             w_qkv, qn, kn, w_o = L["attn"][r]
             weights_ += [f32(L["ln1"]), bf(w_qkv), bf(qn), bf(kn), bf(w_o)]
@@ -268,8 +286,15 @@ def test_decode_step_b1(kinds, tmp_path):
             got = outs[r][k:k + 2]
             if L["kind"] == "g":
                 conv, rec = states[li][r]
-                assert np.array_equal(bf(f32(np.asarray(got[0], np.float32))), bf(conv)), f"L{li} r{r} conv"
-                report(f"L{li} r{r} rec", rel_l2(np.asarray(got[1], np.float32).reshape(rec.shape), rec), STATE_TOL)
+                sid = state_slot_ids(m.bsz)
+                gc = f32(np.asarray(got[0], np.float32)).reshape(STATE_SLOTS, CONV, 3)
+                gr = np.asarray(got[1], np.float32).reshape(STATE_SLOTS, HV, DK, DV)
+                assert np.array_equal(bf(gc[sid]), bf(conv)), f"L{li} r{r} conv"
+                report(f"L{li} r{r} rec", rel_l2(gr[sid], rec), STATE_TOL)
+                c0, r0_ = slot_states(m, r, *L["state"][r])
+                other = [j for j in range(STATE_SLOTS) if j not in set(sid.tolist())]
+                assert np.array_equal(bf(gc[other]), bf(c0[other])) and np.array_equal(gr[other], r0_[other]), \
+                    f"L{li} r{r}: a slot no row owns changed"
             else:
                 kn, vn = rows[li][r][0]
                 s = int(slots[0])
