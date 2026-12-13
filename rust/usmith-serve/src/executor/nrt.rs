@@ -15,6 +15,11 @@
 //!   resident tensor, so the step updates it on the device with no host copy.
 //! * Weights and state are allocated once per rank and stay resident, shared by
 //!   every bucket's NEFF.
+//! * Per-sequence state (resident kind `seq_state`, e.g. Gated DeltaNet conv and
+//!   recurrent state): `[state_slots, ...]` tensors, bound and updated in place like
+//!   the KV cache. The step programs index them with the `state_slots` /
+//!   `state_slot` inputs; [`Executor::reset_state`] zeroes one slot's row of every
+//!   such tensor on every rank when the engine admits a request to it.
 //! * TP: rank r runs on NeuronCore `start_core + r`, loaded with
 //!   `nrt_load_collectives` (device id r of tp) when tp > 1. libnrt then needs
 //!   `NEURON_RT_ROOT_COMM_ID` (single node: `127.0.0.1:62182`, loopback only). Every rank executes
@@ -362,7 +367,11 @@ fn tensor_info(model: *mut NrtModel) -> Result<Vec<TensorInfo>> {
 #[derive(Deserialize)]
 struct ResidentSpec {
     name: String,
+    /// `weight` (files per rank), `state` (zeroed at load) or `seq_state` (zeroed at load and per
+    /// state slot on admission; leading axis = state slots).
     kind: String,
+    #[serde(default)]
+    shape: Vec<usize>,
     bytes: usize,
     files: Vec<String>,
 }
@@ -408,6 +417,11 @@ pub struct NrtExecutor {
     pool: Option<RankPool>,
     /// USMITH_NRTA=1: queue every rank with nrta_execute_schedule from this thread and poll for completion
     nrta: bool,
+    /// `seq_state` tensors: (name, bytes per state slot), and the slot count.
+    seq_state: Vec<(String, usize)>,
+    state_slots: usize,
+    /// Zeros for `reset_state` (the largest per-slot row).
+    zeros: Vec<u8>,
     _resident: Vec<HashMap<String, DevTensor>>,
 }
 
@@ -514,6 +528,17 @@ impl NrtExecutor {
             );
         }
         let (plans, index, neff_paths) = staged::plans(&m.programs, &m.neffs)?;
+        let seq_specs: Vec<&ResidentSpec> = m.resident.iter().filter(|s| s.kind == "seq_state").collect();
+        let state_slots = staged::state_slot_count(seq_specs.iter().map(|s| (s.name.as_str(), &s.shape[..])))?;
+        let mut seq_state = Vec::with_capacity(seq_specs.len());
+        for s in &seq_specs {
+            let n = state_slots.unwrap();
+            if s.bytes % n != 0 {
+                bail!("seq_state {}: {} bytes do not split into {n} slots", s.name, s.bytes);
+            }
+            seq_state.push((s.name.clone(), s.bytes / n));
+        }
+        let zeros = vec![0u8; seq_state.iter().map(|x| x.1).max().unwrap_or(0)];
         let mut neffs = HashMap::new();
         for (k, rel) in &neff_paths {
             let path = root.join(rel); // manifest paths are relative to the manifest
@@ -587,6 +612,7 @@ impl NrtExecutor {
             mixed_chunk: m.mixed_chunk,
             prefill_prior,
             mixed_prior,
+            state_slots,
         };
         Ok((
             NrtExecutor {
@@ -595,6 +621,9 @@ impl NrtExecutor {
                 pool: (m.tp > 1 && std::env::var("USMITH_SCOPED_THREADS").as_deref() != Ok("1"))
                     .then(|| RankPool::new(m.tp)),
                 nrta: std::env::var("USMITH_NRTA").as_deref() == Ok("1"),
+                seq_state,
+                state_slots: state_slots.unwrap_or(0),
+                zeros,
                 _resident: resident,
             },
             info,
@@ -604,6 +633,23 @@ impl NrtExecutor {
 }
 
 impl Executor for NrtExecutor {
+    fn reset_state(&mut self, slots: &[i32]) -> Result<()> {
+        if self.seq_state.is_empty() {
+            bail!("manifest declares no seq_state tensors (asked to reset slots {slots:?})");
+        }
+        for &slot in slots {
+            if slot < 0 || slot as usize >= self.state_slots {
+                bail!("state slot {slot} out of range (manifest has {})", self.state_slots);
+            }
+            for res in &self._resident {
+                for (name, row) in &self.seq_state {
+                    res[name].write(&self.zeros[..*row], slot as usize * row)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn run(&mut self, phase: Phase, bucket: usize, inputs: &StepInputs) -> Result<Vec<i32>> {
         let variants = self
             .index
@@ -630,11 +676,7 @@ impl Executor for NrtExecutor {
         let bytes = staged::step_input_bytes(&inputs.named(phase), bucket, p.paged_kv.as_ref())?;
         for ins in &p.inputs {
             for (name, b) in &bytes {
-                let key = if *name == "block_table" && !ins.contains_key("block_table") {
-                    "block_tables"
-                } else {
-                    name
-                };
+                let key = staged::input_key(name, |n| ins.contains_key(n));
                 if let Some(t) = ins.get(key) {
                     if t.size() != b.len() {
                         bail!("step input {key}: {} bytes, NEFF expects {}", b.len(), t.size());
