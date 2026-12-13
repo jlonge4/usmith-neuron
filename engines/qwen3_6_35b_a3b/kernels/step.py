@@ -73,24 +73,38 @@ def rms1p(x, w1p, name, B):
 def gemv(x, w, name, B, out_dtype=nl.bfloat16, to_sbuf=False):
     """x [B, K] (HBM) @ w [K, N] (HBM) -> [B, N] in private HBM, or an SBUF tile with ``to_sbuf``.
 
-    x^T is loaded once as [128, K/128 * B] (the stationary operand); w streams in [128, 512] tiles and
-    accumulates in one PSUM bank per 512 output columns. B <= 128.
+    x is loaded once as contiguous rows and transposed on the tensor engine into x^T [128, K/128 * B]
+    (the stationary operand). Each 512-column block of w arrives in one DMA as [128, K/128, 512]
+    (row k = kt * 128 + p); the blocks have no dependence on each other, so their loads run ahead of
+    the matmuls as far as SBUF allows. One PSUM bank accumulates each block. B <= 128.
     """
     K, N = w.shape
     nk = (K + 127) // 128
+    xs = nl.ndarray((B, K), dtype=x.dtype, buffer=nl.sbuf, name=f"{name}_xs")
+    nisa.dma_copy(dst=xs, src=x)
     xT = nl.ndarray((128, nk * B), dtype=x.dtype, buffer=nl.sbuf, name=f"{name}_xT")
     for kt in range(nk):
         kk = min(128, K - kt * 128)
-        nisa.dma_copy(dst=xT[0:kk, kt * B:(kt + 1) * B], src=x.ap(pattern=[[1, kk], [K, B]], offset=kt * 128))
+        tp = nl.ndarray((kk, B), dtype=nl.float32, buffer=nl.psum)
+        nisa.nc_transpose(dst=tp, data=xs[0:B, kt * 128:kt * 128 + kk])
+        nisa.tensor_copy(dst=xT[0:kk, kt * B:(kt + 1) * B], src=tp)
     out = nl.ndarray((B, N), dtype=out_dtype, buffer=nl.sbuf if to_sbuf else nl.hbm, name=f"{name}_out")
+    full = K // 128  # whole 128-row k tiles; a K < 128 or remainder tile loads separately
     for n0 in range(0, N, 512):
         nt = min(512, N - n0)
+        wt = nl.ndarray((128, max(full, 1), nt), dtype=w.dtype, buffer=nl.sbuf)
+        if full:
+            nisa.dma_copy(dst=wt[0:128, 0:full, 0:nt],
+                          src=w.ap(pattern=[[N, 128], [128 * N, full], [1, nt]], offset=n0))
+        rem = K - full * 128
+        if rem:
+            wr = nl.ndarray((rem, nt), dtype=w.dtype, buffer=nl.sbuf)
+            nisa.dma_copy(dst=wr, src=w[full * 128:K, n0:n0 + nt])
         ps = nl.ndarray((B, nt), dtype=nl.float32, buffer=nl.psum)
         for kt in range(nk):
-            kk = min(128, K - kt * 128)
-            wt = nl.ndarray((kk, nt), dtype=w.dtype, buffer=nl.sbuf)
-            nisa.dma_copy(dst=wt, src=w[kt * 128:kt * 128 + kk, n0:n0 + nt])
-            nisa.nc_matmul(dst=ps, stationary=xT[0:kk, kt * B:(kt + 1) * B], moving=wt, accumulate=kt > 0)
+            mov = wt[0:128, kt, 0:nt] if kt < full else wr
+            kk = 128 if kt < full else rem
+            nisa.nc_matmul(dst=ps, stationary=xT[0:kk, kt * B:(kt + 1) * B], moving=mov, accumulate=kt > 0)
         if to_sbuf:
             nisa.tensor_copy(dst=out[0:B, n0:n0 + nt], src=ps)
         else:
@@ -126,6 +140,52 @@ def all_reduce_residual(part, h, group, name, B, in_sbuf):
 
 
 # ------------------------------------------------------------------ layers
+def slot_index(slots, b, R, name):
+    """SBUF int32 [R, 1]: slots[b] * R + p, the rows of slot slots[b] in a [S * R, C] view."""
+    si = nl.ndarray((R, 1), dtype=nl.int32, buffer=nl.sbuf, name=f"{name}_si")
+    nisa.dma_copy(dst=si, src=slots.ap(pattern=[[0, R], [1, 1]], offset=b))
+    sf = nl.ndarray((R, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_sf")
+    nisa.tensor_copy(dst=sf, src=si)
+    io = nl.ndarray((R, 1), dtype=nl.int32, buffer=nl.sbuf, name=f"{name}_io")
+    nisa.iota(io, [[0, 1]], offset=0, channel_multiplier=1)
+    iof = nl.ndarray((R, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_iof")
+    nisa.tensor_copy(dst=iof, src=io)
+    nisa.tensor_scalar(sf, sf, op0=nl.multiply, operand0=float(R))
+    nisa.tensor_tensor(sf, sf, iof, nl.add)
+    idx = nl.ndarray((R, 1), dtype=nl.int32, buffer=nl.sbuf, name=f"{name}_idx")
+    nisa.tensor_copy(dst=idx, src=sf)
+    return idx
+
+
+def slot_rows(state, R, C, slots, B, name):
+    """Gather each row's slot of ``state`` (viewed [S * R, C]) into private HBM [B * R, C]: one
+    indirect DMA of R partitions per row (the 256 KB recurrent state in 4 KB rows, not 512 pieces)."""
+    S = state.shape[0]
+    view = state.reshape((S * R, C))
+    out = nl.ndarray((B * R, C), dtype=state.dtype, buffer=nl.hbm, name=name)
+    idx = []
+    for b in range(B):
+        ib = slot_index(slots, b, R, f"{name}{b}")
+        nisa.dma_copy(dst=out[b * R:(b + 1) * R, 0:C],
+                      src=view.ap(pattern=[[C, R], [1, C]], offset=0, vector_offset=ib, indirect_dim=0))
+        idx.append(ib)
+    return out, idx
+
+
+def slot_store(state, R, C, rows, idx, B):
+    """Write rows [B * R, C] back to each row's slot of ``state`` (in place), with slot_rows' indices."""
+    S = state.shape[0]
+    view = state.reshape((S * R, C))
+    for b in range(B):
+        nisa.dma_copy(dst=view.ap(pattern=[[C, R], [1, C]], offset=0, vector_offset=idx[b], indirect_dim=0),
+                      src=rows[b * R:(b + 1) * R, 0:C])
+
+
+# state views: conv [S, CONV, 3] as [S * 8, 384] bf16; recurrent [S, HV, DK, DV] as [S * 64, 1024] fp32
+CONV_R, CONV_C = 8, CONV * 3 // 8
+REC_R, REC_C = 64, HV * DK * DV // 64
+
+
 def gdn_layer(i, h, B, group, state_slots, ln1, w_in, conv_w, dt_bias, a_log, norm_w, w_out,
               conv_state, rec_state):
     """Gated DeltaNet mixer + out-proj + all-reduce + residual.
@@ -133,15 +193,9 @@ def gdn_layer(i, h, B, group, state_slots, ln1, w_in, conv_w, dt_bias, a_log, no
     conv_state [S, CONV, 3] bf16 and rec_state [S, HV, DK, DV] fp32 hold one row per sequence slot;
     row b of the step reads and writes slot state_slots[b] in place (padded rows use slot 0, never read
     for a real row). The host zeroes a slot before a request's first chunk."""
-    from nkilib.experimental.misc.gather import gather
-
-    from engines.qwen3_6_35b_a3b.kernels.kv_write import _store_rows
     t, s = f"L{i}", f"S{i}"  # t: the mixer bodies' names; s: this function's own
-    S = conv_state.shape[0]
-    cw, rw = CONV * 3, HV * DK * DV
-    with private_shared_hbm():
-        conv_rows = gather(conv_state.reshape((S, cw)), 0, state_slots)
-        rec_rows = gather(rec_state.reshape((S, rw)), 0, state_slots)
+    conv_rows, cidx = slot_rows(conv_state, CONV_R, CONV_C, state_slots, B, f"{s}_cg")
+    rec_rows, ridx = slot_rows(rec_state, REC_R, REC_C, state_slots, B, f"{s}_rg")
     xn = rms1p(h, ln1, f"{s}_xn", B)
     p = gemv(xn, w_in, f"{s}_in", B, out_dtype=nl.float32, to_sbuf=True)
     qkv = cols(p, 0, CONV, nl.bfloat16, f"{s}_qkv", B)
@@ -152,8 +206,8 @@ def gdn_layer(i, h, B, group, state_slots, ln1, w_in, conv_w, dt_bias, a_log, no
         y, conv_new, rec_new = gdn_decode_body(qkv, z, b, a, conv_w, dt_bias, a_log, norm_w,
                                                conv_rows.reshape((B, CONV, 3)),
                                                rec_rows.reshape((B * HV, DK, DV)), B, HK, HV, DK, DV, t)
-    _store_rows(conv_state.reshape((S, cw)), conv_new.reshape((B, cw)), state_slots, B, cw)
-    _store_rows(rec_state.reshape((S, rw)), rec_new.reshape((B, rw)), state_slots, B, rw)
+    slot_store(conv_state, CONV_R, CONV_C, conv_new.reshape((B * CONV_R, CONV_C)), cidx, B)
+    slot_store(rec_state, REC_R, REC_C, rec_new.reshape((B * REC_R, REC_C)), ridx, B)
     o = gemv(y, w_out, f"{s}_out", B, to_sbuf=True)
     return all_reduce_residual(o, h, group, f"{s}_mix", B, True)
 

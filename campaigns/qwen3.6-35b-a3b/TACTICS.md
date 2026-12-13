@@ -57,3 +57,37 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - entitlement: real TP8 expert shapes: 256 experts sliced to 64 intermediate columns, hidden 2048, chunk 8 + 2 decode rows
 - lesson: nkilib's moe_tkg caps batch*seqlen at 128 on the selective-expert path, so a prefill chunk of 1024+ tokens has to be tiled through it in 128-token tiles. Routing is per token, so the chunk and the decode rows are one token set: the kernel assembles [chunk+bsz, H], calls router_topk and moe_tkg once, and splits the output rows. That also avoids the duplicate-op-name failure the compiler raises when nkilib's kernels (fixed internal buffer names, e.g. input_sb) are called from two call sites in one program - keep them at one call site inside an affine loop instead. Compiles on CPU in 401 s / 572 MB / 2.0 MB NEFF.
 - evidence: `engines/qwen3_6_35b_a3b/kernels/mixed_moe.py`, `engines/qwen3_6_35b_a3b/tests/test_mixed_layers.py`, `campaigns/qwen3.6-35b-a3b/compile/moe_mixed.json`
+
+## T009 [kernel] Validation of the CPU-built kernels on a NeuronCore (Rust nrt_run via a pytest plugin, no nrtpy) -- **kept**
+- when: 2026-12-13T03:50:21+00:00, commit `81b3ef8`
+- DeltaNet decode y rel L2 B=8 (sim / device): 0.0031 -> 0.0031 (+0.0%)
+- entitlement: correctness only
+- lesson: All 16 kernel tests pass on device; decode y 2.5e-3..4e-3, state 7e-4..9e-4, chunk 128 4.9e-3, chunk 1024 state 5.4e-3 (gdn_cte floor, does not grow with length). Simulator defaults to LNC2 on the box: set NEURON_LOGICAL_NC_CONFIG=1. Device outputs come in alphabetical order in outputs.json; order them by the mlir return line.
+- evidence: `engines/qwen3_6_35b_a3b/tests/test_validate_gdn.py`
+
+## T010 [kernel] Padded prefill chunk (100 real tokens in a 128 bucket) through gdn_mixed_mixer -- **dropped**
+- when: 2026-12-13T03:50:21+00:00
+- chunk recurrent state rel L2 (junk pad / zero pad): 0.005 -> 0.6 (+11900.0%)
+- entitlement: correctness only
+- lesson: Bug: the chunk kernel has no chunk-length input, so pad rows run the conv and the recurrence; zero pad rows still decay the state (g = -exp(A_log)*softplus(dt_bias) is not 0). Real-row outputs are right (4.7e-3), states are wrong (0.60 junk, 0.24 zero). Fix: pass the real length; g = beta = 0 on pad rows; conv state from the last real tokens. Also: gdn_mixed_mixer writes rec_state_c in place in the simulator.
+- evidence: `engines/qwen3_6_35b_a3b/tests/test_validate_gdn.py`
+
+## T011 [kernel] Fused TP8 decode step (embed, DeltaNet/attention layers with MoE, vocab-split head) in one NEFF -- **kept**
+- when: 2026-12-13T03:50:21+00:00, commit `40f4346`
+- hidden-state change rel L2, device (g / g,a): 0.0378 -> 0.00903 (-76.1%)
+- entitlement: correctness; floor 3247.6 us per 40-layer step
+- lesson: Runs on 8 NeuronCores with the right token on every rank. Traps: (1) LNC1 collective sources cannot be shared HBM: all-gather SBUF tiles; (2) the simulator does not check op names, the compiler does (duplicate L0_z between step code and a mixer body): separate prefixes; (3) the first device miss (3.8e-2) was a router near-tie (8th/9th experts 0.7% apart, the device's lower-precision router picked the 9th), not a kernel bug: tests need a peaked router and an 8th/9th gap check; (4) the golden must sum rank partials in bf16 like the all-reduce. Attention-only is at 1.0e-2 in sim and device (bf16 attention_cte decode), open.
+- evidence: `engines/qwen3_6_35b_a3b/kernels/step.py`, `engines/qwen3_6_35b_a3b/tests/test_step.py`
+
+## T012 [kernel] Shared expert as expert 256 of moe_tkg with top-(K+1) -- **reverted**
+- when: 2026-12-13T03:50:21+00:00, commit `7d7c01f`
+- kernel calls per MoE block: 3.0 -> 1.0 (-66.7%)
+- entitlement: saves two small matmuls
+- lesson: Reverted while chasing a device miss that turned out to be a router near-tie, not this change; it may be correct. The shared expert now runs as two gemvs beside moe_tkg (matches the export layout). Retry it with the near-tie-free test before keeping it.
+
+## T013 [kernel] First timing of the step at real per-rank shapes (vocab 248320, KV 65536, context 2048, B=1) -- **inconclusive**
+- when: 2026-12-13T03:50:21+00:00
+- per-layer us (DeltaNet+MoE / attention+MoE): 70.0 -> 622.0 (+788.6%)
+- entitlement: per-layer floor ~70-75 us; head ~410 us
+- lesson: N/2N builds: DeltaNet+MoE 622 us/layer, attention+MoE 416 us/layer, fixed ~1150 us. 40 layers project to ~24 ms/step (~42 tok/s) vs a 3.25 ms floor. Next: profile one DeltaNet layer; suspects are the slot gather/scatter of the 256 KB recurrent state (512-column DMAs), the per-head DMA loops in the mixer body, and gemv tile sizes.
+- evidence: `campaigns/qwen3.6-35b-a3b/TACTICS.md`
