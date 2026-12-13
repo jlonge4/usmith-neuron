@@ -138,9 +138,22 @@ def _moe_mixed():
     ), {}
 
 
+def _moe_prefill(T=1024):
+    from engines.qwen3_6_35b_a3b.kernels.moe_prefill import moe_prefill_kernel
+    rng = np.random.default_rng(0)
+    hid, e, k, il = 2048, 256, 8, 64
+    f32 = lambda *shape: (rng.standard_normal(shape) * 0.02).astype(np.float32)
+    return moe_prefill_kernel, (
+        _bf(rng.standard_normal((T, hid))), _bf(f32(hid, e)), np.zeros((1, e), np.float32),
+        _bf(f32(e, hid, 2, il)), _bf(f32(e, il, hid)), _bf(f32(hid, 2 * il)), _bf(f32(il, hid)),
+        f32(1, hid),
+    ), {"top_k": k}
+
+
 CASES = {"qk_norm_rope": _qk_norm_rope, "gdn_tkg": _gdn, "attention_cte": _attention,
          "moe_tkg": _moe, "gdn_mixed": _gdn_mixed, "attention_mixed": _attention_mixed,
-         "moe_mixed": _moe_mixed}
+         "moe_mixed": _moe_mixed, "moe_prefill": _moe_prefill,
+         "moe_prefill_t256": lambda: _moe_prefill(256)}
 
 
 def main():
@@ -168,6 +181,7 @@ def main():
         "result": result,
         "wall_s": round(time.time() - t0, 2),
         "peak_rss_mb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1),
+        "peak_rss_children_mb": round(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024, 1),
         "neff_bytes": os.path.getsize(os.path.join(artifacts, "kernel.neff"))
         if os.path.exists(os.path.join(artifacts, "kernel.neff")) else None,
         "sbuf": "not reported by nki.execute's minimal pipeline (0)",
