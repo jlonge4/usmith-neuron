@@ -32,6 +32,12 @@ from usmith.kernels.nki_utils import private_shared_hbm
 from usmith.kernels.nki_utils import sbuf_name_scope as _sbuf_name_scope
 
 NO_SCOPE = os.environ.get("USMITH_Q36_NO_SCOPE") == "1"  # diagnostic: no nkilib SBUF name prefixes
+# MoE path: "tkg" (nkilib moe_tkg + shared expert gemvs, the 2026-12-12 device baseline) or "gather"
+# (kernels/moe_decode.py: one 4 KB-row DMA per expert, shared expert in the same PSUM). "gather" passes
+# its own simulator test (tests/test_moe_decode.py) but test_step.py has not run with it: the 8-rank
+# simulation does not fit the CPU box's 1 GB. Run test_step.py with USMITH_Q36_MOE=gather on the device
+# host before making it the default.
+MOE_IMPL = os.environ.get("USMITH_Q36_MOE", "tkg")
 
 
 def sbuf_name_scope(prefix):
@@ -234,7 +240,8 @@ def attn_layer(i, h, B, group, cos, sin, slots, prior_idx, prior_len, prior_max,
 
 
 def moe_block(i, h, B, group, ln2, router_w, router_b, w_gu, w_d, w_sgu, w_sd, w_sgate):
-    """Router top-8 + routed experts (moe_tkg) + gated shared expert + all-reduce + residual.
+    """Router top-8 + routed experts + gated shared expert + all-reduce + residual (MOE_IMPL: "gather" =
+    kernels/moe_decode.py, "tkg" = moe_tkg + shared-expert gemvs).
     w_gu [E, D, 2, IE], w_d [E, IE, D] (this rank's 64 intermediate columns of every expert); shared
     expert w_sgu [D, 2*IE] (gate then up), w_sd [IE, D]; router_w [D, E], router_b [1, E] fp32,
     w_sgate [1, D] fp32 (replicated).
@@ -251,6 +258,20 @@ def moe_block(i, h, B, group, ln2, router_w, router_b, w_gu, w_d, w_sgu, w_sd, w
 
     s = f"S{i}"
     xn = rms1p(h, ln2, f"{s}_xm", B)
+    if MOE_IMPL == "gather":
+        from engines.qwen3_6_35b_a3b.kernels.moe_decode import moe_decode_experts
+        logits = nl.ndarray((B, E), dtype=nl.float32, buffer=nl.hbm, name=f"{s}_rl")
+        aff = nl.ndarray((B, E), dtype=nl.float32, buffer=nl.hbm, name=f"{s}_ra")
+        idx = nl.ndarray((B, TOPK), dtype=nl.int32, buffer=nl.hbm, name=f"{s}_ri")
+        aff_k = nl.ndarray((B, TOPK), dtype=nl.float32, buffer=nl.hbm, name=f"{s}_rk")
+        with private_shared_hbm(), sbuf_name_scope(f"{s}_rt_"):
+            router_topk(x=xn, w=router_w, w_bias=router_b, router_logits=logits, expert_affinities=aff,
+                        expert_index=idx, act_fn=RouterActFnType.SOFTMAX, k=TOPK, x_hbm_layout=1,
+                        x_sb_layout=0, router_pre_norm=True, norm_topk_prob=True, return_eager_affi=True,
+                        expert_affinities_eager_out=aff_k, skip_store_expert_affinities=True,
+                        skip_store_router_logits=True)
+        tot = moe_decode_experts(xn, idx, aff_k, w_gu, w_d, w_sgu, w_sd, w_sgate, f"{s}_mg")
+        return all_reduce_residual(tot, h, group, f"{s}_moe", B, True)
     logits = nl.ndarray((B, E), dtype=nl.float32, buffer=nl.hbm, name=f"{s}_rl")
     aff = nl.ndarray((B, E), dtype=nl.float32, buffer=nl.hbm, name=f"{s}_ra")
     idx = nl.ndarray((B, TOPK), dtype=nl.int32, buffer=nl.hbm, name=f"{s}_ri")
