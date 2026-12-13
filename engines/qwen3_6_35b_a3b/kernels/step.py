@@ -120,38 +120,38 @@ def all_reduce_residual(part, h, group, name, B, in_sbuf):
 def gdn_layer(i, h, B, group, ln1, w_in, conv_w, dt_bias, a_log, norm_w, w_out, conv_state, rec_state):
     """Gated DeltaNet mixer + out-proj + all-reduce + residual. conv_state [B, CONV, 3] bf16 and
     rec_state [B*HV, DK, DV] fp32 are this layer's state tensors, updated in place."""
-    t = f"L{i}"
-    xn = rms1p(h, ln1, f"{t}_xn", B)
-    p = gemv(xn, w_in, f"{t}_in", B, out_dtype=nl.float32, to_sbuf=True)
-    qkv = cols(p, 0, CONV, nl.bfloat16, f"{t}_qkv", B)
-    z = cols(p, CONV, CONV + ZW, nl.bfloat16, f"{t}_z", B)
-    b = cols(p, CONV + ZW, CONV + ZW + HV, nl.float32, f"{t}_b", B)
-    a = cols(p, CONV + ZW + HV, GDN_N, nl.float32, f"{t}_a", B)
+    t, s = f"L{i}", f"S{i}"  # t: the mixer bodies' names; s: this function's own
+    xn = rms1p(h, ln1, f"{s}_xn", B)
+    p = gemv(xn, w_in, f"{s}_in", B, out_dtype=nl.float32, to_sbuf=True)
+    qkv = cols(p, 0, CONV, nl.bfloat16, f"{s}_qkv", B)
+    z = cols(p, CONV, CONV + ZW, nl.bfloat16, f"{s}_z", B)
+    b = cols(p, CONV + ZW, CONV + ZW + HV, nl.float32, f"{s}_b", B)
+    a = cols(p, CONV + ZW + HV, GDN_N, nl.float32, f"{s}_a", B)
     with private_shared_hbm():
         y, conv_new, rec_new = gdn_decode_body(qkv, z, b, a, conv_w, dt_bias, a_log, norm_w,
                                                conv_state, rec_state, B, HK, HV, DK, DV, t)
     nisa.dma_copy(dst=conv_state, src=conv_new)
     nisa.dma_copy(dst=rec_state, src=rec_new)
-    o = gemv(y, w_out, f"{t}_out", B, to_sbuf=True)
-    return all_reduce_residual(o, h, group, f"{t}_mix", B, True)
+    o = gemv(y, w_out, f"{s}_out", B, to_sbuf=True)
+    return all_reduce_residual(o, h, group, f"{s}_mix", B, True)
 
 
 def attn_layer(i, h, B, group, cos, sin, slots, prior_idx, prior_len, prior_max,
                ln1, w_qkv, q_norm, k_norm, w_o, k_cache, v_cache):
     """Gated full attention (decode rows) + out-proj + all-reduce + residual. k_cache/v_cache
     [slots, HD] bf16 get the new rows in place."""
-    t = f"L{i}"
-    xn = rms1p(h, ln1, f"{t}_xn", B)
-    p = gemv(xn, w_qkv, f"{t}_qkv", B, to_sbuf=True)
-    qg = cols(p, 0, HQ * 2 * HD, nl.bfloat16, f"{t}_qg", B)
-    k = cols(p, HQ * 2 * HD, HQ * 2 * HD + HD, nl.bfloat16, f"{t}_k", B)
-    v = cols(p, HQ * 2 * HD + HD, ATT_N, nl.bfloat16, f"{t}_v", B)
-    y = nl.ndarray((B, HQ * HD), dtype=nl.bfloat16, buffer=nl.hbm, name=f"{t}_y")
+    t, s = f"L{i}", f"S{i}"  # t: the mixer bodies' names; s: this function's own
+    xn = rms1p(h, ln1, f"{s}_xn", B)
+    p = gemv(xn, w_qkv, f"{s}_qkv", B, to_sbuf=True)
+    qg = cols(p, 0, HQ * 2 * HD, nl.bfloat16, f"{s}_qg", B)
+    k = cols(p, HQ * 2 * HD, HQ * 2 * HD + HD, nl.bfloat16, f"{s}_k", B)
+    v = cols(p, HQ * 2 * HD + HD, ATT_N, nl.bfloat16, f"{s}_v", B)
+    y = nl.ndarray((B, HQ * HD), dtype=nl.bfloat16, buffer=nl.hbm, name=f"{s}_y")
     with private_shared_hbm():
         attention_decode_body(qg, k, v, slots, prior_idx, prior_len, q_norm, k_norm, cos, sin,
                               k_cache, v_cache, y, B, HQ, HD, prior_max, t)
-    o = gemv(y, w_o, f"{t}_o", B, to_sbuf=True)
-    return all_reduce_residual(o, h, group, f"{t}_mix", B, True)
+    o = gemv(y, w_o, f"{s}_o", B, to_sbuf=True)
+    return all_reduce_residual(o, h, group, f"{s}_mix", B, True)
 
 
 def moe_block(i, h, B, group, ln2, router_w, router_b, w_gu, w_d, w_sgate):
@@ -166,42 +166,42 @@ def moe_block(i, h, B, group, ln2, router_w, router_b, w_gu, w_d, w_sgate):
         RouterActFnType,
     )
 
-    t = f"L{i}"
-    xn = rms1p(h, ln2, f"{t}_xm", B)
-    logits = nl.ndarray((B, E), dtype=nl.float32, buffer=nl.hbm, name=f"{t}_rl")
-    aff = nl.ndarray((B, E), dtype=nl.float32, buffer=nl.hbm, name=f"{t}_ra")
-    idx = nl.ndarray((B, TOPK), dtype=nl.int32, buffer=nl.hbm, name=f"{t}_ri")
-    with private_shared_hbm(), sbuf_name_scope(f"{t}_rt_"):
+    t, s = f"L{i}", f"S{i}"  # t: the mixer bodies' names; s: this function's own
+    xn = rms1p(h, ln2, f"{s}_xm", B)
+    logits = nl.ndarray((B, E), dtype=nl.float32, buffer=nl.hbm, name=f"{s}_rl")
+    aff = nl.ndarray((B, E), dtype=nl.float32, buffer=nl.hbm, name=f"{s}_ra")
+    idx = nl.ndarray((B, TOPK), dtype=nl.int32, buffer=nl.hbm, name=f"{s}_ri")
+    with private_shared_hbm(), sbuf_name_scope(f"{s}_rt_"):
         router_topk(x=xn, w=router_w, w_bias=router_b, router_logits=logits, expert_affinities=aff,
                     expert_index=idx, act_fn=RouterActFnType.SOFTMAX, k=TOPK, x_hbm_layout=1,
                     x_sb_layout=0, router_pre_norm=True, norm_topk_prob=True)
 
     # shared-expert gate sigmoid(xn . w_sgate), one value per row
-    xs = nl.ndarray((B, D), dtype=nl.float32, buffer=nl.sbuf, name=f"{t}_sgx")
+    xs = nl.ndarray((B, D), dtype=nl.float32, buffer=nl.sbuf, name=f"{s}_sgx")
     nisa.dma_copy(dst=xs, src=xn)
-    ws = nl.ndarray((B, D), dtype=nl.float32, buffer=nl.sbuf, name=f"{t}_sgw")
+    ws = nl.ndarray((B, D), dtype=nl.float32, buffer=nl.sbuf, name=f"{s}_sgw")
     nisa.dma_copy(dst=ws, src=w_sgate.ap(pattern=[[0, B], [1, D]], offset=0))
     nisa.tensor_tensor(xs, xs, ws, nl.multiply)
-    sg = nl.ndarray((B, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"{t}_sg")
+    sg = nl.ndarray((B, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"{s}_sg")
     nisa.tensor_reduce(dst=sg, op=nl.add, data=xs, axis=1)
     nisa.activation(sg, op=nl.sigmoid, data=sg)
 
     # top-(K+1): the router's K experts plus the shared expert E with affinity sg
-    aff1 = nl.ndarray((B, E + 1), dtype=nl.float32, buffer=nl.hbm, name=f"{t}_ra1")
+    aff1 = nl.ndarray((B, E + 1), dtype=nl.float32, buffer=nl.hbm, name=f"{s}_ra1")
     nisa.dma_copy(dst=aff1[0:B, 0:E], src=aff)
     nisa.dma_copy(dst=aff1[0:B, E:E + 1], src=sg)
-    idx1 = nl.ndarray((B, TOPK + 1), dtype=nl.int32, buffer=nl.hbm, name=f"{t}_ri1")
+    idx1 = nl.ndarray((B, TOPK + 1), dtype=nl.int32, buffer=nl.hbm, name=f"{s}_ri1")
     nisa.dma_copy(dst=idx1[0:B, 0:TOPK], src=idx)
-    shared_id = nl.ndarray((B, 1), dtype=nl.int32, buffer=nl.sbuf, name=f"{t}_sid")
+    shared_id = nl.ndarray((B, 1), dtype=nl.int32, buffer=nl.sbuf, name=f"{s}_sid")
     nisa.memset(shared_id, value=E)
     nisa.dma_copy(dst=idx1[0:B, TOPK:TOPK + 1], src=shared_id)
 
-    with private_shared_hbm(), sbuf_name_scope(f"{t}_moe_"):
+    with private_shared_hbm(), sbuf_name_scope(f"{s}_moe_"):
         out = moe_tkg(hidden_input=xn, expert_gate_up_weights=w_gu, expert_down_weights=w_d,
                       expert_affinities=aff1, expert_index=idx1, is_all_expert=False,
                       expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
                       activation_fn=ActFnType.SiLU)
-    return all_reduce_residual(out.reshape((B, D)), h, group, f"{t}_moe", B, False)
+    return all_reduce_residual(out.reshape((B, D)), h, group, f"{s}_moe", B, False)
 
 
 # ------------------------------------------------------------------ prep and head
