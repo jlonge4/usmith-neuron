@@ -86,14 +86,18 @@ pub fn state_slot_count<'a>(shapes: impl IntoIterator<Item = (&'a str, &'a [usiz
 /// * `prior_rows` `[heads * P]` (head-major): cache row of every prior position `p < start` for head g, the
 ///   scratch page's row for `p >= start` (masked on device by `prior_len`);
 /// * `prior_len` `[1]` f32: the chunk start (positions already in the cache);
-/// * `last_row` `[1]`: index of the chunk's last real row (its logits give the next token).
-pub const DERIVED_INPUTS: [&str; 6] = [
+/// * `last_row` `[1]`: index of the chunk's last real row (its logits give the next token);
+/// * `prior_used` `[1]` int32: the chunk start (as `prior_len`, for kernels that take it as int32);
+/// * `chunk_len` `[1]` int32: the chunk's real rows (`last_row + 1`).
+pub const DERIVED_INPUTS: [&str; 8] = [
     "positions_f32",
     "block_tables_hm",
     "kv_rows",
     "prior_rows",
     "prior_len",
     "last_row",
+    "prior_used",
+    "chunk_len",
 ];
 
 pub const NEXT_TOKENS: &str = "next_tokens";
@@ -360,6 +364,8 @@ pub fn step_input_bytes(
         out.push(("prior_rows", i32_bytes(&pr)));
         out.push(("prior_len", (start as f32).to_le_bytes().to_vec()));
         out.push(("last_row", i32_bytes(&[end - start - 1])));
+        out.push(("prior_used", i32_bytes(&[start])));
+        out.push(("chunk_len", i32_bytes(&[end - start])));
     }
     Ok(out)
 }
@@ -596,6 +602,8 @@ mod tests {
         assert_eq!(ints(get("prior_rows"))[8..], [20, 21, 22, 23, 28, 4, 4, 4]);
         assert_eq!(f32::from_le_bytes(get("prior_len")[..4].try_into().unwrap()), 5.0);
         assert_eq!(ints(get("last_row")), vec![1]);
+        assert_eq!(ints(get("prior_used")), vec![5]);
+        assert_eq!(ints(get("chunk_len")), vec![2]);
         let no_lens: Vec<(&'static str, &[i32])> =
             vec![("positions", &pos), ("slots", &slots), ("block_table", &table)];
         assert!(step_input_bytes(&no_lens, 4, Some(&kv)).is_err());

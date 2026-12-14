@@ -348,7 +348,9 @@ def head_body(h, B, group, norm1p, lm_head, vocab_base, tp: int = TP):
 
 
 # ------------------------------------------------------------------ entry kernel source
-STEP_IN = ("tokens", "positions", "embed", "cos_table", "sin_table", "slots", "prior_idx", "prior_len", "state_slots")
+# Entry argument names are the engine's (rust/usmith-serve/src/executor/staged.rs): prior_rows [B, P] KV rows of
+# the prefix (B = 1), prior_used [B] int32 prefix length.
+STEP_IN = ("tokens", "positions", "embed", "cos_table", "sin_table", "slots", "prior_rows", "prior_used", "state_slots")
 STEP_HEAD = ("final_norm", "lm_head", "vocab_base")
 GDN_W = ("ln1", "w_in", "conv_w", "dt_bias", "a_log", "norm_w", "w_out")
 GDN_STATE = ("conv_state", "rec_state")
@@ -376,7 +378,7 @@ def step_source(kinds, bsz, prior_max, skip_moe=False):
         if kind == "g":
             body.append(f"    h = gdn_layer({i}, h, B, group, state_slots, {', '.join(mixer)}, {', '.join(s)})")
         else:
-            body.append(f"    h = attn_layer({i}, h, B, group, cos, sin, slots, prior_idx, prior_len, "
+            body.append(f"    h = attn_layer({i}, h, B, group, cos, sin, slots, prior_rows, prior_used, "
                         f"{prior_max}, {', '.join(mixer)}, {', '.join(s)})")
         if not skip_moe:
             body.append(f"    h = moe_block({i}, h, B, group, {', '.join(moe)})")

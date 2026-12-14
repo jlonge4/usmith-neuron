@@ -212,8 +212,8 @@ def last_row(h, chunk_len):
 
 
 # ------------------------------------------------------------------ entry kernel source
-PREFILL_IN = ("tokens", "positions", "chunk_len", "embed", "cos_table", "sin_table", "slots", "prior_idx",
-              "prior_len", "state_slot", "mask_pack")
+PREFILL_IN = ("tokens", "positions", "chunk_len", "embed", "cos_table", "sin_table", "slots", "prior_rows",
+              "prior_used", "state_slot", "mask_pack")
 PREFILL_HEAD = ("final_norm", "lm_head", "vocab_base")
 
 
@@ -232,7 +232,7 @@ def prefill_source(kinds, chunk, prior_max, tp=TP):
             body.append(f"    h = gdn_layer_prefill({i}, h, T, group, state_slot, chunk_len, mask_pack, "
                         f"{', '.join(mixer)}, {', '.join(s)})")
         else:
-            body.append(f"    h = attn_layer_prefill({i}, h, T, group, cos, sin, slots, prior_idx, prior_len, "
+            body.append(f"    h = attn_layer_prefill({i}, h, T, group, cos, sin, slots, prior_rows, prior_used, "
                         f"{prior_max}, {', '.join(mixer)}, {', '.join(s)})")
         body.append(f"    h = moe_layer_prefill({i}, h, T, group, {', '.join(moe)})")
     sig = ", ".join((*PREFILL_IN, *PREFILL_HEAD, *weights, *states))
