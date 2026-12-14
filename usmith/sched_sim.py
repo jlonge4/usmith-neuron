@@ -183,6 +183,10 @@ def main(argv=None):
     ap.add_argument("--isl", type=int, default=1024)
     ap.add_argument("--osl", type=int, default=256)
     ap.add_argument("--chunk-fixed-ms", type=float, default=None)
+    ap.add_argument("--range-ratio", type=float, default=0.0,
+                    help="prompt/output length spread, as in `vllm bench serve --random-range-ratio` (default 0)")
+    ap.add_argument("--prefill-buckets", type=int, nargs="+", default=list(DEFAULT_PREFILL_BUCKETS),
+                    help="prefill-only buckets the deployed manifest serves")
     a = ap.parse_args(argv)
     law = PRESETS[a.preset]
     if a.chunk_fixed_ms is not None:
@@ -190,9 +194,9 @@ def main(argv=None):
     rows = []
     for mr in a.max_running:
         for ch in a.chunks:
-            reqs = closed_loop(a.requests, a.isl, a.osl, range_ratio=0.2)
-            done, _ = simulate(reqs, chunk=ch, max_running=mr,
-                               cost=SimCost(law, decode_buckets=(1, mr)), concurrency=a.concurrency)
+            reqs = closed_loop(a.requests, a.isl, a.osl, range_ratio=a.range_ratio)
+            cost = SimCost(law, decode_buckets=(1, mr), prefill_buckets=tuple(sorted(a.prefill_buckets)))
+            done, _ = simulate(reqs, chunk=ch, max_running=mr, cost=cost, concurrency=a.concurrency)
             rows.append({"max_running": mr, "chunk": ch, **summarize(done)})
     print(json.dumps(rows, indent=2))
     return 0
