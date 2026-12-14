@@ -249,19 +249,24 @@ def moe_prefill_experts(x, idx, aff_k, w_gu, w_d, w_sgu, w_sd, w_sgate, tag: str
     # Per block: the expert's weights (the floor bytes; 4 KB / partition), its tokens' rows (4 KB each,
     # pads skipped) and the store of its rows (4 KB each). Four large DMAs per block are inherent to a
     # blockwise MoE; everything per-block that is small comes from the SBUF tables.
+    tok_u = nl.ndarray((P, N), dtype=nl.uint32, buffer=nl.sbuf, name=f"{tag}_toku")
+    nisa.tensor_copy(dst=tok_u, src=tok_T)
     for n in range(N):
         t = f"{tag}_b{n}"
         e_sb = b2e[0:1, n:n + 1]
         wgu = nl.ndarray((P, J * 2 * I), dtype=w_gu.dtype, buffer=nl.sbuf, name=f"{t}_wgu")
-        nisa.dma_copy(dst=wgu, src=w_gu.ap(pattern=[[J * 2 * I, P], [1, J * 2 * I]], offset=0,  # dma-lint: allowed
+        nisa.dma_copy(dst=wgu, src=w_gu.ap(pattern=[[2 * I, P], [P * 2 * I, J], [1, 2 * I]], offset=0,  # dma-lint: allowed
                                            scalar_offset=e_sb), oob_mode=skip)
         wd = nl.ndarray((I, H), dtype=w_d.dtype, buffer=nl.sbuf, name=f"{t}_wd")
         nisa.dma_copy(dst=wd, src=w_d.ap(pattern=[[H, I], [1, H]], offset=0, scalar_offset=e_sb),  # dma-lint: allowed
                       oob_mode=skip)
-        xg = nl.ndarray((P, H), dtype=x.dtype, buffer=nl.sbuf, name=f"{t}_x")
-        nisa.dma_copy(dst=xg, src=x.ap(pattern=[[H, P], [1, H]], offset=0, vector_offset=tok_T[0:P, n:n + 1],  # dma-lint: allowed
-                                       indirect_dim=0), oob_mode=skip)
-        o = _expert_tile(_xT(xg, t), wgu, wd, aff_T[0:P, n:n + 1], I, H, t)
+        # x^T by one indirect DMA transpose (DMA engines, no PE transposes or PSUM copies): column j * P + r
+        # = x[tok_r, h = j * P + p]; the weights load in the same h order (16 runs of 256 B per partition)
+        xTb = nl.ndarray((P, J * P), dtype=x.dtype, buffer=nl.sbuf, name=f"{t}_xT")
+        nisa.dma_transpose(dst=xTb.reshape((P, 1, J, P)),
+                           src=x.ap(pattern=[[H, P], [1, 1], [P, J], [1, P]], offset=0, vector_offset=tok_u[0:P, n:n + 1],
+                                    indirect_dim=0), axes=(3, 1, 2, 0), dge_mode=nisa.dge_mode.swdge, oob_mode=skip)
+        o = _expert_tile(xTb, wgu, wd, aff_T[0:P, n:n + 1], I, H, t)
         nisa.dma_copy(dst=routed.ap(pattern=[[H, P], [1, H]], offset=0, vector_offset=slot_T[0:P, n:n + 1],  # dma-lint: allowed
                                     indirect_dim=0), src=o, oob_mode=skip)
 
