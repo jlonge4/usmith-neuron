@@ -29,7 +29,7 @@ def _private_ranges(tree: ast.AST) -> list[tuple[int, int]]:
             fn = getattr(call, "func", call)
             name = getattr(fn, "id", None) or getattr(fn, "attr", None)
             if name in PRIVATE_CONTEXT:
-                spans.append((node.lineno, node.end_lineno))
+                spans.append((node.lineno, node.end_lineno or node.lineno))
     return spans
 
 
@@ -52,10 +52,3 @@ def violations(source: str, filename: str = "<source>") -> list[str]:
 def check_file(path: str | Path) -> list[str]:
     p = Path(path)
     return violations(p.read_text(), str(p))
-
-
-def check_tree(paths) -> list[str]:
-    out = []
-    for p in paths:
-        out.extend(check_file(p))
-    return out

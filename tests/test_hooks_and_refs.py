@@ -159,16 +159,19 @@ def test_detect_campaign_env_active_file_and_mtime(tmp_path, monkeypatch):
     os.utime(c1 / "STATUS.md", (1_000_000, 1_000_000))
     os.utime(c2 / "STATUS.md", (2_000_000, 2_000_000))
     monkeypatch.delenv("USMITH_CAMPAIGN", raising=False)
-    assert orient.detect_campaign(repo).name == "z_second"
+    picked = orient.detect_campaign(repo)
+    assert picked is not None and picked.name == "z_second"
 
     # .usmith/active overrides mtime
     (repo / ".usmith").mkdir()
     (repo / ".usmith" / "active").write_text("demo\n")
-    assert orient.detect_campaign(repo).name == "demo"
+    picked = orient.detect_campaign(repo)
+    assert picked is not None and picked.name == "demo"
 
     # USMITH_CAMPAIGN env var overrides .usmith/active
     monkeypatch.setenv("USMITH_CAMPAIGN", "z_second")
-    assert orient.detect_campaign(repo).name == "z_second"
+    picked = orient.detect_campaign(repo)
+    assert picked is not None and picked.name == "z_second"
 
 
 def test_detect_campaign_uses_git_commit_time_when_mtimes_equal(tmp_path, monkeypatch):
@@ -200,4 +203,5 @@ def test_detect_campaign_uses_git_commit_time_when_mtimes_equal(tmp_path, monkey
         if p.is_file():
             os.utime(p, (1_700_005_000, 1_700_005_000))
     # Even though z_older sorts after a_newer alphabetically, a_newer has the newer commit timestamp
-    assert orient.detect_campaign(repo).name == "a_newer"
+    picked = orient.detect_campaign(repo)
+    assert picked is not None and picked.name == "a_newer"

@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint (ruff, ty, vulture)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Set up Python environment
+        run: |
+          uv venv --python 3.12
+          uv pip install -e ".[lint]" pytest
+      - name: Ruff
+        run: .venv/bin/ruff check usmith engines tests
+      - name: ty
+        run: .venv/bin/ty check --python .venv usmith engines tests
+      - name: Vulture
+        run: .venv/bin/vulture
+
+  test:
+    name: Tests & Campaign Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Set up Python environment
+        run: |
+          uv venv --python 3.12
+          uv pip install --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple -e ".[test,hf]"
+      - name: Pytest
+        run: .venv/bin/pytest -q tests
+      - name: Campaign audit
+        run: .venv/bin/usmith audit campaigns/qwen3-8b-latency --config trn2-lnc1:1 trn2-lnc1:8

@@ -22,8 +22,6 @@ from ..schemas import GateReceipt, TacticEntry
 
 CATEGORIES = ("kernel", "between", "deployment", "serving")
 OUTCOMES = ("kept", "dropped", "reverted", "inconclusive")
-# All four categories move step or serving latency: a kept entry must carry a prediction (W/Q or usmith law).
-PREDICTED = ("kernel", "between", "deployment", "serving")
 GAP_WARN = 2.0  # predicted / floor above this prints a warning: name the Q term that the floor does not see
 
 
@@ -36,33 +34,6 @@ def _verify_gate_receipt(gate_file: str | Path) -> str:
         failed = [r.name for r in receipt.results if not r.ok]
         raise ValueError(f"gate receipt {p} did not pass (failed: {failed})")
     return str(gate_file)
-
-
-def prediction_problems(*, category: str, outcome: str, predicted_ms: float | None, floor_ms: float | None,
-                        basis: str, correctness_only: str) -> list[str]:
-    """Why an entry may not be recorded as given (empty when it may).
-
-    A kept kernel, between or deployment change must state a predicted step time, the floor it is
-    compared with (usmith entitle), and the basis: how the code as called moves bytes and FLOPs (tiles,
-    calls per step, re-reads). The alternative is --correctness-only with the reason, for changes that
-    do not alter step time (a lint, a reference fix)."""
-    if category not in PREDICTED or outcome != "kept":
-        return []
-    if correctness_only:
-        if predicted_ms is not None or floor_ms is not None:
-            return [("--correctness-only and a prediction are exclusive: a change that moves step time is not "
-                     "correctness-only")]
-        return []
-    missing = [n for n, v in (("--predicted-ms", predicted_ms), ("--floor-ms", floor_ms)) if v is None]
-    if not basis.strip():
-        missing.append("--basis")
-    if missing:
-        return [(f"a kept {category} change needs {', '.join(missing)} (methodology/LOOP.md: a predicted step "
-                 "time from W/Q, compared with the floor, with how the code as called moves its bytes), or "
-                 "--correctness-only REASON if it does not change step time")]
-    if predicted_ms <= 0 or floor_ms <= 0:
-        return ["--predicted-ms and --floor-ms must be positive"]
-    return []
 
 
 def prediction_warning(predicted_ms: float | None, floor_ms: float | None) -> str | None:
@@ -85,27 +56,27 @@ def add(campaign: str | Path, *, direction: str, category: str, outcome: str, me
         gate_file = _verify_gate_receipt(gate_file)
     camp = Path(campaign)
     rows = list(read(camp))
-    model = TacticEntry(
-        id=len(rows) + 1,
-        time=_dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
-        direction=direction,
-        category=category,  # type: ignore[arg-type]
-        outcome=outcome,  # type: ignore[arg-type]
-        metric=metric,
-        before=before,
-        after=after,
-        delta_pct=(100.0 * (after - before) / before) if (before and after is not None) else None,
-        entitlement=entitlement,
-        lesson=lesson,
-        evidence=list(evidence or []),
-        commit=commit,
-        gate_file=gate_file,
-        predicted_ms=predicted_ms,
-        floor_ms=floor_ms,
-        basis=basis,
-        correctness_only=correctness_only,
-        predicted_over_floor=(predicted_ms / floor_ms) if (predicted_ms and floor_ms) else None,
-    )
+    model = TacticEntry.model_validate({
+        "id": len(rows) + 1,
+        "time": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+        "direction": direction,
+        "category": category,
+        "outcome": outcome,
+        "metric": metric,
+        "before": before,
+        "after": after,
+        "delta_pct": (100.0 * (after - before) / before) if (before and after is not None) else None,
+        "entitlement": entitlement,
+        "lesson": lesson,
+        "evidence": list(evidence or []),
+        "commit": commit,
+        "gate_file": gate_file,
+        "predicted_ms": predicted_ms,
+        "floor_ms": floor_ms,
+        "basis": basis,
+        "correctness_only": correctness_only,
+        "predicted_over_floor": (predicted_ms / floor_ms) if (predicted_ms and floor_ms) else None,
+    })
     entry = model.model_dump()
     with (camp / "tactics.jsonl").open("a") as f:
         f.write(json.dumps(entry) + "\n")

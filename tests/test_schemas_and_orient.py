@@ -120,4 +120,5 @@ def test_audit_default_docs_scoped_and_orient_sub_ms_floor(tmp_path):
     assert orient._fmt_floor(2.2e-6) == "2.20 us"
     assert orient._fmt_floor(6.18e-3) == "6.18 ms"
     # detect_campaign skips "Waiting on ..." (qwen3-8b-frontier) and selects qwen3-8b-latency
-    assert orient.detect_campaign(ROOT).name == "qwen3-8b-latency"
+    picked = orient.detect_campaign(ROOT)
+    assert picked is not None and picked.name == "qwen3-8b-latency"

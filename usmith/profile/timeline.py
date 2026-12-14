@@ -38,22 +38,23 @@ def weight_runs(dma_rows, merge_us: float = 15.0, min_bytes: float = 2e5):
     """Consecutive input reads of the same tensor merged into windows:
     [{"variable", "start_us", "end_us", "bytes", "gbps"}]. A gap above ``merge_us`` starts a new window."""
     rows, t0 = input_reads(dma_rows)
-    runs, cur = [], None
+    runs: list[tuple[str, float, float, float]] = []
+    cur: tuple[str, float, float, float] | None = None
     for r in rows:
         v, s, e = str(r.get("variable")), (float(r["start_ts"]) - t0) / 1e3, (float(r["end_ts"]) - t0) / 1e3
         b = float(r.get("read_bytes") or 0)
-        if cur and cur["variable"] == v and s - cur["end_us"] < merge_us:
-            cur["end_us"], cur["bytes"] = max(cur["end_us"], e), cur["bytes"] + b
+        if cur is not None and cur[0] == v and s - cur[2] < merge_us:
+            cur = (cur[0], cur[1], max(cur[2], e), cur[3] + b)
             continue
-        if cur:
+        if cur is not None:
             runs.append(cur)
-        cur = {"variable": v, "start_us": s, "end_us": e, "bytes": b}
-    if cur:
+        cur = (v, s, e, b)
+    if cur is not None:
         runs.append(cur)
-    out = [r for r in runs if r["bytes"] >= min_bytes]
-    for r in out:
-        r["gbps"] = r["bytes"] / max(r["end_us"] - r["start_us"], 1e-3) / 1e3
-    return out
+    return [
+        {"variable": v, "start_us": s, "end_us": e, "bytes": b, "gbps": b / max(e - s, 1e-3) / 1e3}
+        for v, s, e, b in runs if b >= min_bytes
+    ]
 
 
 def idle_gaps(dma_rows, min_us: float = 5.0):

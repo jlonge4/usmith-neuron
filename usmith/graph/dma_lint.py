@@ -153,12 +153,13 @@ def _collect_tile_info(stmts: list[ast.stmt], env: dict[str, int]) -> dict[str, 
         dtype_node = val.args[1] if len(val.args) > 1 else next((k.value for k in val.keywords if k.arg == "dtype"), None)
         if not isinstance(shape_node, (ast.Tuple, ast.List)) or not shape_node.elts:
             continue
-        dims = [_eval_int(e, env) for e in shape_node.elts]
-        if any(d is None or d <= 0 for d in dims):
+        raw_dims = [_eval_int(e, env) for e in shape_node.elts]
+        if any(d is None or d <= 0 for d in raw_dims):
             continue
+        dims = [d for d in raw_dims if d is not None]
         bpe = _dtype_bytes(dtype_node) or 2
-        row_b = int(dims[-1]) * bpe
-        tot_b = math.prod(int(d) for d in dims) * bpe
+        row_b = dims[-1] * bpe
+        tot_b = math.prod(dims) * bpe
         info[node.targets[0].id] = (row_b, tot_b)
     return info
 

@@ -129,6 +129,8 @@ def test_unified_dense_and_moe_decode_curve_saturation():
     tau = 8.0
     b_opt = moe.b_star(tau, isl=128, osl=64)
     assert moe.t(b_opt) + b_opt * moe.C(128, b=b_opt) / 64 == pytest.approx(tau, rel=1e-4)
+    # cost_per_1k_turns decreases as batch concurrency increases
+    assert moe.cost_per_1k_turns(8, isl=128, osl=64)[0] < moe.cost_per_1k_turns(1, isl=128, osl=64)[0]
 
 
 def test_serving_law_cli_campaign_auto_picks_declared_buckets(capsys):
