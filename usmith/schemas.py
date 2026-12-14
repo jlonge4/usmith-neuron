@@ -17,7 +17,7 @@ Category = Literal["kernel", "between", "deployment", "serving"]
 Outcome = Literal["kept", "dropped", "reverted", "inconclusive"]
 DType = Literal["bf16", "fp16", "fp32", "fp8"]
 
-PREDICTION_REQUIRED_CATEGORIES = ("kernel", "between", "deployment")
+PREDICTION_REQUIRED_CATEGORIES = ("kernel", "between", "deployment", "serving")
 
 
 class StrictModel(BaseModel):

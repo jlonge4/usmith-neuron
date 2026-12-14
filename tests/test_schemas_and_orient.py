@@ -69,6 +69,7 @@ def test_tactic_gate_file_validation(tmp_path):
     entry = tactics.add(
         tmp_path, direction="test gate receipt", category="serving", outcome="kept",
         before=10.0, after=8.0, gate_file=str(receipt_path), lesson="verified",
+        predicted_ms=8.2, floor_ms=6.18, basis="usmith law C=512 mixed chunk",
     )
     assert entry["gate_file"] == str(receipt_path)
     assert f"- gate: `{receipt_path}`" in (tmp_path / "TACTICS.md").read_text()
@@ -79,7 +80,8 @@ def test_tactic_gate_file_validation(tmp_path):
                                    "results": [{"name": "logits", "ok": False, "seconds": 1.0, "tail": "fail"}]}))
     with pytest.raises(ValueError, match="did not pass"):
         tactics.add(tmp_path, direction="bad", category="serving", outcome="kept",
-                    before=10.0, after=8.0, gate_file=str(bad_rec))
+                    before=10.0, after=8.0, gate_file=str(bad_rec),
+                    predicted_ms=8.2, floor_ms=6.18, basis="usmith law")
 
 
 def test_orient_shows_all_tactics_and_live_status():
@@ -112,3 +114,5 @@ def test_audit_default_docs_scoped_and_orient_sub_ms_floor(tmp_path):
     assert not any(d.endswith("README.md") for d in docs)
     assert orient._fmt_floor(2.2e-6) == "2.20 us"
     assert orient._fmt_floor(6.18e-3) == "6.18 ms"
+    # detect_campaign skips "Waiting on ..." (qwen3-8b-frontier) and selects qwen3-8b-latency
+    assert orient.detect_campaign(ROOT).name == "qwen3-8b-latency"

@@ -22,8 +22,8 @@ from ..schemas import GateReceipt, TacticEntry
 
 CATEGORIES = ("kernel", "between", "deployment", "serving")
 OUTCOMES = ("kept", "dropped", "reverted", "inconclusive")
-# Categories whose changes move step time: a kept entry must carry the prediction methodology/LOOP.md asks for.
-PREDICTED = ("kernel", "between", "deployment")
+# All four categories move step or serving latency: a kept entry must carry a prediction (W/Q or usmith law).
+PREDICTED = ("kernel", "between", "deployment", "serving")
 GAP_WARN = 2.0  # predicted / floor above this prints a warning: name the Q term that the floor does not see
 
 

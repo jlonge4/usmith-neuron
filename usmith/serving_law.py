@@ -220,8 +220,8 @@ def from_entitle(campaign: str | Path, *, hardware: str | None = None, tp: int |
     t1 = entitle(progs[("decode", 1)], c.hw, {"kv_len": kv_len}).floor_ideal * 1e3
     tb = entitle(progs[("decode", b_ref)], c.hw, {"kv_len": kv_len}).floor_ideal * 1e3
     tc = entitle(progs[("prefill", chunk)], c.hw, {"prefix": int(384 * chunk / 256)}).floor_ideal * 1e3
-    # In a mixed step, weights are shared so marginal prefill cost is max(tc - t1, 0.1) + chunk_fixed_ms
-    mixed = tb + max(0.1, tc - t1) + chunk_fixed_ms
+    # In a mixed step, weights are shared so marginal prefill cost is max(tc - t1, 1e-6) + chunk_fixed_ms
+    mixed = tb + max(1e-6, tc - t1) + chunk_fixed_ms
     return ServingLaw(
         name=f"{c.cfg['name']} floor ({c.hw.name} TP{c.layout.tp})",
         t1=t1, t_ref=tb, b_ref=b_ref, mixed=mixed, chunk=chunk, chunk_fixed_ms=chunk_fixed_ms,

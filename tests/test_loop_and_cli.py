@@ -58,7 +58,7 @@ def test_tactics_log(tmp_path):
 
 
 def test_kept_change_needs_prediction_or_correctness_reason(tmp_path):
-    kw = dict(direction="fused moe", outcome="kept", before=1.0, after=1.0)
+    kw = {"direction": "fused moe", "outcome": "kept", "before": 1.0, "after": 1.0}
     with pytest.raises(ValueError, match="--predicted-ms, --floor-ms, --basis"):
         tactics.add(tmp_path, category="kernel", **kw)
     with pytest.raises(ValueError, match="--basis"):
@@ -68,10 +68,13 @@ def test_kept_change_needs_prediction_or_correctness_reason(tmp_path):
                     correctness_only="lint", **kw)
     with pytest.raises(ValueError, match="positive"):
         tactics.add(tmp_path, category="between", predicted_ms=0.0, floor_ms=38.0, basis="b", **kw)
-    # allowed: a prediction, a correctness-only reason, any serving change, and dropped/inconclusive entries
+    with pytest.raises(ValueError, match="--predicted-ms, --floor-ms, --basis"):
+        tactics.add(tmp_path, category="serving", **kw)
+    # allowed: a prediction (W/Q or usmith law), a correctness-only reason, and dropped/inconclusive entries
     tactics.add(tmp_path, category="kernel", predicted_ms=40.0, floor_ms=38.0, basis="one moe_cte call", **kw)
     tactics.add(tmp_path, category="between", correctness_only="HBM-pair lint, no step-time change", **kw)
-    tactics.add(tmp_path, category="serving", **kw)
+    tactics.add(tmp_path, category="serving", predicted_ms=11.45, floor_ms=8.67,
+                basis="usmith law C=512 mixed chunk at B=8", **kw)
     tactics.add(tmp_path, direction="tiled moe_tkg", category="kernel", outcome="dropped")
     md = (tmp_path / "TACTICS.md").read_text()
     assert "correctness only (no step-time change): HBM-pair lint" in md

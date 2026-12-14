@@ -21,7 +21,7 @@ MAX_STATUS_LINES = 100
 
 
 def detect_campaign(repo: str | Path = ".") -> Path | None:
-    """First campaign under ``campaigns/`` whose STATUS.md is not marked done."""
+    """First active campaign under ``campaigns/`` (skips STATUS marked done or waiting)."""
     cdir = Path(repo) / "campaigns"
     if not cdir.exists():
         return None
@@ -31,7 +31,7 @@ def detect_campaign(repo: str | Path = ".") -> Path | None:
         if not st.exists():
             return camp
         head = "\n".join(st.read_text().splitlines()[:12]).lower()
-        if "status: done" not in head and "phase: done" not in head:
+        if "status: done" not in head and "phase: done" not in head and "waiting on " not in head:
             return camp
     return None
 
@@ -73,14 +73,18 @@ def render(campaign: str | Path, *, hardware: str | None = None, tp: int | None 
     c = load(camp_path, hardware=hardware, tp=tp)
     kv = int(c.cfg["benchmark"]["isl"]) + int(c.cfg["benchmark"]["osl"])
     bucket = c.decode_buckets()[0]
-    ent = entitle(c.programs()[("decode", bucket)], c.hw, {"kv_len": kv})
+    try:
+        ent = entitle(c.programs()[("decode", bucket)], c.hw, {"kv_len": kv})
+        floor_line = (f"decode B={bucket} kv={kv} ideal floor={_fmt_floor(ent.floor_ideal)} "
+                      f"({1/ent.floor_ideal:.1f} tok/s ceiling)")
+    except (NotImplementedError, KeyError, ImportError) as e:
+        floor_line = f"decode floor unavailable yet ({type(e).__name__}: {e})"
 
     out = [
         f"=== USMITH ORIENT: {c.cfg['name']} ({camp_path}) ===",
         (f"Model: {c.cfg['model']} | HW: {c.hw.name} | Layout: TP{c.layout.tp} page={c.layout.page_size} "
          f"dtype={c.layout.dtype} | Buckets: decode={c.decode_buckets()} prefill={c.prefill_buckets()}"),
-        (f"Roofs: BW={c.hw.hbm_bw.value/1e9:.0f} GB/s ({c.hw.hbm_bw.source}), "
-         f"decode B={bucket} kv={kv} ideal floor={_fmt_floor(ent.floor_ideal)} ({1/ent.floor_ideal:.1f} tok/s ceiling)"),
+        f"Roofs: BW={c.hw.hbm_bw.value/1e9:.0f} GB/s ({c.hw.hbm_bw.source}), {floor_line}",
         "",
         "--- GOAL ---",
         _goal_summary(camp_path),

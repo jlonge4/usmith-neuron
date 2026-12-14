@@ -130,3 +130,8 @@ def test_post_inspect_only_touches_active_campaign(tmp_path):
     assert hits == ["demo:usmith/models/qwen3.py"]
     assert (camp / refs.INIT_REFS_FILE).exists()
     assert not (archived / refs.INIT_REFS_FILE).exists()
+
+
+def test_refs_matches_split_cd_shell_command():
+    cmd = "cd /tmp/venv/site-packages/transformers/models/gemma3 && sed -n 1,50p modeling_gemma3.py"
+    assert refs.matches_ref("transformers/models/gemma3/modeling_gemma3.py", cmd)

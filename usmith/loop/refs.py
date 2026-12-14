@@ -45,6 +45,10 @@ def matches_ref(ref: str, target: str) -> bool:
         stem = r.removesuffix(".py").replace("/", ".")
         if stem in t:
             return True
+        # Also match split shell commands like `cd .../dir && sed -n ... file.py`
+        parent, _, fname = r.rpartition("/")
+        if parent and fname and parent in t and fname in t:
+            return True
     return False
 
 
