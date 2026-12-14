@@ -126,15 +126,27 @@ def _norm_tile(x, red, d, eps, rms=True):
     return x
 
 
+def _load_tokens_major(flat, c0, total, s0, tile, d, dtype):
+    """[tile tokens, d channels] SBUF tile from the channel-major conv output (row = channel, length
+    ``total``): one contiguous load of d channel rows x tile tokens, then a tensor-engine transpose.
+    (A token-major DMA straight from the channel-major rows moves one 2-byte element per descriptor:
+    ~2.5 ms per layer at C = 1024, profile 2026-12-14.)"""
+    xc = nl.ndarray((d, tile), dtype=flat.dtype, buffer=nl.sbuf)
+    nisa.dma_copy(dst=xc, src=flat.ap(pattern=[[total, d], [1, tile]], offset=c0 * total + 3 + s0))
+    tp = nl.ndarray((tile, d), dtype=flat.dtype, buffer=nl.psum)
+    nisa.nc_transpose(dst=tp, data=xc)
+    x = nl.ndarray((tile, d), dtype=dtype, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=x, src=tp)
+    return x
+
+
 def _norm_heads(conv_c, c0, heads, total, chunk, d, dst, eps, tile_max, name):
-    """Load [tile, d] from the channel-major conv output with a strided DMA, l2-normalise, store."""
+    """[tile, d] per head from the channel-major conv output, l2-normalised, stored token-major."""
     flat = conv_c.reshape((conv_c.shape[1], conv_c.shape[2]))
     for h in nl.affine_range(heads):
         for s0 in nl.affine_range(0, chunk, tile_max):
             tile = min(tile_max, chunk - s0)
-            x = nl.ndarray((tile, d), dtype=nl.float32, buffer=nl.sbuf)
-            off = (c0 + h * d) * (3 + chunk) + 3 + s0
-            nisa.dma_copy(dst=x, src=flat.ap(pattern=[[1, tile], [3 + chunk, d]], offset=off))
+            x = _load_tokens_major(flat, c0 + h * d, 3 + chunk, s0, tile, d, nl.float32)
             _norm_tile(x, nl.ndarray((tile, 1), dtype=nl.float32, buffer=nl.sbuf), d, eps, rms=False)
             nisa.dma_copy(dst=dst[0, h, s0:s0 + tile, 0:d], src=x)
 
@@ -144,9 +156,7 @@ def _copy_heads(conv_c, c0, heads, chunk, d, dst, tile_max):
     for h in nl.affine_range(heads):
         for s0 in nl.affine_range(0, chunk, tile_max):
             tile = min(tile_max, chunk - s0)
-            x = nl.ndarray((tile, d), dtype=conv_c.dtype, buffer=nl.sbuf)
-            off = (c0 + h * d) * (3 + chunk) + 3 + s0
-            nisa.dma_copy(dst=x, src=flat.ap(pattern=[[1, tile], [3 + chunk, d]], offset=off))
+            x = _load_tokens_major(flat, c0 + h * d, 3 + chunk, s0, tile, d, conv_c.dtype)
             nisa.dma_copy(dst=dst[0, h, s0:s0 + tile, 0:d], src=x)
 
 
@@ -241,10 +251,16 @@ def gdn_chunk_body(qkv_c, z_c, b_c, a_c, conv_w, dt_bias, a_log, norm_w, conv_st
     ext = nl.ndarray((1, cc, 3 + chunk), dtype=qkv_c.dtype, buffer=nl.hbm, name=f"{tag}_ext")
     nisa.dma_copy(dst=ext[0, 0:cc, 0:3], src=conv_state_c)
     qkv_flat = qkv_c.reshape((chunk, cc))
-    for ct in nl.affine_range(cc // 128):
-        xt = nl.ndarray((128, chunk), dtype=qkv_c.dtype, buffer=nl.sbuf)
-        nisa.dma_copy(dst=xt, src=qkv_flat.ap(pattern=[[1, 128], [cc, chunk]], offset=ct * 128))
-        nisa.dma_copy(dst=ext[0, ct * 128:(ct + 1) * 128, 3:3 + chunk], src=xt)
+    for t0 in nl.affine_range(0, chunk, 128):  # token-major rows -> channel-major, by tensor-engine transposes
+        tt = min(128, chunk - t0)
+        xr = nl.ndarray((tt, cc), dtype=qkv_c.dtype, buffer=nl.sbuf)
+        nisa.dma_copy(dst=xr, src=qkv_flat[t0:t0 + tt, 0:cc])
+        for ct in nl.affine_range(cc // 128):
+            tp = nl.ndarray((128, tt), dtype=qkv_c.dtype, buffer=nl.psum)
+            nisa.nc_transpose(dst=tp, data=xr[0:tt, ct * 128:(ct + 1) * 128])
+            xt = nl.ndarray((128, tt), dtype=qkv_c.dtype, buffer=nl.sbuf)
+            nisa.tensor_copy(dst=xt, src=tp)
+            nisa.dma_copy(dst=ext[0, ct * 128:(ct + 1) * 128, 3 + t0:3 + t0 + tt], src=xt)
     conv_c, _new4_c = _conv_prefill(ext, conv_w)
 
     q = nl.ndarray((1, hk, chunk, dk), dtype=qkv_c.dtype, buffer=nl.hbm, name=f"{tag}_q")
