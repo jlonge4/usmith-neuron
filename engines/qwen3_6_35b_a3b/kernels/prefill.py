@@ -173,6 +173,8 @@ def attn_layer_prefill(i, h, T, group, cos, sin, slots, prior_idx, prior_len, pr
                                                (HQ * 2 * HD, HQ * 2 * HD + HD, nl.bfloat16),
                                                (HQ * 2 * HD + HD, ATT_N, nl.bfloat16)])
     y = nl.ndarray((T, HQ * HD), dtype=nl.bfloat16, buffer=nl.hbm, name=f"{s}_y")
+    if len(k_cache.shape) == 3:  # the engine's KV cache is [rows, 1 head, HD]; the bodies take [rows, HD]
+        k_cache, v_cache = k_cache.reshape((k_cache.shape[0], HD)), v_cache.reshape((v_cache.shape[0], HD))
     with private_shared_hbm():
         attention_chunk_body(qg, k, v, slots, prior_idx, prior_len, q_norm, k_norm, cos, sin,
                              k_cache, v_cache, y, T, HQ, HD, prior_max, t)
