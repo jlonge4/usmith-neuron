@@ -116,3 +116,16 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - predicted: 0.97 ms vs floor 0.63 ms (1.54x the floor); basis: prefill MoE per layer per rank: ~256 real blocks x (512 KB gate-up + 256 KB down weights, one DMA each, 4 KB/partition) = 197 MB, + 32 MB token gathers (4 KB rows, pads skipped), + 32 MB routed store + 32 MB combine read, + ~8 MB shared/IO = ~300 MB at 311 GB/s = 0.97 ms; 64 pad blocks issue skipped DMAs only. Small DMAs left: 128 four-byte scatters in the metadata builder (one per assignment column per 128 tokens), down from ~960 per-block loads + 128. Floor = expert weights only (0.63 ms); gap = token gather + routed round trip (Q the floor does not see).
 - lesson: usmith lint caught ~3 four-byte DMAs per block (index/slot/affinity columns, 320 blocks) and per-row/per-expert id loads in decode before any device time. Fix pattern: scatter metadata into a [128, N] block-transposed table so a block's column is an SBUF slice, derive token = slot >> log2(K), and use a [1,1] slice of an SBUF row as scalar_offset (works in the simulator).
 - evidence: `engines/qwen3_6_35b_a3b/kernels/moe_prefill.py`, `engines/qwen3_6_35b_a3b/kernels/moe_decode.py`, `campaigns/qwen3.6-35b-a3b/compile/moe_prefill.json`
+
+## T018 [kernel] Decode MoE: routing off the weight-load path (preload shared expert + x before the router; router top-k into SBUF, no HBM store/reload) -- **kept**
+- when: 2026-12-14T04:03:13+00:00, commit `0220870`
+- HBM round-trip DMAs on the router->expert critical path per layer: 4.0 -> 0.0 (-100.0%)
+- predicted: 12.9 ms vs floor 3.25 ms (3.97x the floor); basis: decode B=1, 40 layers: device 17.3 ms (moe_tkg) - 40 x (137 - 30) us for the gather kernel (T016/T017 layout) - 40 x ~4 us for the 2 HBM stores + 2 reloads (~2 us fixed each, serial before the first expert DMA); the shared expert's 0.26 MB and x^T loads overlap the router
+- lesson: simulator accepts a 1-partition engine write at partition b>0; neuronx-cc requires start 0/32/64/96 - compile every B, not just B=1
+- evidence: `engines/qwen3_6_35b_a3b/tests/test_moe_decode.py`, `campaigns/qwen3.6-35b-a3b/compile/step_g_gather.json`, `campaigns/qwen3.6-35b-a3b/compile/step_g_gather_b8.json`
+
+## T019 [kernel] Prefill-only step program: one chunk per NEFF, token-tiled GEMMs (weights read once per chunk), blockwise MoE, head on last real row -- **kept**
+- when: 2026-12-14T04:03:14+00:00, commit `006407b`
+- dense mixer weight reads per chunk (C=1024, 128-token tiles): 8.0 -> 1.0 (-87.5%)
+- predicted: 52.0 ms vs floor 29.26 ms (1.78x the floor); basis: C=1024, 40 layers per rank: moe_prefill 0.97 ms/layer (T016 prediction, 197 MB at 311 GB/s + block overhead) = 38.8 ms; in/out GEMMs ~8 MB/layer read once = 1 ms total; gdn_cte/attention_cte chunk compute ~0.3 ms/layer = 12 ms; 2 x 8 tile all-reduces/layer ~0.2 ms/layer
+- evidence: `engines/qwen3_6_35b_a3b/tests/test_prefill.py`, `campaigns/qwen3.6-35b-a3b/compile/prefill_g.json`, `campaigns/qwen3.6-35b-a3b/compile/prefill_a.json`, `campaigns/qwen3.6-35b-a3b/compile/prefill_ga.json`
