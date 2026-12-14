@@ -29,8 +29,11 @@ from engines.qwen3_6_35b_a3b.tests.test_validate_gdn import (  # noqa: E402
 warnings.filterwarnings("ignore")
 B, PRIOR_D = 2, 64
 D_SLOTS = [1, 2]                                    # decode rows' DeltaNet state slots (chunk: SLOT = 3)
-D_PRIOR = [np.arange(330 + 70 * b, 330 + 70 * b + PRIOR_D, dtype=np.int32) for b in range(B)]
-D_NEW = [470 + b for b in range(B)]                 # each decode row's new K/V slot
+# decode prefixes as the engine sends them: whole 32-row pages (row = page * 32 + p % 32); row 1's two
+# pages out of order, so the kernel's page indirection is exercised. Away from the chunk's new rows.
+D_PRIOR = [np.arange(352, 352 + PRIOR_D, dtype=np.int32),
+           np.concatenate([np.arange(448, 480), np.arange(384, 416)]).astype(np.int32)]
+D_NEW = [500 + b for b in range(B)]                 # each decode row's new K/V slot
 OUT_TOL, STATE_TOL = 1e-2, 1e-2
 
 
