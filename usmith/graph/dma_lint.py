@@ -19,6 +19,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..hw import TRN2_LNC1, Hardware, get_hardware
 from . import hbm_lint
 
 DMA_FUNCS = {"dma_copy", "dma_transpose", "load", "store"}
@@ -28,9 +29,16 @@ DTYPE_BYTES = {
     "float32": 4, "fp32": 4, "int32": 4, "uint32": 4,
     "float8_e4m3": 1, "float8_e5m2": 1, "fp8": 1, "int8": 1, "uint8": 1,
 }
-DEFAULT_MAX_DMAS = 128
-DEFAULT_MIN_ROW_BYTES = 512
-DEFAULT_MIN_BULK_BYTES = 64 * 1024  # 64 KiB: ignore tiny scalar/index loads
+
+
+def _thresholds(hw: Hardware | None, max_dmas: int | None, min_row_bytes: int | None,
+                min_bulk_bytes: int | None) -> tuple[int, int, int]:
+    profile = hw or TRN2_LNC1
+    return (
+        profile.max_static_dmas if max_dmas is None else max_dmas,
+        profile.min_dma_row_bytes if min_row_bytes is None else min_row_bytes,
+        profile.min_dma_bulk_bytes if min_bulk_bytes is None else min_bulk_bytes,
+    )
 
 
 @dataclass
@@ -237,9 +245,10 @@ def dims_from_campaign(campaign: str | Path) -> dict[str, int]:
     return {"B": max_b, "bsz": max_b, "batch": max_b, "C": max_c, "chunk": max_c}
 
 
-def analyze(source: str, filename: str = "<source>", *,
-            max_dmas: int = DEFAULT_MAX_DMAS, min_row_bytes: int = DEFAULT_MIN_ROW_BYTES,
-            min_bulk_bytes: int = DEFAULT_MIN_BULK_BYTES, dims: dict[str, int] | None = None) -> DmaReport:
+def analyze(source: str, filename: str = "<source>", *, hw: Hardware | None = None,
+            max_dmas: int | None = None, min_row_bytes: int | None = None,
+            min_bulk_bytes: int | None = None, dims: dict[str, int] | None = None) -> DmaReport:
+    lim_dmas, lim_row, lim_bulk = _thresholds(hw, max_dmas, min_row_bytes, min_bulk_bytes)
     tree = ast.parse(source, filename=filename)
     allowed = {i for i, line in enumerate(source.splitlines(), 1) if "dma-lint: allowed" in line}
     mod_env = _collect_consts(tree.body, dims)
@@ -247,27 +256,27 @@ def analyze(source: str, filename: str = "<source>", *,
 
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            _walk_func(node, filename, mod_env, allowed, rep, max_dmas, min_row_bytes, min_bulk_bytes)
+            _walk_func(node, filename, mod_env, allowed, rep, lim_dmas, lim_row, lim_bulk)
     return rep
 
 
-def violations(source: str, filename: str = "<source>", *,
-               max_dmas: int = DEFAULT_MAX_DMAS, min_row_bytes: int = DEFAULT_MIN_ROW_BYTES,
-               min_bulk_bytes: int = DEFAULT_MIN_BULK_BYTES, dims: dict[str, int] | None = None) -> list[str]:
-    return analyze(source, filename, max_dmas=max_dmas, min_row_bytes=min_row_bytes,
+def violations(source: str, filename: str = "<source>", *, hw: Hardware | None = None,
+               max_dmas: int | None = None, min_row_bytes: int | None = None,
+               min_bulk_bytes: int | None = None, dims: dict[str, int] | None = None) -> list[str]:
+    return analyze(source, filename, hw=hw, max_dmas=max_dmas, min_row_bytes=min_row_bytes,
                    min_bulk_bytes=min_bulk_bytes, dims=dims).violations
 
 
-def check_file(path: str | Path, *, max_dmas: int = DEFAULT_MAX_DMAS,
-               min_row_bytes: int = DEFAULT_MIN_ROW_BYTES, min_bulk_bytes: int = DEFAULT_MIN_BULK_BYTES,
+def check_file(path: str | Path, *, hw: Hardware | None = None, max_dmas: int | None = None,
+               min_row_bytes: int | None = None, min_bulk_bytes: int | None = None,
                dims: dict[str, int] | None = None) -> list[str]:
     p = Path(path)
-    return violations(p.read_text(), str(p), max_dmas=max_dmas, min_row_bytes=min_row_bytes,
+    return violations(p.read_text(), str(p), hw=hw, max_dmas=max_dmas, min_row_bytes=min_row_bytes,
                       min_bulk_bytes=min_bulk_bytes, dims=dims)
 
 
-def check_paths(paths: list[str | Path], *, max_dmas: int = DEFAULT_MAX_DMAS,
-                min_row_bytes: int = DEFAULT_MIN_ROW_BYTES, min_bulk_bytes: int = DEFAULT_MIN_BULK_BYTES,
+def check_paths(paths: list[str | Path], *, hw: Hardware | None = None, max_dmas: int | None = None,
+                min_row_bytes: int | None = None, min_bulk_bytes: int | None = None,
                 dims: dict[str, int] | None = None, check_hbm: bool = True, check_dma: bool = True) -> list[str]:
     files: list[Path] = []
     for raw in paths:
@@ -281,7 +290,7 @@ def check_paths(paths: list[str | Path], *, max_dmas: int = DEFAULT_MAX_DMAS,
         if check_hbm:
             out.extend(hbm_lint.check_file(f))
         if check_dma:
-            out.extend(check_file(f, max_dmas=max_dmas, min_row_bytes=min_row_bytes,
+            out.extend(check_file(f, hw=hw, max_dmas=max_dmas, min_row_bytes=min_row_bytes,
                                   min_bulk_bytes=min_bulk_bytes, dims=dims))
     return out
 
@@ -289,25 +298,36 @@ def check_paths(paths: list[str | Path], *, max_dmas: int = DEFAULT_MAX_DMAS,
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="usmith lint", description="Static LNC1 HBM-pair and DMA kernel lints.")
     ap.add_argument("paths", nargs="+", help="kernel files or directories to lint")
-    ap.add_argument("--campaign", help="resolve runtime batch/chunk loop bounds from campaign.yaml")
+    ap.add_argument("--campaign", help="resolve hardware profile and runtime batch/chunk bounds from campaign.yaml")
+    ap.add_argument("--hardware", help="usmith.hw profile supplying DMA cutoffs (default: campaign hardware or trn2-lnc1)")
     ap.add_argument("--dim", action="append", default=[], metavar="NAME=INT",
                     help="bind runtime loop variable(s), e.g. --dim bsz=8 --dim hv=4")
-    ap.add_argument("--max-dmas", type=int, default=DEFAULT_MAX_DMAS)
-    ap.add_argument("--min-row-bytes", type=int, default=DEFAULT_MIN_ROW_BYTES)
-    ap.add_argument("--min-bulk-kb", type=int, default=DEFAULT_MIN_BULK_BYTES // 1024,
-                    help="only flag short rows on transfers >= this many KiB (default 64)")
+    ap.add_argument("--max-dmas", type=int, default=None, help="override Hardware.max_static_dmas")
+    ap.add_argument("--min-row-bytes", type=int, default=None, help="override Hardware.min_dma_row_bytes")
+    ap.add_argument("--min-bulk-kb", type=int, default=None, help="override Hardware.min_dma_bulk_bytes (KiB)")
     ap.add_argument("--no-hbm", action="store_true")
     ap.add_argument("--no-dma", action="store_true")
     a = ap.parse_args(argv)
-    dims = dims_from_campaign(a.campaign) if a.campaign else {}
+    dims: dict[str, int] = {}
+    hw: Hardware | None = None
+    if a.campaign:
+        from ..schemas import CampaignConfig
+
+        cfg = CampaignConfig.from_yaml(Path(a.campaign) / "campaign.yaml")
+        hw = get_hardware(a.hardware or cfg.hardware)
+        dims = dims_from_campaign(a.campaign)
+    elif a.hardware:
+        hw = get_hardware(a.hardware)
     for item in a.dim:
         k, sep, v = item.partition("=")
         if not sep:
             ap.error(f"--dim expects NAME=INT, got {item!r}")
         dims[k.strip()] = int(v)
-    errs = check_paths(a.paths, max_dmas=a.max_dmas, min_row_bytes=a.min_row_bytes,
-                       min_bulk_bytes=a.min_bulk_kb * 1024, dims=dims or None,
-                       check_hbm=not a.no_hbm, check_dma=not a.no_dma)
+    errs = check_paths(
+        a.paths, hw=hw, max_dmas=a.max_dmas, min_row_bytes=a.min_row_bytes,
+        min_bulk_bytes=(a.min_bulk_kb * 1024) if a.min_bulk_kb is not None else None,
+        dims=dims or None, check_hbm=not a.no_hbm, check_dma=not a.no_dma,
+    )
     for e in errs:
         print("FAIL", e)
     if not errs:

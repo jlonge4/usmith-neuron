@@ -1,10 +1,12 @@
 """Level-3 serving entitlement: closed-form law for mixed prefill + decode steps.
 
-Ported and generalized from neuron-sched-lab (usmith/law.py), extended with an
-explicit ``chunk_fixed_ms`` term for MoE models where every chunk streams nearly
-all experts regardless of chunk size (usmith-neuron#6):
+Ported and generalized from neuron-sched-lab (usmith/law.py) to cover both dense
+and sparse MoE models in one formula:
 
-  t(B) = alpha + beta * B                              decode step with B rows
+  E_active(B) = E * (1 - (1 - k / E) ** B)             expected distinct experts at batch B
+  t(B) = alpha + beta * B + moe_expert_ms * E_active(B)
+                                                       decode step with B rows (reduces to
+                                                       linear alpha + beta * B for dense models)
   g(c, P) = chunk_fixed_ms + gamma * c + delta * c * P extra time a c-token chunk adds at prior P
   C(I) = sum_{chunks} g(c_i, P_i)                      prefill time one request adds to the batch
 
@@ -12,11 +14,8 @@ At saturation (B slots busy, closed loop, O output tokens):
   TPOT  solves  TPOT * (1 - B * C / (O * TPOT + TTFT)) = t(B)
   tok/s = 1000 * B * O / (TTFT + O * TPOT)             (Little's law)
   ITL_max = t(B) + g(c, P)                             (worst decode gap carrying a chunk)
-  B*(tau) = (tau - alpha) / (beta + C / O)             (best batch for TPOT target tau)
+  B*(tau) solves  t(B) + B * C / O = tau               (exact linear closed form when dense)
   c*(L)   = (L - t(B) - chunk_fixed_ms) / (gamma + delta * P)
-
-Can be parameterized either from measured `/stats` JSON files or directly from
-CPU-only ``usmith entitle`` floors before compiling a single NEFF.
 """
 from __future__ import annotations
 
@@ -46,17 +45,34 @@ class ServingLaw(StrictModel):
     # have far fewer attention layers than dense models; pass measured delta or fit from two prior lengths).
     delta: float = Field(default=0.0, ge=0.0)
     avg_prior_1024: float = Field(default=384.0, ge=0.0)
+    # Optional sparse-MoE decode weight curve: E * (1 - (1 - k/E)^B) distinct active experts at batch B,
+    # each costing moe_expert_ms (ms across all MoE layers on one rank). Dense models leave moe_expert_ms=0.
+    moe_experts: int | None = Field(default=None, gt=0)
+    moe_top_k: int | None = Field(default=None, gt=0)
+    moe_expert_ms: float = Field(default=0.0, ge=0.0)
+
+    def expected_active_experts(self, b: float) -> float:
+        """Expected distinct experts touched by a batch of ``b`` tokens: E * (1 - (1 - k/E)^b)."""
+        if not self.moe_experts or not self.moe_top_k:
+            return 0.0
+        k = min(self.moe_top_k, self.moe_experts)
+        return self.moe_experts * (1.0 - (1.0 - k / self.moe_experts) ** b)
+
+    def _moe_decode_ms(self, b: float) -> float:
+        return self.moe_expert_ms * self.expected_active_experts(b)
 
     @property
     def beta(self) -> float:
-        return (self.t_ref - self.t1) / (self.b_ref - 1)
+        d1 = self.t1 - self._moe_decode_ms(1)
+        dr = self.t_ref - self._moe_decode_ms(self.b_ref)
+        return (dr - d1) / (self.b_ref - 1)
 
     @property
     def alpha(self) -> float:
-        return self.t1 - self.beta
+        return (self.t1 - self._moe_decode_ms(1)) - self.beta
 
     def t(self, b: float) -> float:
-        return self.alpha + self.beta * b
+        return self.alpha + self.beta * b + self._moe_decode_ms(b)
 
     @property
     def gamma(self) -> float:
@@ -127,10 +143,29 @@ class ServingLaw(StrictModel):
 
     def V_K(self, isl: int, osl: int, c: int | None = None) -> tuple[float, float]:
         s = self.beta + self.C(isl, c) / osl
-        return 1e3 / s, self.alpha / s
+        alpha_sat = self.alpha + (self.moe_expert_ms * self.moe_experts if self.moe_experts else 0.0)
+        return 1e3 / s, alpha_sat / s
 
     def b_star(self, tau_ms: float, isl: int, osl: int, c: int | None = None) -> float:
-        return (tau_ms - self.alpha) / (self.beta + self.C(isl, c) / osl)
+        prefill_per_tok = self.C(isl, c) / osl
+        if not self.moe_experts or not self.moe_top_k or self.moe_expert_ms <= 0:
+            return (tau_ms - self.alpha) / (self.beta + prefill_per_tok)
+        # Solve t(B) + B * C / O = tau_ms by monotone bisection for concave MoE decode curves
+        def f(b: float) -> float:
+            return self.t(b) + b * prefill_per_tok
+
+        if f(0.0) >= tau_ms:
+            return 0.0
+        lo, hi = 0.0, 1.0
+        while f(hi) < tau_ms and hi < 1e6:
+            hi *= 2.0
+        for _ in range(80):
+            mid = 0.5 * (lo + hi)
+            if f(mid) < tau_ms:
+                lo = mid
+            else:
+                hi = mid
+        return 0.5 * (lo + hi)
 
     def c_star(self, max_gap_ms: float, b: int, isl: int) -> float:
         prior = self.avg_prior_1024 * isl / 1024.0
@@ -144,7 +179,8 @@ class ServingLaw(StrictModel):
                           c: int | None = None) -> tuple[float, dict[str, float]]:
         tt = self.ttft_queued(b, isl, osl, c)
         ms = (tt + osl * self.tpot(b, isl, osl, ttft=tt, c=c)) / b
-        parts = {"weights": osl * self.alpha / b, "per_user": osl * self.beta, "prefill": self.C(isl, c)}
+        weight_ms = osl * (self.alpha + self._moe_decode_ms(b)) / b
+        parts = {"weights": weight_ms, "per_user": osl * self.beta, "prefill": self.C(isl, c)}
         tot = sum(parts.values())
         return 1e3 * price_per_hour / 3.6e6 * ms, {k: v / tot for k, v in parts.items()}
 
@@ -260,6 +296,9 @@ def main(argv=None):
     ap.add_argument("--chunk2", type=int, help="chunk size for --mixed-c2")
     ap.add_argument("--chunk-fixed-ms", type=float, default=0.0)
     ap.add_argument("--delta", type=float, default=0.0, help="prior-context ms per chunk token per prior token")
+    ap.add_argument("--moe-experts", type=int, default=None, help="total experts E for saturating MoE decode curve")
+    ap.add_argument("--moe-top-k", type=int, default=None, help="active experts k per token")
+    ap.add_argument("--moe-expert-ms", type=float, default=0.0, help="ms per distinct active expert across MoE layers")
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--isl", type=int, default=1024)
     ap.add_argument("--osl", type=int, default=512)
@@ -280,7 +319,8 @@ def main(argv=None):
         if a.mixed and a.mixed_c2 and a.chunk2:
             fixed, gamma_ov = fit_chunk_split(a.mixed, c1, a.mixed_c2, a.chunk2, a.t_ref, delta=a.delta)
         law = ServingLaw(t1=a.t1, t_ref=a.t_ref, b_ref=a.b_ref or 8, mixed=a.mixed,
-                         chunk=c1, chunk_fixed_ms=fixed, gamma_override=gamma_ov, delta=a.delta)
+                         chunk=c1, chunk_fixed_ms=fixed, gamma_override=gamma_ov, delta=a.delta,
+                         moe_experts=a.moe_experts, moe_top_k=a.moe_top_k, moe_expert_ms=a.moe_expert_ms)
     else:
         law = PRESETS["qwen3-8b-dc"]
     chunk = a.chunk or law.chunk

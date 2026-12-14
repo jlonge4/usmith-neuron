@@ -84,8 +84,30 @@ def test_check_paths_combines_hbm_and_dma_lints(tmp_path):
     assert any("128 B" in e for e in errs)
 
 
+def test_dma_lint_uses_hardware_profile_cutoffs():
+    from dataclasses import replace
+
+    from usmith.hw import TRN2_LNC1
+
+    # 32 KiB total transfer using 256 B rows: passes strict-bulk (64 KiB) profile, fails tighter (16 KiB) profile
+    src = """
+import nki.isa as nisa
+import nki.language as nl
+def k(w):
+    tile = nl.ndarray((128, 128), dtype=nl.bfloat16)  # 256 B rows, 32 KiB tile
+    nisa.dma_copy(dst=tile, src=w)
+"""
+    hw_loose = replace(TRN2_LNC1, min_dma_row_bytes=512, min_dma_bulk_bytes=64 * 1024)
+    hw_tight = replace(TRN2_LNC1, min_dma_row_bytes=512, min_dma_bulk_bytes=16 * 1024)
+    hw_narrow = replace(TRN2_LNC1, min_dma_row_bytes=128, min_dma_bulk_bytes=16 * 1024)
+
+    assert dma_lint.violations(src, "k.py", hw=hw_loose) == []
+    assert any("256 B" in v for v in dma_lint.violations(src, "k.py", hw=hw_tight))
+    assert dma_lint.violations(src, "k.py", hw=hw_narrow) == []
+
+
 def test_dma_lint_ignores_small_scalar_index_loads_and_resolves_runtime_dims():
-    # Small 4 B index load (512 B total < 64 KiB bulk threshold) must NOT false-positive
+    # Small 4 B index load (512 B total < bulk cutoff) must NOT false-positive
     scalar_src = """
 import nki.isa as nisa
 import nki.language as nl
@@ -95,21 +117,21 @@ def load_idx(ids):
 """
     assert dma_lint.violations(scalar_src, "idx.py") == []
 
-    # Runtime-bounded nested loop (like DeltaNet bsz x hv) is caught when dims are supplied
-    gdn_src = """
+    # Synthetic runtime-bounded nested loop is caught when dims are supplied
+    nested_src = """
 import nki.isa as nisa
 import nki.language as nl
-def gdn_decode(z, b, a, zf, bf, af, bsz, hv):
-    for i in nl.affine_range(bsz):
-        for h in nl.affine_range(hv):
-            s = nl.ndarray((1, 1), dtype=nl.bfloat16)
-            nisa.dma_copy(dst=s, src=b[i, h])
-            nisa.dma_copy(dst=bf[i, h], src=s)
-            nisa.dma_copy(dst=s, src=a[i, h])
-            nisa.dma_copy(dst=af[i, h], src=s)
-            nisa.dma_copy(dst=s, src=z[i, h])
+def per_head_copy(src, dst, batch, heads):
+    for b in nl.affine_range(batch):
+        for h in nl.affine_range(heads):
+            t = nl.ndarray((1, 1), dtype=nl.bfloat16)
+            nisa.dma_copy(dst=t, src=src[b, h])
+            nisa.dma_copy(dst=dst[b, h], src=t)
+            nisa.dma_copy(dst=t, src=src[b, h])
+            nisa.dma_copy(dst=dst[b, h], src=t)
+            nisa.dma_copy(dst=t, src=src[b, h])
 """
-    assert dma_lint.violations(gdn_src, "gdn.py") == []
-    rep = dma_lint.analyze(gdn_src, "gdn.py", dims={"bsz": 8, "hv": 4})
-    assert rep.counts_by_func["gdn_decode"] == 160
+    assert dma_lint.violations(nested_src, "nested.py") == []
+    rep = dma_lint.analyze(nested_src, "nested.py", dims={"batch": 8, "heads": 4})
+    assert rep.counts_by_func["per_head_copy"] == 160
     assert any("160 static DMAs" in v for v in rep.violations)
