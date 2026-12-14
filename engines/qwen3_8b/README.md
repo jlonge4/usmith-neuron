@@ -33,41 +33,36 @@ its numbers: `campaigns/qwen3-8b-latency/CHANGELOG.md`.
 ## Against vllm-neuron (same box, 2026-12-14)
 
 Upstream: vllm-neuron 0.32.0.1.3.0 (vllm 0.32.0, torch 2.13, neuronx-cc 2.29), its in-tree `qwen3` model, bf16,
-TP4 LNC2, max model length 4096, 8 sequences, default buckets. usmith: TP8 LNC1, the decode:1/8 NEFFs
-with 2048-context variants, mixed:8 with 256-token chunks, prefill:256/1024 (the `@p` capped-prior variants
-were left out; see Known issues). Both servers on the same trn2.3xlarge, one at a time. Client: `vllm bench
-serve`, random prompts, OSL 512, `--ignore-eos`, 8 prompts per concurrency level. Raw:
-[`vllm_compare/`](../../campaigns/qwen3-8b-latency/bench/vllm_compare/).
+TP4 LNC2, max model length 4096, 8 sequences, default buckets. usmith: TP8 LNC1, best config: decode:1/8 with
+2048-context variants, mixed:8 with 512-token chunks (plus `@p1024`), prefill:1024 (plus `@p128`) and prefill:3584.
+Both servers on the same trn2.3xlarge type, one at a time. Client for both: `vllm bench serve` from vllm-neuron
+0.32.0.1.3.0, random prompts, OSL 512, `--ignore-eos`, 8 prompts per concurrency level. Raw:
+[`vllm_compare/`](../../campaigns/qwen3-8b-latency/bench/vllm_compare/) (`usmith8bbest_*`, `vllm8b_*`).
 
 ISL 1024 / OSL 512:
 
 | ms unless noted | c=1 usmith | c=1 vllm-neuron | c=4 usmith | c=4 vllm-neuron | c=8 usmith | c=8 vllm-neuron |
 |---|---|---|---|---|---|---|
-| TTFT p50 | 73.0 | 69.9 | 183 | 138 | 219 | 239 |
-| TTFT p90 | 110 | 71.4 | 220 | 235 | 228 | 400 |
-| TPOT p50 | 8.1 | 10.4 | 10.4 | 11.8 | 11.2 | 13.3 |
-| TPOT p90 | 8.1 | 10.4 | 10.6 | 12.0 | 11.3 | 13.7 |
+| TTFT p50 | 81.6 | 69.9 | 153 | 138 | 204 | 239 |
+| TTFT p90 | 83.6 | 71.4 | 204 | 235 | 205 | 400 |
+| TPOT p50 | 8.1 | 10.4 | 10.2 | 11.8 | 10.8 | 13.3 |
+| TPOT p90 | 8.1 | 10.4 | 10.4 | 12.0 | 11.0 | 13.7 |
 | ITL p50 | 8.1 | 10.4 | 9.8 | 11.6 | 9.8 | 13.0 |
-| ITL p90 | 8.1 | 10.6 | 9.9 | 11.8 | 9.9 | 13.3 |
-| E2E p50 | 4199 | 5409 | 5490 | 6182 | 5931 | 7068 |
-| E2E p90 | 4254 | 5411 | 5610 | 6186 | 5971 | 7116 |
-| output tok/s | 121 | 94.6 | 359 | 332 | 677 | 580 |
+| ITL p90 | 8.1 | 10.6 | 9.9 | 11.8 | 10.0 | 13.3 |
+| E2E p50 | 4209 | 5409 | 5374 | 6182 | 5723 | 7068 |
+| E2E p90 | 4216 | 5411 | 5424 | 6186 | 5761 | 7116 |
+| output tok/s | 121 | 94.6 | 373 | 332 | 706 | 580 |
 
 ISL 3500 / OSL 512, c=1:
 
 | ms unless noted | usmith | vllm-neuron |
 |---|---|---|
-| TTFT p50 / p90 | 293 / 360 | 209 / 209 |
-| TPOT p50 / p90 | 8.3 / 12.9 | 10.4 / 10.4 |
+| TTFT p50 / p90 | 229 / 230 | 209 / 209 |
+| TPOT p50 / p90 | 8.3 / 10.8 | 10.4 / 10.4 |
 | ITL p50 / p90 | 8.3 / 8.3 | 10.4 / 10.6 |
-| E2E p50 / p90 | 4526 / 4603 | 5546 / 5548 |
-| output tok/s | 101 | 92.3 |
+| E2E p50 / p90 | 4465 / 4468 | 5546 / 5548 |
+| output tok/s | 107 | 92.3 |
 
-Decode is faster here at every concurrency (TPOT p50 22% lower at c=1, 16% at c=8); vllm-neuron has the lower
-TTFT at c=1 and c=4 and on the 3500-token prompt (209 vs 293 ms), and ours is lower at c=8.
-
-## Known issues
-
-* The `@p1024` capped-prior prefill/mixed variants fail under concurrency: `paged_kv.prior: decode row 0 at
-  position 1025 past 1024 prior` (a decode row past 1024 tokens rides in a step whose prior is capped at
-  1024). The comparison above runs without them.
+Decode is faster at every concurrency (TPOT p50 22% lower at c=1, 19% at c=8) and output tok/s is 12 to 28% higher.
+vllm-neuron has the lower TTFT at c=1 (69.9 vs 81.6 ms), at c=4 p50 (138 vs 153 ms) and on the 3500-token prompt
+(209 vs 229 ms); ours is lower at c=8 (204 vs 239 ms p50, 205 vs 400 ms p90).
