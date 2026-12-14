@@ -32,12 +32,11 @@ from usmith.kernels.nki_utils import private_shared_hbm
 from usmith.kernels.nki_utils import sbuf_name_scope as _sbuf_name_scope
 
 NO_SCOPE = os.environ.get("USMITH_Q36_NO_SCOPE") == "1"  # diagnostic: no nkilib SBUF name prefixes
-# MoE path: "tkg" (nkilib moe_tkg + shared expert gemvs, the 2026-12-12 device baseline) or "gather"
-# (kernels/moe_decode.py: one 4 KB-row DMA per expert, shared expert in the same PSUM). "gather" passes
-# its own simulator test (tests/test_moe_decode.py) but test_step.py has not run with it: the 8-rank
-# simulation does not fit the CPU box's 1 GB. Run test_step.py with USMITH_Q36_MOE=gather on the device
-# host before making it the default.
-MOE_IMPL = os.environ.get("USMITH_Q36_MOE", "tkg")
+# MoE path: "gather" (kernels/moe_decode.py: one 4 KB-row DMA per expert, shared expert in the same
+# PSUM; the default) or "tkg" (nkilib moe_tkg + shared expert gemvs, the 2026-12-12 baseline).
+# Device 2026-12-14, real shapes B=1: DeltaNet+MoE layer 249 us (gather) vs 323 us (tkg); test_step.py
+# passes the same checks with both in the 8-rank simulator and on device.
+MOE_IMPL = os.environ.get("USMITH_Q36_MOE", "gather")
 
 
 def sbuf_name_scope(prefix):
@@ -232,6 +231,8 @@ def attn_layer(i, h, B, group, cos, sin, slots, prior_idx, prior_len, prior_max,
     k = cols(p, HQ * 2 * HD, HQ * 2 * HD + HD, nl.bfloat16, f"{s}_k", B)
     v = cols(p, HQ * 2 * HD + HD, ATT_N, nl.bfloat16, f"{s}_v", B)
     y = nl.ndarray((B, HQ * HD), dtype=nl.bfloat16, buffer=nl.hbm, name=f"{s}_y")
+    if len(k_cache.shape) == 3:  # the engine's KV cache is [rows, 1 head, HD]; the bodies take [rows, HD]
+        k_cache, v_cache = k_cache.reshape((k_cache.shape[0], HD)), v_cache.reshape((v_cache.shape[0], HD))
     with private_shared_hbm():
         attention_decode_body(qg, k, v, slots, prior_idx, prior_len, q_norm, k_norm, cos, sin,
                               k_cache, v_cache, y, B, HQ, HD, prior_max, t)
@@ -259,18 +260,9 @@ def moe_block(i, h, B, group, ln2, router_w, router_b, w_gu, w_d, w_sgu, w_sd, w
     s = f"S{i}"
     xn = rms1p(h, ln2, f"{s}_xm", B)
     if MOE_IMPL == "gather":
-        from engines.qwen3_6_35b_a3b.kernels.moe_decode import moe_decode_experts
-        logits = nl.ndarray((B, E), dtype=nl.float32, buffer=nl.hbm, name=f"{s}_rl")
-        aff = nl.ndarray((B, E), dtype=nl.float32, buffer=nl.hbm, name=f"{s}_ra")
-        idx = nl.ndarray((B, TOPK), dtype=nl.int32, buffer=nl.hbm, name=f"{s}_ri")
-        aff_k = nl.ndarray((B, TOPK), dtype=nl.float32, buffer=nl.hbm, name=f"{s}_rk")
-        with private_shared_hbm(), sbuf_name_scope(f"{s}_rt_"):
-            router_topk(x=xn, w=router_w, w_bias=router_b, router_logits=logits, expert_affinities=aff,
-                        expert_index=idx, act_fn=RouterActFnType.SOFTMAX, k=TOPK, x_hbm_layout=1,
-                        x_sb_layout=0, router_pre_norm=True, norm_topk_prob=True, return_eager_affi=True,
-                        expert_affinities_eager_out=aff_k, skip_store_expert_affinities=True,
-                        skip_store_router_logits=True)
-        tot = moe_decode_experts(xn, idx, aff_k, w_gu, w_d, w_sgu, w_sd, w_sgate, f"{s}_mg")
+        from engines.qwen3_6_35b_a3b.kernels.moe_decode import moe_decode
+        # routing-independent loads first, router top-k straight into SBUF (issue #6 small-batch notes)
+        tot = moe_decode(xn, router_w, router_b, w_gu, w_d, w_sgu, w_sd, w_sgate, TOPK, f"{s}_mg")
         return all_reduce_residual(tot, h, group, f"{s}_moe", B, True)
     logits = nl.ndarray((B, E), dtype=nl.float32, buffer=nl.hbm, name=f"{s}_rl")
     aff = nl.ndarray((B, E), dtype=nl.float32, buffer=nl.hbm, name=f"{s}_ra")
@@ -320,7 +312,7 @@ def prep_body(tokens, positions, embed, cos_table, sin_table):
         return gather(embed, 0, tokens), gather(cos_table, 0, positions), gather(sin_table, 0, positions)
 
 
-def head_body(h, B, group, norm1p, lm_head, vocab_base):
+def head_body(h, B, group, norm1p, lm_head, vocab_base, tp: int = TP):
     """Final norm, this rank's vocab columns (fp32 logits), local max, all-gather of (max, global index),
     global argmax. Ties across ranks pick the lowest index. vocab_base [1, 1] fp32 = rank * V/TP."""
     from nkilib.core.max.cascaded_max import cascaded_max
@@ -339,16 +331,16 @@ def head_body(h, B, group, norm1p, lm_head, vocab_base):
     nisa.dma_copy(dst=vb, src=vocab_base.ap(pattern=[[0, B], [1, 1]], offset=0))
     gi = nl.ndarray((B, 1), dtype=nl.float32, buffer=nl.sbuf, name="head_gi")
     nisa.tensor_tensor(gi, ix, vb, nl.add)
-    gv = nl.ndarray((B, TP), dtype=nl.float32, buffer=nl.sbuf, name="head_gv")
-    gx = nl.ndarray((B, TP), dtype=nl.float32, buffer=nl.sbuf, name="head_gx")
+    gv = nl.ndarray((B, tp), dtype=nl.float32, buffer=nl.sbuf, name="head_gv")
+    gx = nl.ndarray((B, tp), dtype=nl.float32, buffer=nl.sbuf, name="head_gx")
     ncc.all_gather(srcs=[v], dsts=[gv], replica_group=group, collective_dim=1)
     ncc.all_gather(srcs=[gi], dsts=[gx], replica_group=group, collective_dim=1)
     mx = nl.max(gv, axis=1, keepdims=True)
-    eq = nl.ndarray((B, TP), dtype=nl.float32, buffer=nl.sbuf, name="head_eq")
+    eq = nl.ndarray((B, tp), dtype=nl.float32, buffer=nl.sbuf, name="head_eq")
     nisa.tensor_scalar(dst=eq, data=gv, op0=nl.equal, operand0=mx)
-    d = nl.ndarray((B, TP), dtype=nl.float32, buffer=nl.sbuf, name="head_d")
+    d = nl.ndarray((B, tp), dtype=nl.float32, buffer=nl.sbuf, name="head_d")
     nisa.tensor_scalar(dst=d, data=gx, op0=nl.subtract, operand0=HEAD_BIG)
-    c = nl.ndarray((B, TP), dtype=nl.float32, buffer=nl.sbuf, name="head_c")
+    c = nl.ndarray((B, tp), dtype=nl.float32, buffer=nl.sbuf, name="head_c")
     nisa.tensor_tensor(dst=c, data1=d, data2=eq, op=nl.multiply)
     nisa.tensor_scalar(dst=c, data=c, op0=nl.add, operand0=HEAD_BIG)
     best = nl.min(c, axis=1, keepdims=True)
@@ -358,7 +350,9 @@ def head_body(h, B, group, norm1p, lm_head, vocab_base):
 
 
 # ------------------------------------------------------------------ entry kernel source
-STEP_IN = ("tokens", "positions", "embed", "cos_table", "sin_table", "slots", "prior_idx", "prior_len", "state_slots")
+# Entry argument names are the engine's (rust/usmith-serve/src/executor/staged.rs): prior_rows [B, P] KV rows of
+# the prefix (B = 1), prior_used [B] int32 prefix length.
+STEP_IN = ("tokens", "positions", "embed", "cos_table", "sin_table", "slots", "prior_rows", "prior_used", "state_slots")
 STEP_HEAD = ("final_norm", "lm_head", "vocab_base")
 GDN_W = ("ln1", "w_in", "conv_w", "dt_bias", "a_log", "norm_w", "w_out")
 GDN_STATE = ("conv_state", "rec_state")
@@ -386,7 +380,7 @@ def step_source(kinds, bsz, prior_max, skip_moe=False):
         if kind == "g":
             body.append(f"    h = gdn_layer({i}, h, B, group, state_slots, {', '.join(mixer)}, {', '.join(s)})")
         else:
-            body.append(f"    h = attn_layer({i}, h, B, group, cos, sin, slots, prior_idx, prior_len, "
+            body.append(f"    h = attn_layer({i}, h, B, group, cos, sin, slots, prior_rows, prior_used, "
                         f"{prior_max}, {', '.join(mixer)}, {', '.join(s)})")
         if not skip_moe:
             body.append(f"    h = moe_block({i}, h, B, group, {', '.join(moe)})")

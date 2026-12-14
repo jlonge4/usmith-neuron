@@ -12,38 +12,58 @@ must do, measure how fast it runs, and attribute the difference. The method foll
 [Hardware Entitlement to Roofline curriculum](https://groundedai.tech/blog/hardware-entitlement-roofline-curriculum/)
 and uses the [Neuron agentic development skills](https://github.com/aws-neuron/neuron-agentic-development).
 
-First target: **Qwen/Qwen3-8B**, bf16, single-user decode latency, against tuned vllm-neuron and
-sglang-neuron (`campaigns/qwen3-8b-latency/GOAL.md`).
+Engines so far: **Qwen/Qwen3-8B** (dense) and **Qwen/Qwen3.6-35B-A3B** (MoE + Gated DeltaNet), bf16, on
+one trn2.3xlarge, each measured against upstream vllm-neuron on the same box (goals: each campaign's
+`GOAL.md`).
 
-## Status
+## Models
 
-Qwen3-8B bf16 on one trn2.3xlarge. The whole forward pass runs on device, served by the
-Rust engine over its OpenAI-compatible API. Raw results: `campaigns/qwen3-8b-latency/bench/`; details,
-correctness checks and next steps: `campaigns/qwen3-8b-latency/STATUS.md`; everything tried: `TACTICS.md`.
+Each engine keeps its own results, raw bench links and known issues in its README.
 
-| workload (ISL / OSL, concurrency) | time per output token | TTFT p90 | output tok/s (all users) | runs |
-|---|---|---|---|---|
-| 1024 / 512, c=1 | 8.04 ms (124 tok/s) | 0.065 s | 123 | 1 |
-| 1024 / 512, c=8, continuous batching | 10.6 ms (94.0 tok/s per user) | 0.130 s | 735 | 2 |
-| 3500 / 512, c=1 | 9.19 ms (108 tok/s) | 0.215 s | 108 | 1 |
+| model | target | engine README |
+|---|---|---|
+| Qwen/Qwen3-8B | trn2.3xlarge, TP8, LNC1, bf16 | [`engines/qwen3_8b/README.md`](engines/qwen3_8b/README.md) |
+| Qwen/Qwen3.6-35B-A3B (MoE + Gated DeltaNet) | trn2.3xlarge, TP8, LNC1, bf16 | [`engines/qwen3_6_35b_a3b/README.md`](engines/qwen3_6_35b_a3b/README.md) |
 
-Config: TP8 at LNC1 (all 8 physical cores of a trn2.3xlarge), the whole decode step in one NEFF, 4096-token
-context, with a second decode NEFF that reads only the first 2048 positions of the KV cache while every row fits. At c=8, prefill runs in 512-token chunks inside the same step as the running decodes, and new
-requests join as slots free; a lone prompt of up to 1024 tokens prefills in one step. Every run is a ~300 s `usmith bench` run (`campaigns/qwen3-8b-latency/bench/`).
+## How the agents work
 
-Measured on the previous build (T033) with vLLM's own client (`vllm bench serve`, random 1024 in / 256 out, 2 runs each): median TPOT
-8.68 ms and median TTFT 69 ms at c=1, 12.3 ms and 150 ms at c=8, 605 tok/s (`bench/vllmbench/tp8_dc_*`).
-vLLM PR #64979 reports 6.01 ms (c=1) and 6.40 ms (c=8) median TPOT on one H200 at the same lengths (stock
-vLLM nightly, bf16).
+```mermaid
+flowchart LR
+    H([Human: goal, methodology, reviews]) --> C
+    subgraph C [CPU agent: Lightsail, no Trainium]
+        direction TB
+        C1[Golden reference from HF] --> C2[Write NKI kernel]
+        C2 --> C3[Simulate vs golden<br/>compile with neuronx-cc<br/>usmith lint]
+        C3 --> C4[Predict time vs<br/>entitlement floor]
+    end
+    C -- push branch --> D
+    subgraph D [Device agent: trn2.3xlarge]
+        direction TB
+        D1[Device tests vs golden] --> D2[Measure vs prediction]
+        D2 --> D3[Serve end to end<br/>bench vs vllm-neuron]
+    end
+    D -- TACTICS, STATUS, gaps --> H
+    D -. next directions .-> C
+```
 
-For reference, vllm-neuron 0.24 (TP4, LNC2, 8 physical cores, older SDK) at 3500 / 512, c=1: 70.9 ms per
-output token p50, TTFT p50 242 ms.
+Every change is logged in the campaign's `TACTICS.md` with its prediction, floor and outcome (kept,
+dropped or reverted); hooks and `usmith audit` enforce the rules in `methodology/`.
 
-Decode step floor at TP8, B=1: 6.18 ms (`usmith entitle`; 1.92 GB of weights per core at 311 GB/s, the
-bandwidth measured with all 8 cores copying at once). Measured: 8.04 ms server step p50 (1.30x the floor). History of every change and
-its numbers: `campaigns/qwen3-8b-latency/CHANGELOG.md`.
+## Enablement time
 
-## How a decode step runs on device
+Agent time to bring up each engine, from commit and bench timestamps (lower bounds). The CPU agent runs
+on a small CPU-only instance (NKI simulator, `neuronx-cc` on CPU, HF goldens); the device agent on a
+trn2.3xlarge.
+
+| model | CPU agent | device agent | calendar |
+|---|---|---|---|
+| Qwen3-8B | none (started on device) | ~13.7 h | 2026-12-09 to 2026-12-12 |
+| Qwen3.6-35B-A3B | ~5.4 h | ~6.8 h | 2026-12-12 to 2026-12-14 |
+
+## How a decode step runs on device (Qwen3-8B)
+
+Qwen3.6-35B-A3B's step (Gated DeltaNet and MoE layers, prefill chunks and decode rows in one NEFF) is
+described in [its engine README](engines/qwen3_6_35b_a3b/README.md).
 
 ```
 host (Rust, usmith-serve)                       device (one NeuronCore)
@@ -64,6 +84,9 @@ host (Rust, usmith-serve)                       device (one NeuronCore)
   on device; per step the host writes a few small inputs and reads back the next token.
 
 ## Quickstart
+
+The commands below are for Qwen3-8B; Qwen3.6-35B-A3B's kernels, tests and campaign are linked from its
+engine README.
 
 CPU only (no Trainium needed):
 
@@ -109,9 +132,10 @@ NEURON_RT_ROOT_COMM_ID=127.0.0.1:62182 NEURON_RT_VISIBLE_CORES=0-3 rust/usmith-s
 The server binds 127.0.0.1 only and has no authentication. To reach it from another machine, use an
 SSH tunnel: `ssh -L 8000:127.0.0.1:8000 <host>`.
 
-To run a campaign with Claude Code, start it at the repo root on a Trainium host:
-"Run campaign qwen3-8b-latency". `CLAUDE.md` and the campaign's `GOAL.md` define the loop and the
-success criteria.
+To run a campaign with Claude Code, start it at the repo root (on a Trainium host for device work, or on
+any CPU host for simulator and compile work): "Run campaign <name>". With more than one active campaign,
+name it in `.usmith/active` or `USMITH_CAMPAIGN`. `CLAUDE.md`, the campaign's `GOAL.md` and
+`methodology/HARNESS.md` define the loop, the success criteria and the rules for changing the harness.
 
 ## The method, mapped from the paper to Neuron
 
@@ -120,10 +144,10 @@ success criteria.
 | Agent loop: GOAL, STATUS, LOOP, TACTICS; keep a change only if faster and every gate passes | `campaigns/<c>/`, `methodology/LOOP.md`, `usmith tactic`, `usmith gates` | in use |
 | Entitlement (implicit in the paper) | `usmith entitle`: ideal floor vs as-written floor vs measured, per kernel, step, deployment | in use |
 | Static graph IR, verifier, memory planner | `usmith/graph/`: derived data edges, explicit schedule edges (NKI `with_schedule`), verifier, planner | CPU only |
-| Kernels written from source | NKI kernels; on device today, nkilib kernels composed in `engines/qwen3_8b/kernels/step.py` | in use |
+| Kernels written from source | NKI kernels: nkilib kernels composed for Qwen3-8B (`engines/qwen3_8b/kernels/step.py`); kernels written for Qwen3.6-35B-A3B's MoE and Gated DeltaNet layers (`engines/qwen3_6_35b_a3b/kernels/`) | in use |
 | One CUDA graph per step | one NEFF per step (embedding, all layers, head) | in use |
 | Communication inside compute kernels | in-kernel collectives for TP | not yet |
-| Benchmark and Pareto frontier vs tuned baselines | `usmith bench`, `usmith pareto` | engine only, no baselines yet |
+| Benchmark and Pareto frontier vs tuned baselines | `usmith bench`, `usmith pareto`, `vllm bench serve` against vllm-neuron on the same box | in use (results in each engine README) |
 
 ## Layout
 
@@ -132,14 +156,17 @@ usmith/              the factory, shared by every engine
   hw.py, roofline.py, entitle.py   roofs, W/Q tables, entitlement and gap reports
   graph/             step-graph IR, verifier, memory planner, NKI lowering
   kernels/           kernel registry and NumPy reference kernels (the correctness oracle)
-  models/qwen3.py    reference step programs, HF weight mapping, safetensors reader
-  runtime/           CPU reference engine, step worker for the Rust engine, export (manifests, weights)
+  models/            reference step programs and HF weight mapping (qwen3.py, qwen36_moe.py)
+  runtime/           CPU reference engine, step worker for the Rust engine, export (export.py, export_qwen36.py)
   bench/, loop/      benchmark client and Pareto comparison; TACTICS log and gates
 rust/usmith-serve/   the serving engine: HTTP server, scheduler, KV pages, step loop
   src/executor/      pyref (CPU reference via Python), nrt (libnrt on NeuronCores), staged (step plans)
   examples/          device probes: single NEFF runner, TP all-reduce probe
-engines/qwen3_8b/    the Qwen3-8B engine (agents own it): device.py builds and exports the device step
-campaigns/           qwen3-8b-latency (active), qwen3-8b-frontier
-methodology/         LOOP, ENTITLEMENT, KERNELS, RUNTIME, SKILLS
+engines/             one engine per model (agents own them); each has a README with results
+  qwen3_8b/          Qwen3-8B: device.py builds and exports the device step
+  qwen3_6_35b_a3b/   Qwen3.6-35B-A3B: NKI kernels, simulator tests, export and build
+  qwen38_27b/        CPU golden for a mixed Gated DeltaNet layer (reference only, no engine)
+campaigns/           qwen3-8b-latency, qwen3.6-35b-a3b, qwen3-8b-frontier
+methodology/         LOOP, BRIEF, DEVICE, ENTITLEMENT, KERNELS, RUNTIME, SKILLS, HARNESS; hw/<chip>.md
 scripts/             logit and GSM8K gates, baseline launchers, device probes (scripts/probe)
 ```

@@ -23,6 +23,8 @@ pytest.importorskip("nkilib", reason="needs nkilib")
 torch = pytest.importorskip("torch")
 
 import ml_dtypes
+import nki.isa as nisa
+import nki.language as nl
 from nkilib.experimental.gdn.gdn_cte_utils import build_mask_pack
 
 from engines.qwen3_6_35b_a3b.kernels.mixed_gdn import (
@@ -189,6 +191,14 @@ def test_decode_rows_with_distinct_states(bsz):
         report(f"decode y row {i}", rel_l2(f32(y).reshape(bsz, -1)[i], ref[i][0]), OUT_TOL)
 
 
+# nkilib gdn_cte's own error grows with the scan (fed the golden's exact bf16 q/k/v: 3.27e-3 at 128
+# tokens, 4.03e-3 at 1024; the engine adds a ~constant 1.1-1.3e-3 from bf16 conv/norm staging, see
+# test_chunk_state_error_over_gdn_cte_floor). The chunk state bound follows the scan length: 5e-3 was
+# sized at 128 tokens and 1024 reaches 5.3e-3 (device 5.4e-3). Resolved 2026-12-14.
+CHUNK_STATE_TOL = {128: STATE_TOL, 1024: 7e-3}
+ENGINE_OVER_CTE = 2e-3  # the engine's added state error over gdn_cte alone, any length
+
+
 @pytest.mark.parametrize("chunk,bsz", [(128, 8), (1024, 1)])
 def test_mixed_chunk_continues_warm_state(chunk, bsz):
     """A chunk (one 128-token block, or 8 blocks of the cross-chunk scan) plus B decode rows."""
@@ -203,7 +213,7 @@ def test_mixed_chunk_continues_warm_state(chunk, bsz):
     yc, yd, cn_c, rn_c, _cn_d, rn_d = mixed_call(w, chunk_in, dec_in, conv_c, rec_c, conv_d, rec_d, chunk)
     report(f"chunk {chunk} y", rel_l2(yc, y_ref), OUT_TOL)
     report(f"chunk {chunk} y last 128", rel_l2(f32(yc)[-128:], y_ref[-128:]), OUT_TOL)
-    report(f"chunk {chunk} rec", rel_l2(f32(rn_c).reshape(HV, DK, DV), r_ref), STATE_TOL)
+    report(f"chunk {chunk} rec", rel_l2(f32(rn_c).reshape(HV, DK, DV), r_ref), CHUNK_STATE_TOL[chunk])
     assert np.array_equal(bf(f32(cn_c).reshape(C, 3)), bf(c_ref)), "chunk conv state"
     ref_d = [step_golden(w, dec_in[0][i], dec_in[1][i], dec_in[2][i], dec_in[3][i], conv_d[i], rec_d[i])
              for i in range(bsz)]
@@ -212,25 +222,80 @@ def test_mixed_chunk_continues_warm_state(chunk, bsz):
            rel_l2(f32(rn_d).reshape(bsz, HV, DK, DV), torch.stack([r[2] for r in ref_d])), STATE_TOL)
 
 
-def test_mixed_kernel_does_not_change_its_inputs():
-    """gdn_mixed_mixer overwrites rec_state_c with the chunk's new state (found in validation).
+def _cte_alone(w, chunk):
+    """nkilib gdn_cte fed the golden's own per-token bf16 q/k/v and fp32 g/beta from the warm state of
+    test_mixed_chunk_continues_warm_state: returns (gdn_cte rec, golden rec, engine-kernel rec)."""
+    from nkilib.experimental.gdn import gdn_cte
 
-    The engine must treat the chunk's input state buffer as consumed, or the kernel must copy it.
-    This records the current behaviour so a change to it is noticed.
-    """
+    from usmith.kernels.nki_utils import private_shared_hbm
+    conv0, rec0 = warm_state(w, 300, seed=7)
+    torch.manual_seed(4)
+    chunk_in = proj(w, torch.randn(chunk, D))
+    qkv, _z, b, a = chunk_in
+    conv, rec = conv0, rec0.clone()
+    qs, ks, vs, gs, bs = [], [], [], [], []
+    for t in range(chunk):
+        yi, conv = _conv_seq(w.conv_w, qkv[t][None], conv)
+        q, k, v = _split_bf16(yi)
+        g = -torch.exp(w.a_log) * torch.nn.functional.softplus(a[t] + w.dt_bias)
+        be = torch.sigmoid(b[t])
+        rec, _ = _delta_step(rec, q[0], k[0], v[0], g, be)
+        qs.append(q[0] * DK ** 0.5), ks.append(k[0]), vs.append(v[0]), gs.append(g), bs.append(be)
+    rep = HV // HK
+    q, k = torch.stack(qs)[:, ::rep], torch.stack(ks)[:, ::rep]  # undo the head repeat: [T, HK, DK]
+    v, g, be = torch.stack(vs), torch.stack(gs), torch.stack(bs)
+
+    @nki.jit
+    def k_cte(q, k, v, g, beta, mp, r):
+        with private_shared_hbm():
+            _o, rn = gdn_cte(q, k, v, g, beta, scale=DK ** -0.5, mask_pack=mp, recurrent_state=r)
+        n = HV * DK * DV // 128
+        out = nl.ndarray((128, n), dtype=nl.float32, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+        t = nl.ndarray((128, n), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=t, src=rn.reshape((128, n)))
+        nisa.dma_copy(dst=out, src=t)
+        return out
+
+    r_cte = nki.simulate(k_cte)(bf(q.permute(1, 0, 2)[None]), bf(k.permute(1, 0, 2)[None]),
+                                bf(v.permute(1, 0, 2)[None]), f32(g.T[None]), f32(be.T[None]),
+                                build_mask_pack().astype(np.float32), f32(rec0[None]))
+    dec_in = proj(w, torch.randn(1, D))
+    outs = mixed_call(w, chunk_in, dec_in, conv0, rec0, torch.zeros(1, C, 3), torch.zeros(1, HV, DK, DV), chunk)
+    return (np.asarray(r_cte, np.float32).reshape(HV, DK, DV), rec,
+            f32(outs[3]).reshape(HV, DK, DV))
+
+
+@pytest.mark.parametrize("chunk", [128, 1024])
+def test_chunk_state_error_over_gdn_cte_floor(chunk):
+    """The chunk state error is nkilib gdn_cte's floor plus a bounded engine share: gdn_cte alone on the
+    golden's exact inputs vs the engine kernel, both against the fp32 golden."""
+    r_cte, r_ref, r_eng = _cte_alone(weights(), chunk)
+    e_cte, e_eng = rel_l2(r_cte, r_ref), rel_l2(r_eng, r_ref)
+    print(f"chunk {chunk}: gdn_cte alone {e_cte:.2e}, engine {e_eng:.2e}, engine adds {e_eng - e_cte:.2e}")
+    assert e_eng - e_cte < ENGINE_OVER_CTE, (e_cte, e_eng)
+    assert e_eng < CHUNK_STATE_TOL[chunk]
+
+
+def test_mixed_kernel_updates_chunk_state_in_place():
+    """The chunk's recurrent state is an in/out buffer: nkilib gdn_cte documents ``recurrent_state`` as
+    "OPTIONAL MUTABLE IN/OUT", and every engine state is updated in place (step.slot_store; the step
+    and prefill programs pass gdn_chunk_body a gathered copy of the slot rows, so a slot is written only
+    by slot_store). Contract: after the call the input buffer holds the new state, equal to the returned
+    one, and differs from the old state. (Was test_mixed_kernel_does_not_change_its_inputs, which
+    asserted the opposite and failed since validation; resolved 2026-12-14.)"""
     w = weights()
     conv_c, rec_c = warm_state(w, 100, seed=12)
     chunk_in, dec_in = proj(w, torch.randn(128, D)), proj(w, torch.randn(1, D))
     rec_in = rec_c.numpy().astype(np.float32)  # passed without a copy
     qc, zc, bc, ac = chunk_in
     qd, zd, bd, ad = dec_in
-    nki.simulate(gdn_mixed_mixer)(
+    outs = nki.simulate(gdn_mixed_mixer)(
         bf(qc), bf(zc), f32(bc), f32(ac), bf(qd), bf(zd), f32(bd), f32(ad), bf(w.conv_w), f32(w.dt_bias),
         f32(w.a_log), bf(w.norm_w), bf(conv_c), rec_in, bf(torch.zeros(1, C, 3)),
         f32(torch.zeros(1, HV, DK, DV)), build_mask_pack().astype(np.float32), np.array([[128]], np.int32), 128, 1, HK, HV, DK, DV)
-    changed = not np.array_equal(rec_in, rec_c.numpy())
-    print(f"rec_state_c overwritten in place: {changed}")
-    assert not changed, "gdn_mixed_mixer wrote its rec_state_c input in place"
+    rn_c = np.asarray(outs[3], np.float32).reshape(HV, DK, DV)
+    assert not np.array_equal(rn_c, rec_c.numpy()), "the chunk did not change the state"
+    assert np.array_equal(rec_in.reshape(HV, DK, DV), rn_c), "input state buffer != returned new state"
 
 
 @pytest.mark.parametrize("pad,n", [("junk", 100), ("zero", 100), ("junk", 2)])

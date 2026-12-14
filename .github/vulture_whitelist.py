@@ -22,3 +22,16 @@ qwen36_ref  # type: ignore[name-defined]
 export_fixture  # type: ignore[name-defined]
 rmsnorm  # type: ignore[name-defined]
 install_all_to_all_roof  # type: ignore[name-defined]
+
+# Qwen3.6 prefill and mixed-step builders referenced from generated NKI source (kernels/prefill.py
+# prefill_source, kernels/mixed_step.py mixed_source); module logger kept in the vendored gdn_tkg.py.
+gdn_layer_prefill  # type: ignore[name-defined]
+attn_layer_prefill  # type: ignore[name-defined]
+moe_layer_prefill  # type: ignore[name-defined]
+prep_prefill  # type: ignore[name-defined]
+gdn_layer_mixed  # type: ignore[name-defined]
+attn_layer_mixed  # type: ignore[name-defined]
+moe_layer_mixed  # type: ignore[name-defined]
+prep_mixed  # type: ignore[name-defined]
+head_rows  # type: ignore[name-defined]
+logger  # type: ignore[name-defined]

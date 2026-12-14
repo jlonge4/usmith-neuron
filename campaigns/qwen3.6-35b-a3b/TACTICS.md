@@ -109,3 +109,109 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - entitlement: predicted ~0.97 ms/layer MoE (~300 MB/rank: 197 MB weights, 32 MB token gathers, 64 MB routed write+combine read, 8 MB shared/IO at 311 GB/s) vs 0.63 ms weight floor; PE ~16 x 128-col matmuls + 16 transposes per block x ~256 real blocks, to be checked on device
 - lesson: nkilib moe_cte TRN2 variants are LNC2-only: shard_on_block reads block_to_expert with stride 2 (half the blocks at LNC1), shard_on_i sendrecv's partials to core 1-shard_id. Kept moe_cte's weight layout [E,H,2,I]/[E,I,H] and metadata format. Metadata needs no sort: one-hot M, rank = strict-lower ones matmul, nb = ceil(count/128) by compares, starts by a triangular matmul over experts, indirect scatter of slot and token ids; pads out of range so gathers/weight loads/scatters skip them (oob_mode.skip). Static bound N = T*K/B + E = 320 blocks; ~256 real at uniform routing. Decode can read the same layout with 4 KB/partition (h = p*16 + j), so one export layout serves both. Compiles on the CPU box in 37 s / 603 MB (the 401 s case was moe_tkg).
 - evidence: `engines/qwen3_6_35b_a3b/kernels/moe_prefill.py`, `engines/qwen3_6_35b_a3b/tests/test_moe_prefill.py`, `campaigns/qwen3.6-35b-a3b/compile/moe_prefill.json`
+
+## T017 [kernel] MoE prefill/decode: move every small per-block / per-row load out of the loops (block-transposed metadata tables, batched ids/affinities/x) after usmith lint flagged them -- **kept**
+- when: 2026-12-14T03:11:07+00:00, commit `eff2955`
+- small (<512 B row) DMAs per layer, prefill C=1024 / decode B=8: 1210.0 -> 128.0 (-89.4%)
+- predicted: 0.97 ms vs floor 0.63 ms (1.54x the floor); basis: prefill MoE per layer per rank: ~256 real blocks x (512 KB gate-up + 256 KB down weights, one DMA each, 4 KB/partition) = 197 MB, + 32 MB token gathers (4 KB rows, pads skipped), + 32 MB routed store + 32 MB combine read, + ~8 MB shared/IO = ~300 MB at 311 GB/s = 0.97 ms; 64 pad blocks issue skipped DMAs only. Small DMAs left: 128 four-byte scatters in the metadata builder (one per assignment column per 128 tokens), down from ~960 per-block loads + 128. Floor = expert weights only (0.63 ms); gap = token gather + routed round trip (Q the floor does not see).
+- lesson: usmith lint caught ~3 four-byte DMAs per block (index/slot/affinity columns, 320 blocks) and per-row/per-expert id loads in decode before any device time. Fix pattern: scatter metadata into a [128, N] block-transposed table so a block's column is an SBUF slice, derive token = slot >> log2(K), and use a [1,1] slice of an SBUF row as scalar_offset (works in the simulator).
+- evidence: `engines/qwen3_6_35b_a3b/kernels/moe_prefill.py`, `engines/qwen3_6_35b_a3b/kernels/moe_decode.py`, `campaigns/qwen3.6-35b-a3b/compile/moe_prefill.json`
+
+## T018 [kernel] Decode MoE: routing off the weight-load path (preload shared expert + x before the router; router top-k into SBUF, no HBM store/reload) -- **kept**
+- when: 2026-12-14T04:03:13+00:00, commit `0220870`
+- HBM round-trip DMAs on the router->expert critical path per layer: 4.0 -> 0.0 (-100.0%)
+- predicted: 12.9 ms vs floor 3.25 ms (3.97x the floor); basis: decode B=1, 40 layers: device 17.3 ms (moe_tkg) - 40 x (137 - 30) us for the gather kernel (T016/T017 layout) - 40 x ~4 us for the 2 HBM stores + 2 reloads (~2 us fixed each, serial before the first expert DMA); the shared expert's 0.26 MB and x^T loads overlap the router
+- lesson: simulator accepts a 1-partition engine write at partition b>0; neuronx-cc requires start 0/32/64/96 - compile every B, not just B=1
+- evidence: `engines/qwen3_6_35b_a3b/tests/test_moe_decode.py`, `campaigns/qwen3.6-35b-a3b/compile/step_g_gather.json`, `campaigns/qwen3.6-35b-a3b/compile/step_g_gather_b8.json`
+
+## T019 [kernel] Prefill-only step program: one chunk per NEFF, token-tiled GEMMs (weights read once per chunk), blockwise MoE, head on last real row -- **kept**
+- when: 2026-12-14T04:03:14+00:00, commit `006407b`
+- dense mixer weight reads per chunk (C=1024, 128-token tiles): 8.0 -> 1.0 (-87.5%)
+- predicted: 52.0 ms vs floor 29.26 ms (1.78x the floor); basis: C=1024, 40 layers per rank: moe_prefill 0.97 ms/layer (T016 prediction, 197 MB at 311 GB/s + block overhead) = 38.8 ms; in/out GEMMs ~8 MB/layer read once = 1 ms total; gdn_cte/attention_cte chunk compute ~0.3 ms/layer = 12 ms; 2 x 8 tile all-reduces/layer ~0.2 ms/layer
+- evidence: `engines/qwen3_6_35b_a3b/tests/test_prefill.py`, `campaigns/qwen3.6-35b-a3b/compile/prefill_g.json`, `campaigns/qwen3.6-35b-a3b/compile/prefill_a.json`, `campaigns/qwen3.6-35b-a3b/compile/prefill_ga.json`
+
+## T020 [kernel] DeltaNet decode: collapse per-row per-head re-layout DMAs (z/b/a as views, q/k/v split+expand in SBUF, y in one copy) -- **kept**
+- when: 2026-12-14T04:15:51+00:00, commit `26a5529`
+- DeltaNet decode re-layout DMAs per layer (B=1 / B=8): 60.0 -> 10.0 (-83.3%)
+- predicted: 11.4 ms vs floor 3.25 ms (3.51x the floor); basis: decode B=1 40 layers: T018's 12.9 ms - 30 DeltaNet layers x 50 fewer small DMAs x ~1 us effective (fixed ~2 us each, ~half overlapped across queues) = -1.5 ms; at B=8 ~470 fewer per layer
+- lesson: remaining gap to 3.25 ms: ~800 us fixed per step + gdn_tkg/attention compute and small-DMA tails; needs a device profile (usmith attribute) before the next direction
+- evidence: `engines/qwen3_6_35b_a3b/tests/test_validate_gdn.py`, `campaigns/qwen3.6-35b-a3b/compile/gdn_tkg.json`, `campaigns/qwen3.6-35b-a3b/compile/step_g_gather_b8.json`
+
+## T021 [kernel] Mixed step: prefill chunk + B decode rows in one NEFF; shared weight reads (gemm_multi), decode rows folded into the chunk's blockwise MoE, one head pass -- **kept**
+- when: 2026-12-14T04:45:19+00:00, commit `ab7fef8`
+- weight reads per mixed step vs separate decode + prefill programs (MoE + dense): 2.0 -> 1.0 (-50.0%)
+- predicted: 55.0 ms vs floor 38.66 ms (1.42x the floor); basis: B=8 + C=1024, 40 layers per rank: T019's 52 ms prefill + decode rows' mixer work (gdn_tkg / attention decode ~0.05 ms/layer = 2 ms) + one extra 128-row MoE/GEMM tile (~1 ms); decode MoE and dense weights cost no extra bytes
+- evidence: `engines/qwen3_6_35b_a3b/tests/test_mixed_step.py`, `campaigns/qwen3.6-35b-a3b/compile/mixed_g.json`, `campaigns/qwen3.6-35b-a3b/compile/mixed_a.json`, `campaigns/qwen3.6-35b-a3b/compile/mixed_ga.json`
+
+## T022 [kernel] decode step MoE: moe_decode (gather, one 4 KB-row DMA per expert, shared expert in the same PSUM) as the default over nkilib moe_tkg; device validation of qwen36-moe -- **kept**
+- when: 2026-12-14T12:36:23+00:00, commit `69eb973`
+- real-shape gg step ms (2 DeltaNet+MoE layers), B=1 context 2048; g 1.216->1.086, a 1.198->1.125, aa 1.625->1.511: 1.5387 -> 1.3344 (-13.3%)
+- entitlement: gg floor ~0.56 ms (head ~0.41 + 2 x ~0.075 per layer); 40-layer floor 3.2476 ms
+- predicted: 1.325 ms vs floor 0.56 ms (2.37x the floor); basis: STATUS target before measuring: MoE ~137 -> ~30 us per layer (moe_tkg's 256 one-column matmuls with a weight load each replaced by 8 + 1 expert rows streamed as the moving operand), so gg 1.539 - 2 x 0.107
+- lesson: Measured 1.334 vs predicted 1.325: MoE saved ~102 us per layer, close to the prediction. DeltaNet+MoE layer 323 -> 249 us, attention+MoE 427 -> 386; T020 alone took the DeltaNet layer 406 -> 323. Same device accuracy as tkg (g h 8.3e-3, ga 9.1e-3). Device-only test gaps: exact bf16 conv-state check off by one bf16 step; attention-only h 1.00e-2 vs bound 1e-2
+- evidence: `engines/qwen3_6_35b_a3b/tests/test_step.py`, `engines/qwen3_6_35b_a3b/tests/test_moe_decode.py`
+
+## T023 [kernel] prefill DeltaNet chunk: channel-major <-> token-major relayouts by contiguous loads + PE transposes instead of 2-byte strided DMAs -- **kept**
+- when: 2026-12-14T15:02:57+00:00, commit `04a45c2`
+- 40-layer prefill:1024 device ms (nrt_time_tp): 237.0 -> 167.0 (-29.5%)
+- entitlement: 29.26
+- predicted: 162.0 ms vs floor 29.26 ms (5.54x the floor); basis: strided DMAs moved one 2-byte element per descriptor, ~2.5 ms per DeltaNet layer x 30 layers
+- lesson: wall-clock windows per source file located it; per-line engine sums did not
+- evidence: `campaigns/qwen3.6-35b-a3b/bench/tp8_c1_isl1024_osl512_r2.jsonl`
+
+## T024 [kernel] decode attention: KV prefix gathered by 8 KB pages (one hardware-DGE indirect DMA of P/32 partitions) instead of nkilib gather of 4096 256-B rows on GpSimd -- **kept**
+- when: 2026-12-14T15:02:57+00:00, commit `c1fca81`
+- 1-layer attention+MoE decode build us, B=8 / B=1: 3465.0 -> 1970.0 (-43.1%)
+- entitlement: 0
+- predicted: 1.9 ms vs floor 0.24 ms (7.92x the floor); basis: row gather: P=4096 indirect rows per batch row on software DGE; pages: 128 descriptors of 8 KB
+- lesson: B=1 also gained 1.31->1.11 ms per attention layer
+
+## T025 [kernel] moe_decode B>1: 4 routed experts per gate-up matmul, 2 per down matmul; expert weights on hardware DGE alternating Sync/Scalar -- **inconclusive**
+- when: 2026-12-14T15:02:57+00:00, commit `44b5843`
+- 1-layer DeltaNet+MoE decode build us, B=8: 1968.0 -> 2006.0 (+1.9%)
+- predicted: 1.6 ms vs floor 0.24 ms (6.67x the floor); basis: 64 (row, expert) pairs, 768 KB each; matmul count cut 4x
+- lesson: matmul engine time fell 384->127 us but wall time did not move: the MoE window was waiting on the conv loop and weight DMA, not on matmul count
+
+## T026 [kernel] decode DeltaNet conv1d update for all rows at once (rows on partitions; 3 DMAs + 5 ops) instead of nkilib gdn_conv1d_decode rows x channel-tile loop -- **kept**
+- when: 2026-12-14T15:02:58+00:00, commit `d8fb7ed`
+- 1-layer DeltaNet+MoE decode build us, B=8 (B=1 1087->1056): 1974.0 -> 1429.0 (-27.6%)
+- predicted: 1.38 ms vs floor 0.24 ms (5.75x the floor); basis: nkilib: 64 serial iterations of 5 small dependent DMAs at B=8 (~620 us window) for 48 KB of state
+
+## T027 [kernel] moe_decode B>1: shared expert once for all rows (B stationary columns) + vendored gdn_tkg with silu(z) hoisted out of the per-head loop -- **kept**
+- when: 2026-12-14T15:02:58+00:00, commit `7e9bc2b`
+- 1-layer DeltaNet+MoE decode build us, B=8; 40-layer decode:8 31.8->30.0 ms: 1429.0 -> 1341.0 (-6.2%)
+- predicted: 1.28 ms vs floor 0.24 ms (5.33x the floor); basis: shared expert: 8 rows x 16 matmuls -> 16; gdn_tkg: rsqrt/silu table reload per head (55 at B=8)
+- lesson: gdn_tkg window 223->170 us, half the predicted saving
+
+## T028 [serving] end to end after the decode B>1 and prefill fixes: c=1 and c=8, ISL 1024 / OSL 512, TP8 -- **kept**
+- when: 2026-12-14T15:03:15+00:00, commit `de25382`
+- c=8 interactivity p50 tok/s per user (c=1 76.1->104.3; c=8 TTFT p50 1.13->0.40 s; c=8 output 56->244 tok/s): 3.4 -> 31.2 (+817.6%)
+- predicted: 30.0 ms vs floor 9.4 ms (3.19x the floor); basis: decode:8 step 30.0 ms device (33 tok/s per user upper bound) plus a 190 ms mixed:8 step per admitted prompt
+- lesson: Q terms the floor omits: per-row serial loops and dependent small DMAs (latency, not bytes) in decode; static 320-block MoE at 25% fill and per-block PE transposes in prefill. 6/8 coherence prompts identical seq vs concurrent; 'The capital of France is' still diverges
+- evidence: `campaigns/qwen3.6-35b-a3b/bench/tp8_c8_isl1024_osl512_r1.jsonl`, `campaigns/qwen3.6-35b-a3b/bench/tp8_c8_isl1024_osl512_r2.jsonl`, `campaigns/qwen3.6-35b-a3b/bench/tp8_c1_isl1024_osl512_r2.jsonl`
+
+## T029 [kernel] moe_prefill: x^T once per chunk in SBUF, each block's x^T by one GpSimd nc_n_gather (2048 indices per partition) instead of token-row DMA + 16 PE transposes -- **reverted**
+- when: 2026-12-14T15:11:48+00:00, commit `f6a785b`
+- 1-layer DeltaNet+MoE prefill build us, C=1024: 4874.0 -> 349092.0 (+7062.3%)
+- predicted: 3.6 ms vs floor 0.73 ms (4.93x the floor); basis: 320 blocks x (16 transposes + 16 PSUM copies + 512 KB gather DMA) replaced by 320 x (1 fp32 matmul + 16 adds + 1 nc_n_gather)
+- lesson: nc_n_gather is ~1 ms for 2048 bf16 indices per partition (~0.5 us per index): not a substitute for PE transposes; measure a GpSimd op alone before building on it
+
+## T030 [kernel] moe_prefill: per-block x^T by one indirect DMA transpose (swdge) instead of row gather + 16 PE transposes + PSUM copies; gate-up weights loaded in matching h = j*128 + p order (strided, no re-export) -- **kept**
+- when: 2026-12-14T15:31:12+00:00, commit `0169871`
+- 1-layer DeltaNet+MoE prefill build us, C=1024: 4872.0 -> 4646.0 (-4.6%)
+- predicted: 4.3 ms vs floor 0.73 ms (5.89x the floor); basis: 320 blocks x 74 PE instructions (~0.12 us each), 34 of them transposes; microbench: DMA gather-transpose 3.6 us/block = plain gather 3.5
+- lesson: ablations (no expert DMA 4.72, no expert compute 4.37) showed DMA and PE balanced; Sync-only or Sync/Scalar hwdge weights did not help (4.86, 5.07)
+
+## T031 [kernel] moe_prefill: pad slots gather token row T-1 (clamped index, no oob skip) for the x^T indirect DMA transpose -- **kept**
+- when: 2026-12-14T16:37:50+00:00, commit `5e6e562`
+- prefill:1024 NEFF ms (nrt_time_tp): 149.0 -> 153.9 (+3.3%)
+- correctness only (no step-time change): 0169871 hung on device in serving (execution timeout after all-reduce 7, GpSimd stalled) when a block was only partly padded; nrt_time_tp zero inputs route all tokens to the same 8 experts so blocks were all full or all empty and it passed
+- lesson: test kernels with oob skip on realistic routing (partly filled blocks), not zero-filled inputs; a DMA transpose with some rows skipped can hang
+- evidence: `campaigns/qwen3.6-35b-a3b/bench/tp8_c1_isl1024_osl512_r3.jsonl`
+
+## T032 [serving] serving at 5e6e562: c=1/4/8 benches, ISL 1024 OSL 512, decode:1/8 + prefill:1024 + mixed:8 NEFFs -- **kept**
+- when: 2026-12-14T16:37:50+00:00, commit `5e6e562`
+- c=8 output tok/s per user p50: 31.2 -> 32.4 (+3.8%)
+- predicted: 28.8 ms vs floor 9.4 ms (3.06x the floor); basis: c=8 per-token time is the decode:8 NEFF (28.8 ms) plus mixed steps for joins; decode:8 floor 9.40 ms
+- lesson: c=1 106.8 tok/s (was 104.3), c=4 33.8 (runs the 8-row NEFF), c=8 32.4 (was 31.2), 253 tok/s total; 8/8 coherence prompts identical seq vs concurrent
+- evidence: `campaigns/qwen3.6-35b-a3b/bench/tp8_c1_isl1024_osl512_r3.jsonl`, `campaigns/qwen3.6-35b-a3b/bench/tp8_c4_isl1024_osl512_r3.jsonl`, `campaigns/qwen3.6-35b-a3b/bench/tp8_c8_isl1024_osl512_r3.jsonl`
