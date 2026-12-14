@@ -189,3 +189,9 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - predicted: 30.0 ms vs floor 9.4 ms (3.19x the floor); basis: decode:8 step 30.0 ms device (33 tok/s per user upper bound) plus a 190 ms mixed:8 step per admitted prompt
 - lesson: Q terms the floor omits: per-row serial loops and dependent small DMAs (latency, not bytes) in decode; static 320-block MoE at 25% fill and per-block PE transposes in prefill. 6/8 coherence prompts identical seq vs concurrent; 'The capital of France is' still diverges
 - evidence: `campaigns/qwen3.6-35b-a3b/bench/tp8_c8_isl1024_osl512_r1.jsonl`, `campaigns/qwen3.6-35b-a3b/bench/tp8_c8_isl1024_osl512_r2.jsonl`, `campaigns/qwen3.6-35b-a3b/bench/tp8_c1_isl1024_osl512_r2.jsonl`
+
+## T029 [kernel] moe_prefill: x^T once per chunk in SBUF, each block's x^T by one GpSimd nc_n_gather (2048 indices per partition) instead of token-row DMA + 16 PE transposes -- **reverted**
+- when: 2026-12-14T15:11:48+00:00, commit `f6a785b`
+- 1-layer DeltaNet+MoE prefill build us, C=1024: 4874.0 -> 349092.0 (+7062.3%)
+- predicted: 3.6 ms vs floor 0.73 ms (4.93x the floor); basis: 320 blocks x (16 transposes + 16 PSUM copies + 512 KB gather DMA) replaced by 320 x (1 fp32 matmul + 16 adds + 1 nc_n_gather)
+- lesson: nc_n_gather is ~1 ms for 2048 bf16 indices per partition (~0.5 us per index): not a substitute for PE transposes; measure a GpSimd op alone before building on it
