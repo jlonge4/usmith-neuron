@@ -25,6 +25,30 @@ Each engine keeps its own results, raw bench links and known issues in its READM
 | Qwen/Qwen3-8B | trn2.3xlarge, TP8, LNC1, bf16 | [`engines/qwen3_8b/README.md`](engines/qwen3_8b/README.md) |
 | Qwen/Qwen3.6-35B-A3B (MoE + Gated DeltaNet) | trn2.3xlarge, TP8, LNC1, bf16 | [`engines/qwen3_6_35b_a3b/README.md`](engines/qwen3_6_35b_a3b/README.md) |
 
+## How the agents work
+
+```mermaid
+flowchart LR
+    H([Human: goal, methodology, reviews]) --> C
+    subgraph C [CPU agent: Lightsail, no Trainium]
+        direction TB
+        C1[Golden reference from HF] --> C2[Write NKI kernel]
+        C2 --> C3[Simulate vs golden<br/>compile with neuronx-cc<br/>usmith lint]
+        C3 --> C4[Predict time vs<br/>entitlement floor]
+    end
+    C -- push branch --> D
+    subgraph D [Device agent: trn2.3xlarge]
+        direction TB
+        D1[Device tests vs golden] --> D2[Measure vs prediction]
+        D2 --> D3[Serve end to end<br/>bench vs vllm-neuron]
+    end
+    D -- TACTICS, STATUS, gaps --> H
+    D -. next directions .-> C
+```
+
+Every change is logged in the campaign's `TACTICS.md` with its prediction, floor and outcome (kept,
+dropped or reverted); hooks and `usmith audit` enforce the rules in `methodology/`.
+
 ## Enablement time
 
 Agent time to bring up each engine, from commit, tactic and bench timestamps grouped into sessions
