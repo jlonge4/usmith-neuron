@@ -198,6 +198,15 @@ def rank_inputs(m, r, tokens):
     return a + weights_ + states
 
 
+def dh_tol(h, dh):
+    """Bound for rel L2 of the residual change dh = h - embed. h is stored in bf16 after each residual
+    add, so kernel and golden round it independently: ~one bf16 ulp of |h| per row, i.e. a floor of
+    2^-8 * |h| / |dh| on the relative error of dh. A layer whose update is small next to its input
+    (attention here: |h|/|dh| up to ~5) sits near 1e-2 from rounding alone; measured 2026-12-14, the
+    attention output itself is within 2.6e-3. Bound: OUT_TOL + that floor."""
+    return OUT_TOL + 2.0 ** -8 * float(np.linalg.norm(h) / np.linalg.norm(dh))
+
+
 def report(name, err, tol):
     print(f"{name}: rel L2 {err:.2e} (bound {tol:.0e})")
     assert err < tol, f"{name}: rel L2 {err:.3e} >= {tol:.0e}"
@@ -222,7 +231,7 @@ def test_prefill_step(kinds, tmp_path):
         row = np.linalg.norm(dh - ref, axis=1) / np.linalg.norm(ref, axis=1)
         print(f"rank {r} per-row rel err: median {np.median(row):.2e}, max {row.max():.2e} at row {row.argmax()}, "
               f"rows > 3e-2: {int((row > 3e-2).sum())}")
-        report(f"rank {r} h - embed (real rows)", rel_l2(dh, ref), OUT_TOL)
+        report(f"rank {r} h - embed (real rows)", rel_l2(dh, ref), dh_tol(f32(hs[-1])[ok], ref))
         top2 = torch.topk(logits, 2).values
         if ok[-1] and float(top2[0] - top2[1]) > 1e-2 * float(top2[0].abs()):
             assert nt == int(torch.argmax(logits)), (nt, int(torch.argmax(logits)))

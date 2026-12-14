@@ -52,75 +52,92 @@ P = 128
 
 
 # ------------------------------------------------------------------ row-tiled building blocks
-def rms1p_rows(x, w1p, name, T):
-    """x [T, D] (HBM) -> x * rsqrt(mean(x^2) + eps) * w1p, bf16 private HBM; w1p fp32 [1, D] = 1 + gamma."""
+def _tiles(T):
+    """(row start, rows) for T rows in 128-row tiles; the last may be partial (decode rows)."""
+    return [(r0, min(P, T - r0)) for r0 in range(0, T, P)]
+
+
+def rms1p_rows(x, w1p, name, T, out=None, o0=0):
+    """x [T, D] (HBM) -> x * rsqrt(mean(x^2) + eps) * w1p in bf16; w1p fp32 [1, D] = 1 + gamma.
+    Writes rows [o0, o0 + T) of ``out`` (a new private-HBM [T, D] if None) and returns it."""
     g = nl.ndarray((P, D), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_g")
     nisa.dma_copy(dst=g, src=w1p.ap(pattern=[[0, P], [1, D]], offset=0))
-    out = nl.ndarray((T, D), dtype=nl.bfloat16, buffer=nl.hbm, name=name)
-    for q in range(T // P):
-        t = nl.ndarray((P, D), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_x{q}")
-        nisa.dma_copy(dst=t, src=x[q * P:(q + 1) * P, 0:D])
-        sq = nl.ndarray((P, D), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_sq{q}")
-        red = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_r{q}")
+    if out is None:
+        out = nl.ndarray((T, D), dtype=nl.bfloat16, buffer=nl.hbm, name=name)
+    for q, (r0, tl) in enumerate(_tiles(T)):
+        t = nl.ndarray((tl, D), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_x{q}")
+        nisa.dma_copy(dst=t, src=x[r0:r0 + tl, 0:D])
+        sq = nl.ndarray((tl, D), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_sq{q}")
+        red = nl.ndarray((tl, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_r{q}")
         nisa.activation_reduce(sq, op=nl.square, data=t, reduce_op=nl.add, reduce_res=red)
         nisa.activation(red, op=nl.rsqrt, data=red, scale=1.0 / D, bias=EPS)
         nisa.tensor_scalar(t, t, op0=nl.multiply, operand0=red)
-        o = nl.ndarray((P, D), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{name}_o{q}")
-        nisa.tensor_tensor(o, t, g, nl.multiply)
-        nisa.dma_copy(dst=out[q * P:(q + 1) * P, 0:D], src=o)
+        o = nl.ndarray((tl, D), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{name}_o{q}")
+        nisa.tensor_tensor(o, t, g[0:tl, 0:D], nl.multiply)
+        nisa.dma_copy(dst=out[o0 + r0:o0 + r0 + tl, 0:D], src=o)
     return out
 
 
-def gemm(x, w, name, T, cols):
-    """x [T, Kd] bf16 (HBM) @ w [Kd, N] -> one private-HBM output per ``cols`` entry (c0, c1, dtype):
-    out[:, 0:c1-c0] = (x @ w)[:, c0:c1].
+def gemm_multi(xs, w, name, cols):
+    """For each (x [rows, Kd] bf16 HBM, rows) in ``xs``: x @ w [Kd, N] -> one private-HBM output per
+    ``cols`` entry (c0, c1, dtype), out[:, 0:c1-c0] = (x @ w)[:, c0:c1]. Returns one list per input.
 
-    x^T for the whole chunk is built once in SBUF ([128, Kd/128 * T], tensor-engine transposes). Each
-    512-column weight block is loaded once ([128, Kd/128, 512], one DMA) and multiplied against every
-    128-token tile, so the chunk reads w exactly once. Kd % 128 == 0, T % 128 == 0."""
+    x^T for every input is built once in SBUF (128-row tiles, the last of an input may be partial).
+    Each 512-column weight block is loaded once ([128, Kd/128, 512], one DMA) and multiplied against
+    every tile of every input, so a step reads w exactly once however many row sets share it."""
     Kd, N = w.shape
-    assert Kd % P == 0 and T % P == 0
-    nk, nq = Kd // P, T // P
-    xT = nl.ndarray((P, nk * T), dtype=x.dtype, buffer=nl.sbuf, name=f"{name}_xT")
-    for q in range(nq):
-        xs = nl.ndarray((P, Kd), dtype=x.dtype, buffer=nl.sbuf, name=f"{name}_xs{q}")
-        nisa.dma_copy(dst=xs, src=x[q * P:(q + 1) * P, 0:Kd])
+    assert Kd % P == 0
+    nk = Kd // P
+    tiles = [(i, r0, tl) for i, (_x, rows) in enumerate(xs) for r0, tl in _tiles(rows)]
+    nt_all = len(tiles)
+    xT = nl.ndarray((P, nk * nt_all * P), dtype=xs[0][0].dtype, buffer=nl.sbuf, name=f"{name}_xT")
+    for ti, (i, r0, tl) in enumerate(tiles):
+        x = xs[i][0]
+        xsb = nl.ndarray((tl, Kd), dtype=x.dtype, buffer=nl.sbuf, name=f"{name}_xs{ti}")
+        nisa.dma_copy(dst=xsb, src=x[r0:r0 + tl, 0:Kd])
         for kt in range(nk):
-            tp = nl.ndarray((P, P), dtype=x.dtype, buffer=nl.psum)
-            nisa.nc_transpose(dst=tp, data=xs[0:P, kt * P:(kt + 1) * P])
-            nisa.tensor_copy(dst=xT[0:P, kt * T + q * P:kt * T + (q + 1) * P], src=tp)
-    outs = [nl.ndarray((T, c1 - c0), dtype=dt, buffer=nl.hbm, name=f"{name}_o{i}") for i, (c0, c1, dt) in enumerate(cols)]
+            tp = nl.ndarray((P, tl), dtype=x.dtype, buffer=nl.psum)
+            nisa.nc_transpose(dst=tp, data=xsb[0:tl, kt * P:(kt + 1) * P])
+            c = (kt * nt_all + ti) * P
+            nisa.tensor_copy(dst=xT[0:P, c:c + tl], src=tp)
+    outs = [[nl.ndarray((rows, c1 - c0), dtype=dt, buffer=nl.hbm, name=f"{name}_o{i}_{j}")
+             for j, (c0, c1, dt) in enumerate(cols)] for i, (_x, rows) in enumerate(xs)]
     for n0 in range(0, N, 512):
         nt = min(512, N - n0)
         wt = nl.ndarray((P, nk, nt), dtype=w.dtype, buffer=nl.sbuf, name=f"{name}_w{n0}")
         nisa.dma_copy(dst=wt, src=w.ap(pattern=[[N, P], [P * N, nk], [1, nt]], offset=n0))
-        hits = [(i, max(c0, n0), min(c1, n0 + nt)) for i, (c0, c1, _) in enumerate(cols) if c0 < n0 + nt and c1 > n0]
-        for q in range(nq):
-            ps = nl.ndarray((P, nt), dtype=nl.float32, buffer=nl.psum)
+        hits = [(j, max(c0, n0), min(c1, n0 + nt)) for j, (c0, c1, _) in enumerate(cols) if c0 < n0 + nt and c1 > n0]
+        for ti, (i, r0, tl) in enumerate(tiles):
+            ps = nl.ndarray((tl, nt), dtype=nl.float32, buffer=nl.psum)
             for kt in range(nk):
-                nisa.nc_matmul(dst=ps, stationary=xT[0:P, kt * T + q * P:kt * T + (q + 1) * P],
-                               moving=wt[0:P, kt, 0:nt], accumulate=kt > 0)
-            for i, a, b in hits:
-                c0, _, dt = cols[i]
-                o = nl.ndarray((P, b - a), dtype=dt, buffer=nl.sbuf, name=f"{name}_s{n0}_{q}_{i}")
-                nisa.tensor_copy(dst=o, src=ps[0:P, a - n0:b - n0])
-                nisa.dma_copy(dst=outs[i][q * P:(q + 1) * P, a - c0:b - c0], src=o)
+                c = (kt * nt_all + ti) * P
+                nisa.nc_matmul(dst=ps, stationary=xT[0:P, c:c + tl], moving=wt[0:P, kt, 0:nt], accumulate=kt > 0)
+            for j, a0, a1 in hits:
+                c0, _, dt = cols[j]
+                o = nl.ndarray((tl, a1 - a0), dtype=dt, buffer=nl.sbuf, name=f"{name}_s{n0}_{ti}_{j}")
+                nisa.tensor_copy(dst=o, src=ps[0:tl, a0 - n0:a1 - n0])
+                nisa.dma_copy(dst=outs[i][j][r0:r0 + tl, a0 - c0:a1 - c0], src=o)
     return outs
 
 
-def all_reduce_residual_rows(part, h, group, name, T):
-    """h + sum over TP ranks of ``part`` ([T, D] bf16 HBM), in 128-row SBUF tiles (an LNC1 collective
-    source must not be shared HBM). Returns the new residual [T, D] bf16 private HBM."""
+def gemm(x, w, name, T, cols):
+    """``gemm_multi`` for one input: x [T, Kd] @ w -> one output per ``cols`` entry."""
+    return gemm_multi([(x, T)], w, name, cols)[0]
+
+
+def all_reduce_residual_rows(part, h, group, name, T, p0=0):
+    """h + sum over TP ranks of ``part`` rows [p0, p0 + T) ([*, D] bf16 HBM), in 128-row SBUF tiles
+    (an LNC1 collective source must not be shared HBM). Returns the new residual [T, D] bf16 private HBM."""
     hn = nl.ndarray((T, D), dtype=nl.bfloat16, buffer=nl.hbm, name=f"h_{name}")
-    for q in range(T // P):
-        src = nl.ndarray((P, D), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{name}_in{q}")
-        nisa.dma_copy(dst=src, src=part[q * P:(q + 1) * P, 0:D])
-        s = nl.ndarray((P, D), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{name}_sum{q}")
+    for q, (r0, tl) in enumerate(_tiles(T)):
+        src = nl.ndarray((tl, D), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{name}_in{q}")
+        nisa.dma_copy(dst=src, src=part[p0 + r0:p0 + r0 + tl, 0:D])
+        s = nl.ndarray((tl, D), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{name}_sum{q}")
         ncc.all_reduce(srcs=[src], dsts=[s], replica_group=group, op=nl.add)
-        ht = nl.ndarray((P, D), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{name}_h{q}")
-        nisa.dma_copy(dst=ht, src=h[q * P:(q + 1) * P, 0:D])
+        ht = nl.ndarray((tl, D), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{name}_h{q}")
+        nisa.dma_copy(dst=ht, src=h[r0:r0 + tl, 0:D])
         nisa.tensor_tensor(ht, ht, s, nl.add)
-        nisa.dma_copy(dst=hn[q * P:(q + 1) * P, 0:D], src=ht)
+        nisa.dma_copy(dst=hn[r0:r0 + tl, 0:D], src=ht)
     return hn
 
 

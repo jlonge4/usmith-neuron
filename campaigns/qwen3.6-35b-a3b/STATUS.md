@@ -35,6 +35,7 @@ Projects to ~17.3 ms per 40-layer step vs a 3.25 ms floor. MoE (moe_tkg) ~137 us
 | `moe_prefill.py` router + metadata + blockwise experts (T016) | simulator: T=1024/E=256 rel L2 0.29%; compile 37 s / 603 MB |
 | `moe_decode.py` 8 routed + shared expert, one PSUM; router top-k into SBUF (T018) | simulator B=1, B=8 (HBM ids and router); step `gather` compiles (g, ga B=1; g B=8) |
 | `prefill.py` prefill-only step, one chunk (T019) | simulator TP2/E128 n=200/256: h 7.7e-3 (g), 9.0e-3 (a); compile C=1024 TP8 g/a/ga 51/41/100 s |
+| `mixed_step.py` chunk + B decode rows, one NEFF (T021) | simulator TP2/E128 chunk 200/256 + B=2: all states, K/V, tokens; compile C=1024 B=8 g/a/ga 73/45/149 s |
 | `qk_norm_rope.py` | tiled over 128 rows (C > 128 hit the partition limit, found by the prefill test) |
 | `mixed_moe.py` moe_tkg in 128-token tiles (T008) | superseded for prefill by `moe_prefill.py` |
 
@@ -66,7 +67,7 @@ length (`test_chunk_state_error_over_gdn_cte_floor`). The chunk rec state is in/
    decode/blockwise crossover from data; log achieved GB/s vs 311 in each MoE tactic.
 3. Device: `prefill.py` N/2N layer builds -> per-layer time, TTFT vs vllm-neuron PR #68 (228.9 ms).
 4. Device: re-time g/gg after T020 (DeltaNet decode re-layout DMAs 60 -> 10 per layer at B=1).
-5. Mixed step: chunk + decode rows, decode rows folded into the chunk's MoE token set.
+5. Device: mixed step N/2N timing vs the 38.66 ms floor (B=8 + C=1024).
 
 ## Questions for the human
 

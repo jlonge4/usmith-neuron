@@ -191,6 +191,27 @@ def _prefill(kinds, T=1024, prior=128):
     return load_prefill(list(kinds), T, prior, out), tuple(args + weights + states), {}
 
 
+def _mixed(kinds, T=1024, B=8, prior=128):
+    """Mixed step (chunk T + B decode rows) at real TP8 per-rank shapes (4096-row vocab)."""
+    import ml_dtypes
+    from nkilib.experimental.gdn.gdn_cte_utils import build_mask_pack
+
+    from engines.qwen3_6_35b_a3b.kernels.mixed_step import load_mixed
+    bf = ml_dtypes.bfloat16
+    D, V = 2048, 4096
+    i32 = lambda a: np.asarray(a, np.int32)  # noqa: E731
+    args = [i32(np.arange(T)), i32(np.arange(prior, prior + T)), i32([[T]]), i32(np.arange(prior, prior + T)),
+            i32(np.arange(prior)), i32([prior]), i32([1]), build_mask_pack().astype(np.float32),
+            i32(np.zeros(B)), i32(np.full(B, prior)), i32(np.arange(2048, 2048 + B)),
+            i32(np.tile(np.arange(prior), (B, 1))), i32(np.full(B, prior)), i32(np.arange(2, B + 2)),
+            np.zeros((V, D), bf), np.zeros((4096, 32), np.float32), np.zeros((4096, 32), np.float32),
+            np.zeros((1, D), np.float32), np.zeros((D, V // 8), bf), np.zeros((1, 1), np.float32)]
+    weights, states = _layer_zeros(kinds)
+    out = os.path.join("build", "compile", "src")
+    os.makedirs(out, exist_ok=True)
+    return load_mixed(list(kinds), T, B, prior, prior, out), tuple(args + weights + states), {}
+
+
 def _step(kinds, moe="gather", B=1, prior=128):
     """Decode step at real TP8 per-rank shapes (4096-row vocab as in ``_prefill``), MoE path ``moe``."""
     import ml_dtypes
@@ -216,7 +237,9 @@ CASES = {"qk_norm_rope": _qk_norm_rope, "gdn_tkg": _gdn, "attention_cte": _atten
          "prefill_g": lambda: _prefill("g"), "prefill_a": lambda: _prefill("a"),
          "prefill_ga": lambda: _prefill("ga"),
          "step_g_gather": lambda: _step("g"), "step_ga_gather": lambda: _step("ga"),
-         "step_g_gather_b8": lambda: _step("g", B=8)}
+         "step_g_gather_b8": lambda: _step("g", B=8),
+         "mixed_g": lambda: _mixed("g"), "mixed_a": lambda: _mixed("a"), "mixed_ga": lambda: _mixed("ga"),
+         "mixed_g_t256": lambda: _mixed("g", T=256)}
 
 
 def main():

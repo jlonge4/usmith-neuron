@@ -265,3 +265,14 @@ DMA-count lint (proposal "Harness").
   free-axis copies, three stores; y = one load + one store. Per layer ~60 -> ~10 DMAs at B=1, ~480 ->
   ~10 at B=8. test_validate_gdn 12 pass incl. the 256-step B=8 rollout (rec growth 1.13x, max 3.73e-3).
   Compiles: gdn_tkg, gdn_mixed, step g B=1 / B=8 (292 KB, was 316 KB).
+* T021 mixed step (`kernels/mixed_step.py`): chunk rows and B decode rows share each weight read
+  (`gemm_multi`: one load per 512-column block for every tile of both row sets); chunk/decode mixer
+  bodies split after the GEMM; one blockwise MoE over [chunk | decode | zero pad] (decode rows ride the
+  chunk's expert stream); one head pass on [last real chunk row | decode rows]. Simulator (TP2, E=128,
+  200/256 chunk rows + B=2 decode rows with their own prefixes/states): all DeltaNet states, K/V rows
+  (decode exact), next tokens pass. CPU compile C=1024 B=8: g 73 s / 1.25 MB, a 45 s / 1.12 MB,
+  ga 149 s / 2.27 MB, peak <= 626 MB.
+* Residual-change metric floor: h is bf16 after each residual add, so rel L2 of h - embed has a floor
+  of ~2^-8 |h|/|dh|; attention rows here have |h|/|dh| up to 5.3 (DeltaNet 1.6), so decode row 0 read
+  2.0e-2 while the attention output alone is 2.6e-3 (probe on the exact inputs) and K/V are exact.
+  test_prefill / test_mixed_step bound h - embed by 1e-2 + that floor (`dh_tol`).
