@@ -9,7 +9,8 @@ Enforces:
 * SessionStart: prints ``usmith orient`` (live state, all tactics, ref status).
 * PreToolUse (Edit|Write):
     1. Blocks edits to ``campaigns/*/GOAL.md`` and ``campaigns/*/campaign.yaml``
-       unless ``USMITH_ALLOW_GOAL_EDIT=1``.
+       unless ``USMITH_ALLOW_GOAL_EDIT=1``; blocks edits to the human-owned method
+       (``methodology/**/*.md`` except ``methodology/hw/``) unless ``USMITH_ALLOW_METHOD_EDIT=1``.
     2. Blocks edits to ``site-packages`` or paths outside the repo (except /tmp, /dev/shm).
     3. Project-init reference hard gate: blocks edits under ``engines/<pkg>/``
        until every entry in the campaign's ``campaign.yaml: references`` has been
@@ -35,6 +36,13 @@ from pathlib import Path
 from . import audit, lease, orient, refs
 
 _PROTECTED_FILES = {"GOAL.md", "campaign.yaml"}
+
+
+def _is_method_doc(rel: Path) -> bool:
+    """Human-owned method text: ``methodology/**/*.md`` outside ``hw/`` (measured chip facts with
+    primary evidence stay editable; see methodology/HARNESS.md section 2)."""
+    return (len(rel.parts) >= 2 and rel.parts[0] == "methodology" and rel.suffix == ".md"
+            and rel.parts[1] != "hw")
 _PKILL_F = re.compile(r"\b(?:pkill|pgrep)\b[^\n;|&]*\s-[^\s]*f[^\s]*\s+([^\s;|&]+)")
 _DEVICE_CMD = re.compile(
     r"(?:NEURON_RT_VISIBLE_CORES=\S+|\busmith-serve\b|\bnrt_time_tp\b|\bdevice\.py\s+(?:build|compile))",
@@ -91,6 +99,11 @@ def check_pre_edit(payload: dict, repo_root: Path | None = None) -> tuple[int, s
         return 2, (f"BLOCKED: {rel} defines campaign success and is human-owned. "
                    "Propose changes under 'Questions for the human' in STATUS.md "
                    "(or set USMITH_ALLOW_GOAL_EDIT=1 after human approval).")
+    if _is_method_doc(rel) and os.environ.get("USMITH_ALLOW_METHOD_EDIT") != "1":
+        return 2, (f"BLOCKED: {rel} is the human-owned methodology. Propose the change under "
+                   "'Questions for the human' in STATUS.md (or set USMITH_ALLOW_METHOD_EDIT=1 after "
+                   "human approval). Measured chip facts go in methodology/hw/<chip>.md, engine quirks "
+                   "in engines/<engine>/NOTES.md (methodology/HARNESS.md).")
 
     # 3. Project-init reference hard gate for engines/<pkg>/
     if len(rel.parts) >= 2 and rel.parts[0] == "engines":

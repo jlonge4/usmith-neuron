@@ -9,6 +9,7 @@ The `SessionStart` hook runs `usmith orient` automatically (goal, live `STATUS.m
 * **Yours:** `engines/<engine>/`, `STATUS.md` (strictly `<= 100` lines; history goes to `CHANGELOG.md`), `TACTICS` (via `usmith tactic add`), `roofs.json`, `baselines/`, benchmark artifacts.
 * **Factory (`usmith/`):** change only when the campaign needs a capability it lacks (rules in `methodology/HARNESS.md`); every change needs tests (`pytest -q tests`).
 * **Not yours:** `GOAL.md` and `campaign.yaml` (edits hard-blocked by hook; propose changes under `Questions for the human` in `STATUS.md`).
+* **Not yours either:** the method, `methodology/*.md` except `methodology/hw/` (hard-blocked by hook; propose changes the same way). Measured chip facts with evidence go in `methodology/hw/<chip>.md`, engine quirks in `engines/<engine>/NOTES.md`.
 * **Project-init reference gate:** before editing `engines/<engine>/` in a new campaign, inspect every entry in `campaign.yaml: references` (auto-recorded to `init_refs.json`; hard-blocked by hook until done).
 
 ## Decision spine

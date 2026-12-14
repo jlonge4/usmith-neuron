@@ -51,6 +51,23 @@ def test_project_init_reference_hard_gate_blocks_until_inspected(tmp_path):
     assert code == 0 and msg == ""
 
 
+def test_pre_edit_blocks_method_docs_but_not_hw_facts(tmp_path, monkeypatch):
+    repo, _ = _make_mini_repo(tmp_path)
+    monkeypatch.delenv("USMITH_ALLOW_METHOD_EDIT", raising=False)
+
+    def code_for(rel):
+        return hooks.check_pre_edit({"tool_input": {"file_path": str(repo / rel)}}, repo_root=repo)
+
+    for rel in ("methodology/LOOP.md", "methodology/HARNESS.md", "methodology/sub/NEW.md"):
+        code, msg = code_for(rel)
+        assert code == 2 and "human-owned methodology" in msg, rel
+    for rel in ("methodology/hw/trn2.md", "methodology/probe.py", "engines/x/NOTES.md", "README.md"):
+        assert code_for(rel)[0] == 0, rel
+
+    monkeypatch.setenv("USMITH_ALLOW_METHOD_EDIT", "1")
+    assert code_for("methodology/LOOP.md")[0] == 0
+
+
 def test_pre_edit_blocks_goal_campaign_yaml_and_site_packages(tmp_path, monkeypatch):
     repo, camp = _make_mini_repo(tmp_path)
     monkeypatch.delenv("USMITH_ALLOW_GOAL_EDIT", raising=False)
