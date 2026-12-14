@@ -42,6 +42,29 @@ def _gather(cache, idx):
         return gather(cache, 0, idx)
 
 
+PAGE = 32  # KV page rows (manifest paged_kv.page_size; heads = 1 at TP8)
+
+
+def _page_gather(cache, prior_idx, r: int, prior_max: int, d: int, tag: str):
+    """Row r's prefix [1, prior_max, d] from ``cache`` [rows, d] by pages: the engine's prior rows are
+    page-aligned (row j = page(j) * PAGE + j % PAGE, or scratch page 0 past the prefix), so the page of
+    every PAGE-th entry names a contiguous PAGE * d run. One hardware-DGE indirect DMA of prior_max / PAGE
+    partitions (8 KB each) replaces a row-by-row GpSimd gather of prior_max 256 B rows. Rows of a
+    partial last page past the prefix length are masked by attention_cte's prior_len."""
+    np_ = prior_max // PAGE
+    assert prior_max % PAGE == 0 and cache.shape[0] % PAGE == 0 and np_ <= 128
+    pi = nl.ndarray((np_, 1), dtype=nl.int32, buffer=nl.sbuf, name=f"{tag}_pi")
+    nisa.dma_copy(dst=pi, src=prior_idx.ap(pattern=[[PAGE, np_], [1, 1]], offset=r * prior_max))  # dma-lint: allowed (512 B)
+    nisa.tensor_scalar(pi, pi, op0=nl.right_shift, operand0=PAGE.bit_length() - 1)
+    view = cache.reshape((cache.shape[0] // PAGE, PAGE * d))
+    t = nl.ndarray((np_, PAGE * d), dtype=cache.dtype, buffer=nl.sbuf, name=f"{tag}_pg")
+    nisa.dma_copy(dst=t, src=view.ap(pattern=[[PAGE * d, np_], [1, PAGE * d]], offset=0, vector_offset=pi,
+                                      indirect_dim=0))
+    out = nl.ndarray((prior_max, d), dtype=cache.dtype, buffer=nl.hbm, name=f"{tag}_ph")
+    nisa.dma_copy(dst=out.reshape((np_, PAGE * d)), src=t)
+    return out.reshape((1, prior_max, d))
+
+
 def _attn(q, k_active, v_active, k_prior, v_prior, prior_len, scale, chunk):
     from nkilib.core.attention.attention_cte import attention_cte
     with private_shared_hbm():
@@ -106,11 +129,11 @@ def attention_decode_body(qgate_d, k_d, v_d, slots_d, prior_idx_d, prior_len_d, 
     gtile_r = nl.ndarray((1, hq * d), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_trg")
     q_d, kq_d, gate_d = _qk(qgate_d, k_d, q_w, k_w, cos_d, sin_d, 1e-6, tag)
     _kv(kq_d, v_d, slots_d, k_cache_d, v_cache_d)
-    for r in nl.affine_range(bsz):
+    for r in range(bsz):
         for h in nl.affine_range(hq):
             nisa.dma_copy(dst=q_row[h, 0:1, 0:d], src=q_d[r:r + 1, h * d:(h + 1) * d])
-        kr = _gather(k_cache_d, prior_idx_d[r, 0:prior_max].reshape((prior_max,))).reshape((1, prior_max, d))
-        vr = _gather(v_cache_d, prior_idx_d[r, 0:prior_max].reshape((prior_max,))).reshape((1, prior_max, d))
+        kr = _page_gather(k_cache_d, prior_idx_d, r, prior_max, d, f"{tag}_k{r}")
+        vr = _page_gather(v_cache_d, prior_idx_d, r, prior_max, d, f"{tag}_v{r}")
         o_r = _attn(q_row, kq_d[r:r + 1, 0:d].reshape((1, 1, d)), v_d[r:r + 1, 0:d].reshape((1, 1, d)),
                     kr, vr, prior_len_d[r:r + 1], scale, 1)
         _epilogue(o_r, gate_d[r:r + 1, 0:hq * d], y_d[r:r + 1, 0:hq * d],
