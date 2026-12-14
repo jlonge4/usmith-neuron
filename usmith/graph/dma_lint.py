@@ -8,13 +8,24 @@ Catches two recurring Trainium performance cliffs before burning device time:
    bytes moved by the site). Small scalar/index loads (2–4 B) are ignored so
    routing/index metadata never causes false positives.
 
-Opt out on a line with ``# dma-lint: allowed``.
+Opt out on a line with ``# dma-lint: allowed``. Prefer a budget, which keeps the check:
+``# dma-lint: budget=N`` on a DMA line accepts that site while its static count is <= N: it leaves
+the per-function total and waives the repeated-small-transfer case (many calls, each below the bulk
+cutoff), but a single call that is itself a bulk transfer with short rows still fails. On a ``def``
+line it replaces the per-function limit with N. A budget whose loop bounds are unresolved still warns, so bind them with ``--dim``.
+
+Runtime loop bounds can live next to the kernels: a ``lint_dims.json`` (``{"NAME": int}``) in a
+linted file's directory or any parent up to the repository root is merged in (nearest file wins
+per name; ``--dim`` and ``--campaign`` win over files). Put it in an engine (or its kernels)
+directory, never at the repository root, where it would bind same-named variables in every engine.
 """
 from __future__ import annotations
 
 import argparse
 import ast
+import json
 import math
+import re
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -40,6 +51,21 @@ def _thresholds(hw: Hardware | None, max_dmas: int | None, min_row_bytes: int | 
         profile.min_dma_row_bytes if min_row_bytes is None else min_row_bytes,
         profile.min_dma_bulk_bytes if min_bulk_bytes is None else min_bulk_bytes,
     )
+
+BUDGET_RE = re.compile(r"dma-lint:\s*budget\s*=\s*(\d+)")
+
+
+def _annotations(source: str) -> tuple[set[int], dict[int, int]]:
+    """(lines with ``dma-lint: allowed``, {line: budget} for ``dma-lint: budget=N``)."""
+    allowed: set[int] = set()
+    budgets: dict[int, int] = {}
+    for i, line in enumerate(source.splitlines(), 1):
+        if "dma-lint: allowed" in line:
+            allowed.add(i)
+        m = BUDGET_RE.search(line)
+        if m:
+            budgets[i] = int(m.group(1))
+    return allowed, budgets
 
 
 @dataclass
@@ -218,7 +244,9 @@ def _infer_call_transfer(call: ast.Call, tile_info: dict[str, tuple[int, int]],
 
 def _walk_func(node: ast.FunctionDef | ast.AsyncFunctionDef, filename: str,
                mod_env: dict[str, int], allowed: set[int], rep: DmaReport,
-               max_dmas: int, min_row_bytes: int, min_bulk_bytes: int) -> None:
+               max_dmas: int, min_row_bytes: int, min_bulk_bytes: int,
+               budgets: dict[int, int] | None = None) -> None:
+    budgets = budgets or {}
     fn_env = _collect_consts(node.body, mod_env)
     tile_info = _collect_tile_info(node.body, fn_env)
     fn_total = 0
@@ -246,7 +274,14 @@ def _walk_func(node: ast.FunctionDef | ast.AsyncFunctionDef, filename: str,
                     rb, single_tb = _infer_call_transfer(sub, tile_info, fn_env)
                     tot_b = (single_tb * mult) if single_tb is not None else None
                     rep.sites.append(DmaSite(node.name, sub.lineno, op, mult, rb, tot_b))
-                    fn_total += mult
+                    budget = budgets.get(sub.lineno)
+                    if budget is None:
+                        fn_total += mult
+                    elif not unresolved and mult > budget:
+                        rep.violations.append(
+                            f"{filename}:{sub.lineno}: {node.name}: {op} runs ~{mult} times per call "
+                            f"(> its `dma-lint: budget={budget}`)"
+                        )
                     for loop_line, expr, uv in unresolved:
                         if uv:
                             bind_hint = "bind with " + " ".join(f"`--dim {v}=<N>`" for v in uv) + " or "
@@ -259,18 +294,30 @@ def _walk_func(node: ast.FunctionDef | ast.AsyncFunctionDef, filename: str,
                         if msg not in rep.warnings:
                             rep.warnings.append(msg)
                     if rb is not None and rb < min_row_bytes and tot_b is not None and tot_b >= min_bulk_bytes:
+                        repeated_small = mult > 1 and single_tb is not None and single_tb < min_bulk_bytes
+                        if budget is not None and repeated_small:
+                            continue  # the budget bounds the call count; a bulk call with short rows still fails
+                        if repeated_small:
+                            # many small calls, not one bulk transfer: the cost is the per-DMA fixed cost
+                            what = (f"repeated small transfer (~{mult} calls x {single_tb} B = "
+                                    f"{tot_b // 1024} KiB)")
+                            fix = "batch the calls into one DMA, or annotate `# dma-lint: budget=N`"
+                        else:
+                            what = f"bulk transfer ({tot_b // 1024} KiB)"
+                            fix = "coalesce rows or annotate `# dma-lint: allowed`"
                         rep.violations.append(
-                            f"{filename}:{sub.lineno}: {node.name}: {op} bulk transfer ({tot_b // 1024} KiB) "
-                            f"uses ~{rb} B contiguous rows (< {min_row_bytes} B threshold; "
-                            "coalesce rows or annotate `# dma-lint: allowed`)"
+                            f"{filename}:{sub.lineno}: {node.name}: {op} {what} "
+                            f"uses ~{rb} B contiguous rows (< {min_row_bytes} B threshold; {fix})"
                         )
 
     walk_block(node.body, 1)
     if fn_total:
         rep.counts_by_func[node.name] = fn_total
-    if fn_total > max_dmas and node.lineno not in allowed:
+    fn_limit = budgets.get(node.lineno, max_dmas)
+    if fn_total > fn_limit and node.lineno not in allowed:
+        what = f"`dma-lint: budget={fn_limit}`" if node.lineno in budgets else f"{fn_limit} limit"
         rep.violations.append(
-            f"{filename}:{node.lineno}: {node.name}: ~{fn_total} static DMAs (> {max_dmas} limit; "
+            f"{filename}:{node.lineno}: {node.name}: ~{fn_total} static DMAs (> {what}; "
             "high per-DMA fixed cost; batch/coalesce or annotate `# dma-lint: allowed`)"
         )
 
@@ -285,18 +332,45 @@ def dims_from_campaign(campaign: str | Path) -> dict[str, int]:
     return {"B": max_b, "bsz": max_b, "batch": max_b, "C": max_c, "chunk": max_c}
 
 
+DIMS_FILE = "lint_dims.json"
+
+
+def dims_from_files(path: str | Path) -> dict[str, int]:
+    """Merge ``lint_dims.json`` files from ``path``'s directory up to the repository root (the first
+    directory holding ``.git``) or the filesystem root; the nearest file wins per name. Raises on a
+    file that is not a JSON object of integers (a bound that cannot be read must not pass silently)."""
+    p = Path(path).resolve()
+    d = p if p.is_dir() else p.parent
+    found: list[Path] = []
+    while True:
+        f = d / DIMS_FILE
+        if f.is_file():
+            found.append(f)
+        if (d / ".git").exists() or d.parent == d:
+            break
+        d = d.parent
+    dims: dict[str, int] = {}
+    for f in reversed(found):  # farthest first, so nearer files override
+        data = json.loads(f.read_text())
+        if not isinstance(data, dict) or not all(
+                isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) for k, v in data.items()):
+            raise ValueError(f"{f}: expected a JSON object of NAME: int loop bounds")
+        dims.update(data)
+    return dims
+
+
 def analyze(source: str, filename: str = "<source>", *, hw: Hardware | None = None,
             max_dmas: int | None = None, min_row_bytes: int | None = None,
             min_bulk_bytes: int | None = None, dims: dict[str, int] | None = None) -> DmaReport:
     lim_dmas, lim_row, lim_bulk = _thresholds(hw, max_dmas, min_row_bytes, min_bulk_bytes)
     tree = ast.parse(source, filename=filename)
-    allowed = {i for i, line in enumerate(source.splitlines(), 1) if "dma-lint: allowed" in line}
+    allowed, budgets = _annotations(source)
     mod_env = _collect_consts(tree.body, dims)
     rep = DmaReport(filename=filename)
 
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            _walk_func(node, filename, mod_env, allowed, rep, lim_dmas, lim_row, lim_bulk)
+            _walk_func(node, filename, mod_env, allowed, rep, lim_dmas, lim_row, lim_bulk, budgets)
     return rep
 
 
@@ -333,8 +407,9 @@ def inspect_paths(paths: list[str | Path], *, hw: Hardware | None = None, max_dm
         if check_hbm:
             errs.extend(hbm_lint.check_file(f))
         if check_dma:
+            fdims = {**dims_from_files(f), **(dims or {})}
             rep = analyze(f.read_text(), str(f), hw=hw, max_dmas=max_dmas, min_row_bytes=min_row_bytes,
-                          min_bulk_bytes=min_bulk_bytes, dims=dims)
+                          min_bulk_bytes=min_bulk_bytes, dims=fdims or None)
             errs.extend(rep.violations)
             warns.extend(rep.warnings)
     return errs, warns
@@ -354,7 +429,8 @@ def main(argv=None):
     ap.add_argument("--campaign", help="resolve hardware profile and runtime batch/chunk bounds from campaign.yaml")
     ap.add_argument("--hardware", help="usmith.hw profile supplying DMA cutoffs (default: campaign hardware or trn2-lnc1)")
     ap.add_argument("--dim", action="append", default=[], metavar="NAME=INT",
-                    help="bind runtime loop variable(s), e.g. --dim bsz=8 --dim hv=4")
+                    help="bind runtime loop variable(s), e.g. --dim bsz=8 --dim hv=4 "
+                         f"(also read from {DIMS_FILE} files next to the kernels; --dim wins)")
     ap.add_argument("--max-dmas", type=int, default=None, help="override Hardware.max_static_dmas")
     ap.add_argument("--min-row-bytes", type=int, default=None, help="override Hardware.min_dma_row_bytes")
     ap.add_argument("--min-bulk-kb", type=int, default=None, help="override Hardware.min_dma_bulk_bytes (KiB)")

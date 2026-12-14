@@ -156,3 +156,109 @@ def tiled(src, dst, rows):
     assert len(rep_range.warnings) == 1
     assert "--dim rows=<N>" in rep_range.warnings[0]
     assert "--dim nl.sequential_range" not in rep_range.warnings[0]
+
+
+# ---- budgets, repeated-small-transfer message, lint_dims.json (synthetic dense + MoE kernels)
+DENSE_ROWS = """
+import nki.isa as nisa
+import nki.language as nl
+def per_row_norm(x, rows):
+    t = nl.ndarray((1, 64), dtype=nl.float32)
+    for r in nl.affine_range(rows):
+        nisa.dma_copy(dst=t, src=x[r]){ann}
+"""
+
+MOE_EXPERTS = """
+import nki.isa as nisa
+import nki.language as nl
+def routed_experts(w, top_k, rows):{fn_ann}
+    t = nl.ndarray((128, 1024), dtype=nl.bfloat16)
+    for b in nl.affine_range(rows):
+        for k in nl.affine_range(top_k):
+            nisa.dma_copy(dst=t, src=w[k]){ann}
+"""
+
+
+def test_dma_lint_repeated_small_transfer_message_names_calls_not_bulk():
+    src = DENSE_ROWS.format(ann="")
+    v = [x for x in dma_lint.violations(src, "dense.py", dims={"rows": 512}) if "contiguous rows" in x]
+    assert len(v) == 1  # (512 calls also trips the per-function count limit: a separate violation)
+    assert "repeated small transfer (~512 calls x 256 B" in v[0]
+    assert "bulk transfer" not in v[0]
+    # one genuinely bulk call with short rows keeps the bulk wording
+    bulk = """
+import nki.isa as nisa
+import nki.language as nl
+def one_call(x):
+    t = nl.ndarray((128, 128), dtype=nl.float32)
+    nisa.dma_copy(dst=t, src=x)
+"""
+    from dataclasses import replace
+
+    from usmith.hw import TRN2_LNC1
+    hw = replace(TRN2_LNC1, min_dma_row_bytes=1024, min_dma_bulk_bytes=16 * 1024)
+    vb = dma_lint.violations(bulk, "bulk.py", hw=hw)
+    assert len(vb) == 1 and "bulk transfer (64 KiB)" in vb[0]
+    # a budget bounds the call count only: a bulk call with short rows still fails (HARNESS §4)
+    budgeted = bulk.replace("src=x)", "src=x)  # dma-lint: budget=1")
+    vbb = dma_lint.violations(budgeted, "bulk.py", hw=hw)
+    assert len(vbb) == 1 and "bulk transfer (64 KiB)" in vbb[0]
+
+
+def test_dma_lint_site_budget_passes_within_and_fails_above():
+    dense_ok = DENSE_ROWS.format(ann="  # dma-lint: budget=512")
+    assert dma_lint.violations(dense_ok, "dense.py", dims={"rows": 512}) == []
+    v = dma_lint.violations(dense_ok, "dense.py", dims={"rows": 1024})
+    assert len(v) == 1 and "~1024 times" in v[0] and "budget=512" in v[0]
+
+    moe = MOE_EXPERTS.format(fn_ann="", ann="  # dma-lint: budget=64")
+    assert dma_lint.violations(moe, "moe.py", dims={"rows": 8, "top_k": 8}) == []
+    assert any("budget=64" in x for x in dma_lint.violations(moe, "moe.py", dims={"rows": 16, "top_k": 8}))
+
+
+def test_dma_lint_budget_with_unresolved_bound_still_warns():
+    rep = dma_lint.analyze(MOE_EXPERTS.format(fn_ann="", ann="  # dma-lint: budget=64"), "moe.py")
+    assert rep.violations == []
+    assert any("unresolved bound `rows`" in w for w in rep.warnings)
+
+
+def test_dma_lint_function_budget_replaces_limit():
+    src = MOE_EXPERTS.format(fn_ann="  # dma-lint: budget=200", ann="")
+    assert dma_lint.violations(src, "moe.py", dims={"rows": 16, "top_k": 8}) == []  # 128 <= 200
+    v = dma_lint.violations(src, "moe.py", dims={"rows": 32, "top_k": 8})
+    assert len(v) == 1 and "~256 static DMAs (> `dma-lint: budget=200`" in v[0]
+    # the default limit is still enforced without the annotation
+    plain = MOE_EXPERTS.format(fn_ann="", ann="")
+    assert any("static DMAs" in x for x in dma_lint.violations(plain, "moe.py", dims={"rows": 32, "top_k": 8}))
+
+
+def test_lint_dims_files_nearest_wins_and_cli_overrides(tmp_path):
+    import json
+
+    import pytest
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "lint_dims.json").write_text(json.dumps({"rows": 8, "top_k": 8}))
+    eng = tmp_path / "engines" / "e" / "kernels"
+    eng.mkdir(parents=True)
+    (eng.parent / "lint_dims.json").write_text(json.dumps({"rows": 32}))
+    f = eng / "moe.py"
+    f.write_text(MOE_EXPERTS.format(fn_ann="", ann=""))
+
+    assert dma_lint.dims_from_files(f) == {"rows": 32, "top_k": 8}
+    errs, warns = dma_lint.inspect_paths([eng], check_hbm=False)
+    assert warns == [] and any("~256 static DMAs" in e for e in errs)
+    errs, warns = dma_lint.inspect_paths([eng], check_hbm=False, dims={"rows": 2})
+    assert warns == [] and errs == []
+
+    (eng.parent / "lint_dims.json").write_text(json.dumps({"rows": "32"}))
+    with pytest.raises(ValueError, match="NAME: int"):
+        dma_lint.dims_from_files(f)
+
+
+def test_lint_dims_files_stop_at_repo_root(tmp_path):
+    import json
+    (tmp_path / "lint_dims.json").write_text(json.dumps({"rows": 99}))  # outside the repository
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    (repo / "k").mkdir()
+    assert dma_lint.dims_from_files(repo / "k" / "x.py") == {}
