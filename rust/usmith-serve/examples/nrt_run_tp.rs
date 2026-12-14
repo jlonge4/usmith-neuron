@@ -18,7 +18,11 @@ unsafe impl Sync for SendPtr {}
 
 fn read_input(dir: &Path, r: usize, name: &str, size: usize) -> Result<Vec<u8>> {
     let per = dir.join(format!("rank{r}")).join(format!("{name}.bin"));
-    let p = if per.exists() { per } else { dir.join(format!("{name}.bin")) };
+    let p = if per.exists() {
+        per
+    } else {
+        dir.join(format!("{name}.bin"))
+    };
     let b = std::fs::read(&p).with_context(|| format!("reading {}", p.display()))?;
     if b.len() != size {
         bail!("{}: {} bytes, NEFF expects {size}", p.display(), b.len());
@@ -57,12 +61,22 @@ fn run(neff: &[u8], dir: &Path, out: &Path, tp: usize, start: i32) -> Result<()>
             }
         }
         let ln = LoadedNeff::load(neff, core, r, tp, &resident)?;
-        for t in ln.tensors.iter().filter(|t| t.is_input && ln.owned.contains_key(&t.name)) {
+        for t in ln
+            .tensors
+            .iter()
+            .filter(|t| t.is_input && ln.owned.contains_key(&t.name))
+        {
             ln.owned[&t.name].write(&read_input(dir, r, &t.name, t.size)?, 0)?;
         }
         if r == 0 {
             for t in &ln.tensors {
-                println!("{:6} {:32} {:>10} B {:?}", if t.is_input { "input" } else { "output" }, t.name, t.size, t.shape);
+                println!(
+                    "{:6} {:32} {:>10} B {:?}",
+                    if t.is_input { "input" } else { "output" },
+                    t.name,
+                    t.size,
+                    t.shape
+                );
             }
         }
         ranks.push(ln);
@@ -70,8 +84,18 @@ fn run(neff: &[u8], dir: &Path, out: &Path, tp: usize, start: i32) -> Result<()>
     }
     let ptrs: Vec<SendPtr> = ranks.iter().map(|r| SendPtr(r as *const LoadedNeff)).collect();
     let results: Vec<Result<()>> = std::thread::scope(|s| {
-        let hs: Vec<_> = ptrs.into_iter().map(|p| s.spawn(move || { let p = p; unsafe { &*p.0 }.execute() })).collect();
-        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| bail!("rank thread panicked"))).collect()
+        let hs: Vec<_> = ptrs
+            .into_iter()
+            .map(|p| {
+                s.spawn(move || {
+                    let p = p;
+                    unsafe { &*p.0 }.execute()
+                })
+            })
+            .collect();
+        hs.into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| bail!("rank thread panicked")))
+            .collect()
     });
     for (r, res) in results.into_iter().enumerate() {
         res.with_context(|| format!("rank {r} execute failed"))?;

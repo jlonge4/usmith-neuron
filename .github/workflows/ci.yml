@@ -45,3 +45,36 @@ jobs:
         run: .venv/bin/pytest -q tests
       - name: Campaign audit
         run: .venv/bin/usmith audit campaigns/qwen3-8b-latency --config trn2-lnc1:1 trn2-lnc1:8
+
+  rust:
+    name: Rust (fmt, clippy, test, parity)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust/usmith-serve
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/usmith-serve
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Set up Python for parity tests
+        working-directory: .
+        run: |
+          uv venv --python 3.12
+          uv pip install -e .
+      - name: Format check
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --lib --bins --tests -- -D warnings
+      - name: Unit & server tests
+        run: cargo test
+      - name: Rust-Python parity tests
+        env:
+          USMITH_PYTHON: ${{ github.workspace }}/.venv/bin/python
+        run: cargo test --test parity -- --ignored
