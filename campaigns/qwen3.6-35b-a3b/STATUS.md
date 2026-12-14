@@ -52,12 +52,11 @@ the expert weights, the token gather and the routed store (>= 4 KB rows), annota
 * nkilib `moe_cte` is LNC2-only on TRN2 (T016): do not use it at LNC1.
 * T003 prefill buckets 1024/2048/3072.
 
-## Known failures (pre-existing, unchanged by T010)
+## Known failures
 
-* `test_validate_gdn.py::test_mixed_chunk_continues_warm_state[1024-1]`: rec 5.32e-3 vs a 5e-3 bound
-  (device measured 5.4e-3, gdn_cte floor): bound needs a stated reason to move.
-* `test_validate_gdn.py::test_mixed_kernel_does_not_change_its_inputs`: `rec_state_c` is written in
-  place; the engine must treat it as consumed, or the kernel must copy it.
+None in `test_validate_gdn.py` (12 pass, 2026-12-14). The chunk state bound follows scan length:
+gdn_cte alone (golden's exact inputs) 3.27e-3 @128 / 4.03e-3 @1024; the engine adds ~1.2e-3 at any
+length (`test_chunk_state_error_over_gdn_cte_floor`). The chunk rec state is in/out (gdn_cte contract).
 
 ## Next
 

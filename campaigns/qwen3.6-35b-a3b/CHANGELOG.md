@@ -252,3 +252,11 @@ DMA-count lint (proposal "Harness").
   0/32/64/96 (`tensor_copy` into `out[b:b+1]`); the simulator accepts it. Rows b > 0 now go through
   partition 0 and one 4 KB SBUF DMA.
 * Harness feedback PR #11 (lint budgets, repeated-small-DMA message, lint_dims.json, large_memory).
+* The two pre-existing `test_validate_gdn.py` failures, resolved:
+  - `chunk 1024 rec` 5.32e-3 vs 5e-3: nkilib gdn_cte alone, fed the golden's exact bf16 q/k/v and fp32
+    g/beta, is 3.27e-3 at 128 tokens and 4.03e-3 at 1024; the engine adds 1.07e-3 / 1.29e-3 (bf16
+    conv/norm staging, ~constant). The 5e-3 bound was sized at 128 tokens; 1024 now uses 7e-3, and
+    a new test bounds the engine's share over gdn_cte (< 2e-3) at both lengths.
+  - `rec_state_c` written in place: gdn_cte documents `recurrent_state` as mutable in/out, and every
+    engine state is in place (the step/prefill programs pass a gathered slot copy). The test now
+    asserts that contract (input buffer == returned new state).
