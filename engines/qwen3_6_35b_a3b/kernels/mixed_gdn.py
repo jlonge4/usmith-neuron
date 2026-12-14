@@ -52,7 +52,7 @@ def _conv_decode_rows(qkv, conv_state, conv_w, bsz: int, cc: int, conv_new, tag:
 
 
 def _gdn_tkg(*args):
-    from nkilib.experimental.gdn import gdn_tkg
+    from engines.qwen3_6_35b_a3b.kernels.gdn_tkg import gdn_tkg  # vendored: silu hoisted
     with private_shared_hbm():
         return gdn_tkg(*args)
 
