@@ -195,3 +195,9 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - 1-layer DeltaNet+MoE prefill build us, C=1024: 4874.0 -> 349092.0 (+7062.3%)
 - predicted: 3.6 ms vs floor 0.73 ms (4.93x the floor); basis: 320 blocks x (16 transposes + 16 PSUM copies + 512 KB gather DMA) replaced by 320 x (1 fp32 matmul + 16 adds + 1 nc_n_gather)
 - lesson: nc_n_gather is ~1 ms for 2048 bf16 indices per partition (~0.5 us per index): not a substitute for PE transposes; measure a GpSimd op alone before building on it
+
+## T030 [kernel] moe_prefill: per-block x^T by one indirect DMA transpose (swdge) instead of row gather + 16 PE transposes + PSUM copies; gate-up weights loaded in matching h = j*128 + p order (strided, no re-export) -- **kept**
+- when: 2026-12-14T15:31:12+00:00, commit `0169871`
+- 1-layer DeltaNet+MoE prefill build us, C=1024: 4872.0 -> 4646.0 (-4.6%)
+- predicted: 4.3 ms vs floor 0.73 ms (5.89x the floor); basis: 320 blocks x 74 PE instructions (~0.12 us each), 34 of them transposes; microbench: DMA gather-transpose 3.6 us/block = plain gather 3.5
+- lesson: ablations (no expert DMA 4.72, no expert compute 4.37) showed DMA and PE balanced; Sync-only or Sync/Scalar hwdge weights did not help (4.86, 5.07)
