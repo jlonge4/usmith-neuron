@@ -29,6 +29,12 @@ import nki.language as nl
 P = 128
 
 
+def _hw_queue(n: int):
+    """Expert-weight loads on hardware DGE, alternating the Sync and Scalar queues: with the default
+    (software DGE on GpSimd) every load of a B = 8 step shared one queue at ~140 GB/s (profile, 2026-12-14)."""
+    return {"dge_mode": nisa.dge_mode.hwdge, "engine": nisa.engine.sync if n % 2 == 0 else nisa.engine.scalar}
+
+
 def moe_decode_preload(xn, w_sgu, w_sd, w_sgate, tag: str = "md"):
     """Every load that does not depend on routing: shared-expert weights, x^T in h = p * J + j order,
     x as one row and the shared-gate row. Issue before the router so they overlap it."""
@@ -109,7 +115,8 @@ def moe_decode_experts(xn, idx, aff_k, w_gu, w_d, w_sgu, w_sd, w_sgate, tag: str
             for q in range(KQ):
                 e_sb = ids[0:1, b * K + q0 + q:b * K + q0 + q + 1]
                 nisa.dma_copy(dst=wgu[0:P, q * J * G:(q + 1) * J * G],  # dma-lint: allowed
-                              src=w_gu.ap(pattern=[[J * G, P], [1, J * G]], offset=0, scalar_offset=e_sb))
+                              src=w_gu.ap(pattern=[[J * G, P], [1, J * G]], offset=0, scalar_offset=e_sb),
+                              **_hw_queue(q))
             # down weights two experts to a tile, stacked on partitions [0, I) and [I, 2I)
             wds = []
             for pr in range(KQ // 2):
@@ -117,7 +124,8 @@ def moe_decode_experts(xn, idx, aff_k, w_gu, w_d, w_sgu, w_sd, w_sgate, tag: str
                 for s2 in range(2):
                     e_sb = ids[0:1, b * K + q0 + 2 * pr + s2:b * K + q0 + 2 * pr + s2 + 1]
                     nisa.dma_copy(dst=wd[s2 * I:(s2 + 1) * I, 0:H],  # dma-lint: allowed
-                                  src=w_d.ap(pattern=[[H, I], [1, H]], offset=0, scalar_offset=e_sb))
+                                  src=w_d.ap(pattern=[[H, I], [1, H]], offset=0, scalar_offset=e_sb),
+                                  **_hw_queue(s2 + 1))
                 wds.append(wd)
             gu = nl.ndarray((1, KQ * G), dtype=nl.float32, buffer=nl.psum)
             for j in range(J):
