@@ -26,7 +26,10 @@ import nki.collectives as ncc
 import nki.isa as nisa
 import nki.language as nl
 
-from engines.qwen3_6_35b_a3b.kernels.mixed_attention import attention_decode_body
+from engines.qwen3_6_35b_a3b.kernels.mixed_attention import (
+    attention_decode_body,
+    attention_decode_tkg_body,
+)
 from engines.qwen3_6_35b_a3b.kernels.mixed_gdn import gdn_decode_body
 from usmith.kernels.nki_utils import private_shared_hbm
 from usmith.kernels.nki_utils import sbuf_name_scope as _sbuf_name_scope
@@ -37,6 +40,9 @@ NO_SCOPE = os.environ.get("USMITH_Q36_NO_SCOPE") == "1"  # diagnostic: no nkilib
 # Device 2026-12-14, real shapes B=1: DeltaNet+MoE layer 249 us (gather) vs 323 us (tkg); test_step.py
 # passes the same checks with both in the 8-rank simulator and on device.
 MOE_IMPL = os.environ.get("USMITH_Q36_MOE", "gather")
+# Decode attention: "tkg" (one nkilib attention_tkg call for all rows over the paged caches; the default) or
+# "cte" (one page gather + attention_cte per row, the 2026-12-14 baseline).
+ATTN_IMPL = os.environ.get("USMITH_Q36_ATTN", "tkg")
 
 
 def sbuf_name_scope(prefix):
@@ -233,9 +239,10 @@ def attn_layer(i, h, B, group, cos, sin, slots, prior_idx, prior_len, prior_max,
     y = nl.ndarray((B, HQ * HD), dtype=nl.bfloat16, buffer=nl.hbm, name=f"{s}_y")
     if len(k_cache.shape) == 3:  # the engine's KV cache is [rows, 1 head, HD]; the bodies take [rows, HD]
         k_cache, v_cache = k_cache.reshape((k_cache.shape[0], HD)), v_cache.reshape((v_cache.shape[0], HD))
+    body = attention_decode_tkg_body if ATTN_IMPL == "tkg" else attention_decode_body
     with private_shared_hbm():
-        attention_decode_body(qg, k, v, slots, prior_idx, prior_len, q_norm, k_norm, cos, sin,
-                              k_cache, v_cache, y, B, HQ, HD, prior_max, t)
+        body(qg, k, v, slots, prior_idx, prior_len, q_norm, k_norm, cos, sin, k_cache, v_cache, y, B, HQ, HD,
+             prior_max, t)
     o = gemv(y, w_o, f"{s}_o", B, to_sbuf=True)
     return all_reduce_residual(o, h, group, f"{s}_mix", B, True)
 

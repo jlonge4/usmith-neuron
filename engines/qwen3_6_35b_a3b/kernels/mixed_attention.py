@@ -15,9 +15,15 @@ caller owns and gating there is correct; doing that inline in this kernel is
 also correct only when the staging buffers are returned, which is why the
 epilogue is a separate child. See TACTICS T006.
 
+The decode step (``step.py``) uses ``attention_decode_tkg_body`` instead: one nkilib ``attention_tkg``
+call for all decode rows, reading the paged caches through a block table (no per-row gather).
+
 Real TP8 per-rank shapes: Hq=2, one replicated KV head, d=256, rotary 64.
 """
 from __future__ import annotations
+
+import contextlib
+import functools
 
 import nki
 import nki.isa as nisa
@@ -138,6 +144,119 @@ def attention_decode_body(qgate_d, k_d, v_d, slots_d, prior_idx_d, prior_len_d, 
                     kr, vr, prior_len_d[r:r + 1], scale, 1)
         _epilogue(o_r, gate_d[r:r + 1, 0:hq * d], y_d[r:r + 1, 0:hq * d],
                   stage_r, flat_r, tile_r, gtile_r, 1, hq, d)
+    return y_d
+
+
+@contextlib.contextmanager
+def _op_name_scope(prefix: str):
+    """Prefix every explicit ``name=`` given to an nki.isa op or ``nl.ndarray`` while tracing one library call.
+
+    attention_tkg names some ops with fixed strings (``rope_pos_ids_load``), so a second call in one
+    program (the step has 10 attention layers) fails with "duplicate op name". ``sbuf_name_scope`` only
+    covers names that go through the SbufManager."""
+    patched = []
+    for mod, names in ((nisa, [n for n in dir(nisa) if not n.startswith("_")]), (nl, ["ndarray"])):
+        for n in names:
+            f = getattr(mod, n)
+            if not callable(f) or isinstance(f, type) or getattr(f, "_q36_scoped", False):
+                continue
+
+            def wrap(f):
+                @functools.wraps(f)
+                def g(*a, **k):
+                    if isinstance(k.get("name"), str) and k["name"]:
+                        k["name"] = prefix + k["name"]
+                    return f(*a, **k)
+                g._q36_scoped = True
+                return g
+            patched.append((mod, n, f))
+            setattr(mod, n, wrap(f))
+    try:
+        yield
+    finally:
+        for mod, n, f in patched:
+            setattr(mod, n, f)
+
+
+def _d_tiles(x2, rows: int, d: int, scale: float, tag: str):
+    """x2 [rows, d] (HBM) -> SBUF [128, (d / 128) * rows] with out[p, i * rows + r] = x2[r, i * 128 + p] * scale:
+    the d-tiled transposed layout attention_tkg reads for q and k_active when d > 128 (qk_in_sb)."""
+    nt = d // 128
+    xs = nl.ndarray((rows, d), dtype=x2.dtype, buffer=nl.sbuf, name=f"{tag}_ld")
+    nisa.dma_copy(dst=xs, src=x2)
+    out = nl.ndarray((128, nt * rows), dtype=x2.dtype, buffer=nl.sbuf, name=f"{tag}_dt")
+    for i in range(nt):
+        tp = nl.ndarray((128, rows), dtype=x2.dtype, buffer=nl.psum, name=f"{tag}_tp{i}")
+        nisa.nc_transpose(dst=tp, data=xs[0:rows, i * 128:(i + 1) * 128])
+        nisa.activation(out[0:128, i * rows:(i + 1) * rows], op=nl.copy, data=tp, scale=scale)
+    return out
+
+
+def _block_table(prior_idx, bsz: int, prior_max: int, tag: str):
+    """[bsz, prior_max / PAGE] int32 page ids (private HBM) from the engine's page-aligned prior rows: the
+    page of every PAGE-th row. Pages past a row's length are the scratch page; the mask hides them."""
+    np_ = prior_max // PAGE
+    t = nl.ndarray((bsz, np_), dtype=nl.int32, buffer=nl.sbuf, name=f"{tag}_bt")
+    nisa.dma_copy(dst=t, src=prior_idx.ap(pattern=[[prior_max, bsz], [PAGE, np_]], offset=0))  # dma-lint: allowed (bsz * 128 ids, once per layer)
+    nisa.tensor_scalar(t, t, op0=nl.right_shift, operand0=PAGE.bit_length() - 1)
+    out = nl.ndarray((bsz, np_), dtype=nl.int32, buffer=nl.hbm, name=f"{tag}_bth")
+    nisa.dma_copy(dst=out, src=t)
+    return out
+
+
+def attention_decode_tkg_body(qgate_d, k_d, v_d, slots_d, prior_idx_d, prior_len_d, q_w, k_w, cos_d, sin_d,
+                              k_cache_d, v_cache_d, y_d, bsz: int, hq: int, d: int, prior_max: int, tag: str):
+    """Same contract as ``attention_decode_body``, with one nkilib ``attention_tkg`` call for all rows.
+
+    attention_tkg reads the paged caches through a [bsz, prior_max / PAGE] block table (page size 32), masks
+    prior slot j of row b unless j < prior_len[b] (mask built in-kernel from the position ids) and appends
+    the row's own new K/V as the one active token. q (scaled by d^-0.5) and k enter in SBUF in the d-tiled
+    layout; the output is [bsz, hq, d, 1] in HBM, i.e. [bsz, hq * d] token-major, gated in one SBUF tile."""
+    from nkilib.core.attention.attention_tkg import attention_tkg
+    from nkilib.core.attention.attention_tkg_utils import AttnTKGConfig
+    from nkilib.core.utils.allocator import create_auto_alloc_manager
+
+    dt = qgate_d.dtype
+    assert prior_max % 128 == 0 and k_cache_d.shape[0] % PAGE == 0 and bsz * hq <= 128 and d % 128 == 0
+    q_d, kq_d, gate_d = _qk(qgate_d, k_d, q_w, k_w, cos_d, sin_d, 1e-6, tag)
+    _kv(kq_d, v_d, slots_d, k_cache_d, v_cache_d)
+
+    qs = _d_tiles(q_d.reshape((bsz * hq, d)), bsz * hq, d, d ** -0.5, f"{tag}_q")
+    ks = _d_tiles(kq_d, bsz, d, 1.0, f"{tag}_k")
+    bt = _block_table(prior_idx_d, bsz, prior_max, tag)
+
+    pl = nl.ndarray((bsz, 1), dtype=nl.int32, buffer=nl.sbuf, name=f"{tag}_pl")
+    nisa.dma_copy(dst=pl, src=prior_len_d.reshape((bsz, 1)))
+    pf = nl.ndarray((bsz, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_pf")
+    nisa.tensor_copy(dst=pf, src=pl)
+    pos = nl.ndarray((bsz, 1), dtype=nl.float32, buffer=nl.hbm, name=f"{tag}_pos")
+    nisa.dma_copy(dst=pos, src=pf)
+    ones = nl.ndarray((1, bsz * hq), dtype=nl.uint8, buffer=nl.sbuf, name=f"{tag}_m1")
+    nisa.memset(ones, value=1)
+    mask = nl.ndarray((1, bsz, hq, 1), dtype=nl.uint8, buffer=nl.hbm, name=f"{tag}_am")
+    nisa.dma_copy(dst=mask.reshape((1, bsz * hq)), src=ones)
+
+    out = nl.ndarray((bsz, hq, d, 1), dtype=dt, buffer=nl.hbm, name=f"{tag}_ao")
+    cfg = AttnTKGConfig(bs=bsz, q_head=hq, s_active=1, curr_sprior=prior_max, full_sprior=prior_max, d_head=d,
+                        block_len=PAGE, tp_k_prior=True, strided_mm1=False, use_pos_id=True, fuse_rope=False,
+                        qk_in_sb=True, k_out_in_sb=False, out_in_sb=False)
+    sbm = create_auto_alloc_manager()
+    sbm.set_name_prefix(f"{tag}_tkg_")
+    kc = k_cache_d.reshape((k_cache_d.shape[0] // PAGE, PAGE, d))
+    vc = v_cache_d.reshape((v_cache_d.shape[0] // PAGE, PAGE, d))
+    sbm.open_scope()
+    with private_shared_hbm(), _op_name_scope(f"{tag}_tkg_"):
+        attention_tkg(q=qs, k_active=ks, v_active=v_d.reshape((bsz, 1, 1, d)), k_prior=kc, v_prior=vc, mask=mask,
+                      out=out, cfg=cfg, sbm=sbm, rope_pos_ids=pos, active_blocks_table=bt)
+    sbm.close_scope()
+
+    a = nl.ndarray((bsz, hq * d), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_ea")
+    g = nl.ndarray((bsz, hq * d), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_eg")
+    nisa.dma_copy(dst=a, src=out.reshape((bsz, hq * d)))
+    nisa.dma_copy(dst=g, src=gate_d)
+    nisa.activation(g, op=nl.sigmoid, data=g)
+    nisa.tensor_tensor(a, a, g, nl.multiply)
+    nisa.dma_copy(dst=y_d[0:bsz, 0:hq * d], src=a)
     return y_d
 
 
