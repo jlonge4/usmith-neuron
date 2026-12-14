@@ -20,25 +20,25 @@ every MoE path: run it on the device host. Run simulator tests one at a time (me
 Decode B=1 3.25 ms, B=8 9.40 ms; prefill C=1024 29.26 ms; mixed B=8 + C=1024 38.66 ms.
 MoE weights per layer per rank: ~197 MB (0.63 ms at 311 GB/s) for any chunk >= ~128 tokens.
 
-## Device numbers (2026-12-14, `qwen36-moe` aa0dbe3, 40-layer NEFFs, prior 4096, nrt_time_tp median)
+## Device numbers (2026-12-14, `qwen36-moe` 5e6e562, 40-layer NEFFs, prior 4096, nrt_time_tp median)
 
 | program | morning (5648333 / 9545f88) | now | floor |
 |---|---|---|---|
-| decode:1 | 13.3 ms | 9.60 ms | 3.25 |
-| decode:8 | 57.9 ms | 30.0 ms | 9.40 |
-| prefill:1024 | 237 ms | 167 ms | 29.26 |
-| mixed:8 (C=1024) | 286-370 ms | 190 ms | 38.66 |
+| decode:1 | 13.3 ms | 9.39 ms | 3.25 |
+| decode:8 | 57.9 ms | 28.8 ms | 9.40 |
+| prefill:1024 | 237 ms | 154 ms | 29.26 |
+| mixed:8 (C=1024) | 286-370 ms | 175 ms | 38.66 |
 
-1-layer B=8 builds (7e9bc2b): DeltaNet+MoE 1341 us, attention+MoE ~1.9 ms (B=1: 1028 / 1114 us).
-Where the gap is (T023-T028): decode is dependent small DMAs and per-row loops (latency, not bytes);
-prefill MoE is 320 static blocks at ~25% fill with 16 PE transposes per block (~0.45 us each).
+Where the gap is (T023-T031): decode is dependent small DMAs and per-row loops (latency, not bytes);
+prefill MoE is 320 static blocks at ~25% fill; GpSimd (software DGE) is near saturated there.
+nrt_time_tp zero-fills inputs (all tokens to the same experts): serve-test every MoE change (T031).
 
-## End to end (2026-12-14, `qwen36-moe` aa0dbe3, Rust engine over libnrt, TP8 LNC1 trn2.3xlarge)
+## End to end (2026-12-14, `qwen36-moe` 5e6e562, Rust engine over libnrt, TP8 LNC1 trn2.3xlarge)
 
-ISL 1024 / OSL 512, 120 s, programs decode:1/8, prefill:1024, mixed:8 (`bench/*_r2.jsonl`, T028):
-c=1 104.3 tok/s per user p50, TTFT p50 0.176 s; c=8 31.2 tok/s per user p50, TTFT p50 0.40 / p90
-0.79 s, 244 tok/s total. Host time per decode step 3.8 us. Coherence: 7/8 prompts identical seq vs
-concurrent; "The capital of France is" diverges under c=8 (open). No HF accuracy gate, no baseline.
+ISL 1024 / OSL 512, 120 s (`bench/*_r3.jsonl`, T032; results table in the engine README):
+c=1 106.8 tok/s per user p50, TTFT p50 0.176 s; c=4 33.8, TTFT p50 0.39 s; c=8 32.4, TTFT p50 0.39 /
+p90 0.78 s, 253 tok/s total. Host 4.3 us per decode step, 8.5 ms per prefill/mixed step. Coherence:
+8/8 prompts identical seq vs concurrent. No HF accuracy gate, no baseline.
 
 ## Kernels (engines/qwen3_6_35b_a3b/kernels)
 
@@ -79,9 +79,9 @@ length (`test_chunk_state_error_over_gdn_cte_floor`). The chunk rec state is in/
 
 ## Next
 
-1. MoE prefill: x^T once per chunk (128 PE transposes, not 5120) + per-block column gather on GpSimd.
+1. MoE prefill: fewer empty blocks (320 static at ~25% fill) and less software-DGE work on GpSimd.
 2. Decode: keep activations/state in SBUF across a layer (vendored nkilib kernels, Apache header kept).
-3. The c=8 divergence on "The capital of France is": greedy tokens vs HF on CPU, per-row checks.
+3. A 4-row decode bucket (c=4 runs decode:8 today) or a cheaper decode:8.
 4. Decode attention: one attention call for all B rows (nkilib attention_tkg block-KV; d=256 check).
 5. Accuracy gates vs HF; a tuned vllm-neuron baseline for this model; prefill:2048/3072 builds.
 

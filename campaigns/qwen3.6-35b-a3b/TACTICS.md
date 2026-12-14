@@ -201,3 +201,17 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - 1-layer DeltaNet+MoE prefill build us, C=1024: 4872.0 -> 4646.0 (-4.6%)
 - predicted: 4.3 ms vs floor 0.73 ms (5.89x the floor); basis: 320 blocks x 74 PE instructions (~0.12 us each), 34 of them transposes; microbench: DMA gather-transpose 3.6 us/block = plain gather 3.5
 - lesson: ablations (no expert DMA 4.72, no expert compute 4.37) showed DMA and PE balanced; Sync-only or Sync/Scalar hwdge weights did not help (4.86, 5.07)
+
+## T031 [kernel] moe_prefill: pad slots gather token row T-1 (clamped index, no oob skip) for the x^T indirect DMA transpose -- **kept**
+- when: 2026-12-14T16:37:50+00:00, commit `5e6e562`
+- prefill:1024 NEFF ms (nrt_time_tp): 149.0 -> 153.9 (+3.3%)
+- correctness only (no step-time change): 0169871 hung on device in serving (execution timeout after all-reduce 7, GpSimd stalled) when a block was only partly padded; nrt_time_tp zero inputs route all tokens to the same 8 experts so blocks were all full or all empty and it passed
+- lesson: test kernels with oob skip on realistic routing (partly filled blocks), not zero-filled inputs; a DMA transpose with some rows skipped can hang
+- evidence: `campaigns/qwen3.6-35b-a3b/bench/tp8_c1_isl1024_osl512_r3.jsonl`
+
+## T032 [serving] serving at 5e6e562: c=1/4/8 benches, ISL 1024 OSL 512, decode:1/8 + prefill:1024 + mixed:8 NEFFs -- **kept**
+- when: 2026-12-14T16:37:50+00:00, commit `5e6e562`
+- c=8 output tok/s per user p50: 31.2 -> 32.4 (+3.8%)
+- predicted: 28.8 ms vs floor 9.4 ms (3.06x the floor); basis: c=8 per-token time is the decode:8 NEFF (28.8 ms) plus mixed steps for joins; decode:8 floor 9.40 ms
+- lesson: c=1 106.8 tok/s (was 104.3), c=4 33.8 (runs the 8-row NEFF), c=8 32.4 (was 31.2), 253 tok/s total; 8/8 coherence prompts identical seq vs concurrent
+- evidence: `campaigns/qwen3.6-35b-a3b/bench/tp8_c1_isl1024_osl512_r3.jsonl`, `campaigns/qwen3.6-35b-a3b/bench/tp8_c4_isl1024_osl512_r3.jsonl`, `campaigns/qwen3.6-35b-a3b/bench/tp8_c8_isl1024_osl512_r3.jsonl`
