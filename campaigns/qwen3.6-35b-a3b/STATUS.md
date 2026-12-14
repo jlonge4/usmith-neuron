@@ -20,16 +20,26 @@ every MoE path: run it on the device host. Run simulator tests one at a time (me
 Decode B=1 3.25 ms, B=8 9.40 ms; prefill C=1024 29.26 ms; mixed B=8 + C=1024 38.66 ms.
 MoE weights per layer per rank: ~197 MB (0.63 ms at 311 GB/s) for any chunk >= ~128 tokens.
 
-## Device numbers (2026-12-12, `qwen36-validate`, real per-rank shapes, B=1, median of 100)
+## Device numbers (2026-12-14, `qwen36-moe` 69eb973, real per-rank shapes, B=1, median of 100)
 
-g 1213 us, gg 1619, a 1203, aa 1630: DeltaNet+MoE 406 us/layer, attention+MoE 427, fixed ~800.
-Projects to ~17.3 ms per 40-layer step vs a 3.25 ms floor. MoE (moe_tkg) ~137 us/layer of it.
+| build | tkg | gather (default) |
+|---|---|---|
+| g / gg | 1216 / 1539 us | 1086 / 1334 us |
+| a / aa | 1198 / 1625 us | 1125 / 1511 us |
+
+Per layer with gather: DeltaNet+MoE 249 us (406 on 2026-12-12; T020 gave ~83, gather ~74),
+attention+MoE 386 us, fixed ~840 us. Projects to ~12.2 ms per 40-layer step vs a 3.25 ms floor.
+
+Device test runs (2026-12-14, tests run unchanged with simulate swapped for compile + NeuronCore run):
+test_moe_decode + test_moe_prefill 10/10, test_prefill + test_mixed_step 4/4, test_validate_gdn 10/10
+of those finished (the rollout was stopped: one process launch per step; it passes in the simulator;
+the in-place test cannot pass with copied inputs). test_step: g and ga h 8.3e-3 / 9.1e-3 pass.
 
 ## Kernels (engines/qwen3_6_35b_a3b/kernels)
 
 | kernel | state |
 |---|---|
-| `step.py` decode step (embed, layers, vocab-split head) | device-validated (T011); MoE path `USMITH_Q36_MOE=tkg` (default) or `gather` |
+| `step.py` decode step (embed, layers, vocab-split head) | device-validated (T011, T022); MoE path `USMITH_Q36_MOE=gather` (default) or `tkg` |
 | `mixed_gdn.py` DeltaNet decode + chunk | device-validated (T009); chunk takes `chunk_len` (T010); decode re-layout ~10 DMAs at any B (T020, was 60 at B=1, ~480 at B=8) |
 | `mixed_attention.py` attention decode + chunk | simulator + device (attention-only ~1e-2, open) |
 | `moe_prefill.py` router + metadata + blockwise experts (T016) | simulator: T=1024/E=256 rel L2 0.29%; compile 37 s / 603 MB |
@@ -55,19 +65,21 @@ the expert weights, the token gather and the routed store (>= 4 KB rows), annota
 
 ## Known failures
 
-None in `test_validate_gdn.py` (12 pass, 2026-12-14). The chunk state bound follows scan length:
+Device only, both MoE paths: test_step's exact bf16 conv-state check differs by one bf16 step in a few
+entries (0.01770 vs 0.01758; the device conv rounds differently, rel ~3e-4), and attention-only h is
+1.00e-2 (gather) / 1.13e-2 (tkg) against 1e-2 (open since 2026-12-12). None in `test_validate_gdn.py`
+in the simulator (12 pass, 2026-12-14). The chunk state bound follows scan length:
 gdn_cte alone (golden's exact inputs) 3.27e-3 @128 / 4.03e-3 @1024; the engine adds ~1.2e-3 at any
 length (`test_chunk_state_error_over_gdn_cte_floor`). The chunk rec state is in/out (gdn_cte contract).
 
 ## Next
 
-1. Device host: `USMITH_Q36_MOE=gather pytest engines/qwen3_6_35b_a3b/tests/test_step.py`, then time
-   g/gg vs 1213/1619 us (target MoE ~137 -> ~30 us/layer). Make `gather` the default if it holds.
-2. Device: time `moe_decode` and `moe_prefill_kernel` at T = 1, 8, 16, 32, 64, 1024; set the
+1. Device: time `moe_decode` and `moe_prefill_kernel` at T = 1, 8, 16, 32, 64, 1024; set the
    decode/blockwise crossover from data; log achieved GB/s vs 311 in each MoE tactic.
-3. Device: `prefill.py` N/2N layer builds -> per-layer time, TTFT vs vllm-neuron PR #68 (228.9 ms).
-4. Device: re-time g/gg after T020 (DeltaNet decode re-layout DMAs 60 -> 10 per layer at B=1).
-5. Device: mixed step N/2N timing vs the 38.66 ms floor (B=8 + C=1024).
+2. Device: `prefill.py` N/2N layer builds -> per-layer time, TTFT vs vllm-neuron PR #68 (228.9 ms).
+3. Device: mixed step N/2N timing vs the 38.66 ms floor (B=8 + C=1024).
+4. Decide the conv-state device check (exact bf16 vs a relative bound) and the attention-only bound.
+5. 40-layer build, checkpoint export, Rust engine, accuracy gates, c=1 bench.
 
 ## Questions for the human
 

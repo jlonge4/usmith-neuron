@@ -142,3 +142,11 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - weight reads per mixed step vs separate decode + prefill programs (MoE + dense): 2.0 -> 1.0 (-50.0%)
 - predicted: 55.0 ms vs floor 38.66 ms (1.42x the floor); basis: B=8 + C=1024, 40 layers per rank: T019's 52 ms prefill + decode rows' mixer work (gdn_tkg / attention decode ~0.05 ms/layer = 2 ms) + one extra 128-row MoE/GEMM tile (~1 ms); decode MoE and dense weights cost no extra bytes
 - evidence: `engines/qwen3_6_35b_a3b/tests/test_mixed_step.py`, `campaigns/qwen3.6-35b-a3b/compile/mixed_g.json`, `campaigns/qwen3.6-35b-a3b/compile/mixed_a.json`, `campaigns/qwen3.6-35b-a3b/compile/mixed_ga.json`
+
+## T022 [kernel] decode step MoE: moe_decode (gather, one 4 KB-row DMA per expert, shared expert in the same PSUM) as the default over nkilib moe_tkg; device validation of qwen36-moe -- **kept**
+- when: 2026-12-14T12:36:23+00:00, commit `69eb973`
+- real-shape gg step ms (2 DeltaNet+MoE layers), B=1 context 2048; g 1.216->1.086, a 1.198->1.125, aa 1.625->1.511: 1.5387 -> 1.3344 (-13.3%)
+- entitlement: gg floor ~0.56 ms (head ~0.41 + 2 x ~0.075 per layer); 40-layer floor 3.2476 ms
+- predicted: 1.325 ms vs floor 0.56 ms (2.37x the floor); basis: STATUS target before measuring: MoE ~137 -> ~30 us per layer (moe_tkg's 256 one-column matmuls with a weight load each replaced by 8 + 1 expert rows streamed as the moving operand), so gg 1.539 - 2 x 0.107
+- lesson: Measured 1.334 vs predicted 1.325: MoE saved ~102 us per layer, close to the prediction. DeltaNet+MoE layer 323 -> 249 us, attention+MoE 427 -> 386; T020 alone took the DeltaNet layer 406 -> 323. Same device accuracy as tkg (g h 8.3e-3, ga 9.1e-3). Device-only test gaps: exact bf16 conv-state check off by one bf16 step; attention-only h 1.00e-2 vs bound 1e-2
+- evidence: `engines/qwen3_6_35b_a3b/tests/test_step.py`, `engines/qwen3_6_35b_a3b/tests/test_moe_decode.py`

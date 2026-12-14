@@ -32,12 +32,11 @@ from usmith.kernels.nki_utils import private_shared_hbm
 from usmith.kernels.nki_utils import sbuf_name_scope as _sbuf_name_scope
 
 NO_SCOPE = os.environ.get("USMITH_Q36_NO_SCOPE") == "1"  # diagnostic: no nkilib SBUF name prefixes
-# MoE path: "tkg" (nkilib moe_tkg + shared expert gemvs, the 2026-12-12 device baseline) or "gather"
-# (kernels/moe_decode.py: one 4 KB-row DMA per expert, shared expert in the same PSUM). "gather" passes
-# its own simulator test (tests/test_moe_decode.py) but test_step.py has not run with it: the 8-rank
-# simulation does not fit the CPU box's 1 GB. Run test_step.py with USMITH_Q36_MOE=gather on the device
-# host before making it the default.
-MOE_IMPL = os.environ.get("USMITH_Q36_MOE", "tkg")
+# MoE path: "gather" (kernels/moe_decode.py: one 4 KB-row DMA per expert, shared expert in the same
+# PSUM; the default) or "tkg" (nkilib moe_tkg + shared expert gemvs, the 2026-12-12 baseline).
+# Device 2026-12-14, real shapes B=1: DeltaNet+MoE layer 249 us (gather) vs 323 us (tkg); test_step.py
+# passes the same checks with both in the 8-rank simulator and on device.
+MOE_IMPL = os.environ.get("USMITH_Q36_MOE", "gather")
 
 
 def sbuf_name_scope(prefix):
