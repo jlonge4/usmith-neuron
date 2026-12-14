@@ -260,3 +260,8 @@ DMA-count lint (proposal "Harness").
   - `rec_state_c` written in place: gdn_cte documents `recurrent_state` as mutable in/out, and every
     engine state is in place (the step/prefill programs pass a gathered slot copy). The test now
     asserts that contract (input buffer == returned new state).
+* T020 DeltaNet decode per-head DMA collapse (issue #6 decode proposal 2): z/b/a passed to gdn_tkg as
+  HBM views (their [B, Hv*D] layout already is [B*Hv, D]); q/k/v split + GQA expand = one SBUF load,
+  free-axis copies, three stores; y = one load + one store. Per layer ~60 -> ~10 DMAs at B=1, ~480 ->
+  ~10 at B=8. test_validate_gdn 12 pass incl. the 256-step B=8 rollout (rec growth 1.13x, max 3.73e-3).
+  Compiles: gdn_tkg, gdn_mixed, step g B=1 / B=8 (292 KB, was 316 KB).

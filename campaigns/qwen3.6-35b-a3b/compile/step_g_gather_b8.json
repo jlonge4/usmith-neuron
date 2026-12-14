@@ -1,9 +1,9 @@
 {
   "kernel": "step_g_gather_b8",
   "result": "ImportError: nki.runtime is not available on this platform. The Neuron Runtime (libnrt) is only shipped for amd64 Linux. Compile NKI ",
-  "wall_s": 10.98,
-  "peak_rss_mb": 174.1,
-  "peak_rss_children_mb": 248.5,
-  "neff_bytes": 315650,
+  "wall_s": 7.26,
+  "peak_rss_mb": 175.2,
+  "peak_rss_children_mb": 249.8,
+  "neff_bytes": 292135,
   "sbuf": "not reported by nki.execute's minimal pipeline (0)"
 }

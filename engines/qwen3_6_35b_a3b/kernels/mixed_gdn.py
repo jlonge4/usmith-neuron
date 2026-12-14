@@ -32,21 +32,24 @@ def _gdn_tkg(*args):
 
 
 def _split_and_expand(conv_out, bsz, hk, hv, dk, dv, rep, tag):
-    """conv_out [B, C] -> raw q/k GQA-expanded [B*Hv, Dk], v [B*Hv, Dv]."""
+    """conv_out [B, C] -> raw q/k GQA-expanded [B*Hv, Dk], v [B*Hv, Dv].
+
+    One load of conv_out to SBUF (rows on partitions), the head repeat as free-axis copies, then one
+    store each: 4 DMAs for any B and head count (was 6 per row per head, issue #6 decode proposal 2).
+    Row b's heads are contiguous, so [B, Hv * D] is [B * Hv, D] in HBM."""
+    cc = 2 * hk * dk + hv * dv
+    src = nl.ndarray((bsz, cc), dtype=conv_out.dtype, buffer=nl.sbuf, name=f"{tag}_cv")
+    nisa.dma_copy(dst=src, src=conv_out.reshape((bsz, cc)))
     q = nl.ndarray((bsz * hv, dk), dtype=conv_out.dtype, buffer=nl.hbm, name=f"{tag}_q")
     k = nl.ndarray((bsz * hv, dk), dtype=conv_out.dtype, buffer=nl.hbm, name=f"{tag}_k")
     v = nl.ndarray((bsz * hv, dv), dtype=conv_out.dtype, buffer=nl.hbm, name=f"{tag}_v")
-    for i in nl.affine_range(bsz):
-        for h in nl.affine_range(hv):
+    for name, base, dst in (("q", 0, q), ("k", hk * dk, k)):
+        e = nl.ndarray((bsz, hv * dk), dtype=conv_out.dtype, buffer=nl.sbuf, name=f"{tag}_{name}x")
+        for h in range(hv):
             kh = h // rep
-            row = nl.ndarray((1, dk), dtype=conv_out.dtype, buffer=nl.sbuf)
-            nisa.dma_copy(dst=row, src=conv_out[i, kh * dk:(kh + 1) * dk].reshape((1, dk)))
-            nisa.dma_copy(dst=q[i * hv + h, 0:dk], src=row)
-            nisa.dma_copy(dst=row, src=conv_out[i, hk * dk + kh * dk:hk * dk + (kh + 1) * dk].reshape((1, dk)))
-            nisa.dma_copy(dst=k[i * hv + h, 0:dk], src=row)
-            vr = nl.ndarray((1, dv), dtype=conv_out.dtype, buffer=nl.sbuf)
-            nisa.dma_copy(dst=vr, src=conv_out[i, 2 * hk * dk + h * dv:2 * hk * dk + (h + 1) * dv].reshape((1, dv)))
-            nisa.dma_copy(dst=v[i * hv + h, 0:dv], src=vr)
+            nisa.tensor_copy(dst=e[0:bsz, h * dk:(h + 1) * dk], src=src[0:bsz, base + kh * dk:base + (kh + 1) * dk])
+        nisa.dma_copy(dst=dst.reshape((bsz, hv * dk)), src=e)
+    nisa.dma_copy(dst=v.reshape((bsz, hv * dv)), src=src[0:bsz, 2 * hk * dk:cc])
     return q, k, v
 
 
@@ -77,29 +80,16 @@ def gdn_decode_body(qkv, z, b, a, conv_w, dt_bias, a_log, norm_w, conv_state, re
 
     q, k, v = _split_and_expand(conv_out, bsz, hk, hv, dk, dv, rep, tag)
 
-    zf = nl.ndarray((bsz * hv, dv), dtype=z.dtype, buffer=nl.hbm, name=f"{tag}_z")
-    bf = nl.ndarray((bsz * hv,), dtype=b.dtype, buffer=nl.hbm, name=f"{tag}_b")
-    af = nl.ndarray((bsz * hv,), dtype=a.dtype, buffer=nl.hbm, name=f"{tag}_a")
-    for i in nl.affine_range(bsz):
-        for h in nl.affine_range(hv):
-            r = nl.ndarray((1, dv), dtype=z.dtype, buffer=nl.sbuf)
-            nisa.dma_copy(dst=r, src=z[i, h * dv:(h + 1) * dv].reshape((1, dv)))
-            nisa.dma_copy(dst=zf[i * hv + h, 0:dv], src=r)
-            s = nl.ndarray((1, 1), dtype=b.dtype, buffer=nl.sbuf)
-            nisa.dma_copy(dst=s, src=b[i:i + 1, h:h + 1])
-            nisa.dma_copy(dst=bf[i * hv + h:i * hv + h + 1].reshape((1, 1)), src=s)
-            nisa.dma_copy(dst=s, src=a[i:i + 1, h:h + 1])
-            nisa.dma_copy(dst=af[i * hv + h:i * hv + h + 1].reshape((1, 1)), src=s)
+    # z [B, Hv*Dv], b/a [B, Hv] already are gdn_tkg's [B*Hv, Dv] / [B*Hv] in HBM: views, no DMAs
+    zf, bf, af = z.reshape((bsz * hv, dv)), b.reshape((bsz * hv,)), a.reshape((bsz * hv,))
 
     out, rec_new = _gdn_tkg(q, k, v, bf, af, a_log, dt_bias, zf, norm_w,
                            rec_state.reshape((bsz * hv, dk, dv)))
 
     y = nl.ndarray((bsz, hv * dv), dtype=out.dtype, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
-    for i in nl.affine_range(bsz):
-        for h in nl.affine_range(hv):
-            r = nl.ndarray((1, dv), dtype=out.dtype, buffer=nl.sbuf)
-            nisa.dma_copy(dst=r, src=out[i * hv + h, 0:dv].reshape((1, dv)))
-            nisa.dma_copy(dst=y[i, h * dv:(h + 1) * dv], src=r)
+    ys = nl.ndarray((bsz * hv, dv), dtype=out.dtype, buffer=nl.sbuf, name=f"{tag}_ys")
+    nisa.dma_copy(dst=ys, src=out)  # [B*Hv, Dv] is y's [B, Hv*Dv]: one load, one store
+    nisa.dma_copy(dst=y.reshape((bsz * hv, dv)), src=ys)
 
     conv_new = nl.ndarray((bsz, cc, 3), dtype=qkv.dtype, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
     nisa.dma_copy(dst=conv_new, src=new4[0:bsz, 0:cc, 1:4])
