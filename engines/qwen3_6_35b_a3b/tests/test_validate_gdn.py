@@ -325,10 +325,11 @@ def test_padded_chunk_leaves_state_of_real_tokens(pad, n):
     assert np.array_equal(bf(f32(cn_c).reshape(C, 3)), bf(c_ref)), "padded chunk conv state"
 
 
-def test_decode_rollout_256_steps():
-    """256 decode steps for 8 rows, the kernel fed its own states; error must stay bounded."""
+@pytest.mark.parametrize("bsz", [1, 8])
+def test_decode_rollout_256_steps(bsz):
+    """256 decode steps for B rows, the kernel fed its own states; error must stay bounded."""
     w = weights()
-    bsz, steps = 8, 256
+    steps = 256
     dec = [warm_state(w, 32 + 9 * i, seed=300 + i) for i in range(bsz)]
     kc, kr = torch.stack([s[0] for s in dec]), torch.stack([s[1] for s in dec])
     gc, gr = kc.clone(), kr.clone()
