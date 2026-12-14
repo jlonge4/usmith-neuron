@@ -53,7 +53,12 @@ def test_audit_catches_roof_hardware_mismatch_and_status_bloat(tmp_path):
 
 def test_audit_floor_check_catches_microseconds_too(tmp_path):
     doc = tmp_path / "S.md"
-    doc.write_text("decode floor 6180 us ok\nfloor 2981 us stale\nfloor 6.18 ms ok\n")
+    doc.write_text(
+        "decode floor 6180 us ok\n"
+        "floor 2981 us stale\n"
+        "floor 6.18 ms ok\n"
+        "Predicted ~0.97 ms/layer vs 0.63 ms weight floor\n"
+    )
     errs = audit.check_floors([doc], {"trn2-lnc1 TP8": 6.18})
     assert len(errs) == 1 and ":2:" in errs[0] and "2981" in errs[0]
 

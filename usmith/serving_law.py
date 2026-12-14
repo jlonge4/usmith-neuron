@@ -42,7 +42,9 @@ class ServingLaw(StrictModel):
     chunk: int = Field(default=256, gt=0)
     chunk_fixed_ms: float = Field(default=0.0, ge=0.0)  # fixed per-chunk cost (e.g., MoE expert stream)
     gamma_override: float | None = Field(default=None, ge=0.0)
-    delta: float = Field(default=0.00197 / 256, ge=0.0) # prior-context cost per chunk token per prior token
+    # Prior-context cost per chunk token per prior token. Default 0.0 (model-dependent: hybrid/GDN models
+    # have far fewer attention layers than dense models; pass measured delta or fit from two prior lengths).
+    delta: float = Field(default=0.0, ge=0.0)
     avg_prior_1024: float = Field(default=384.0, ge=0.0)
 
     @property
@@ -229,11 +231,14 @@ def from_entitle(campaign: str | Path, *, hardware: str | None = None, tp: int |
 
 
 # Reference builds validated against usmith-neuron's real Trainium2 benches (neuron-sched-lab).
+_QWEN3_8B_DELTA = 0.00197 / 256  # T028/T029: 36/36 full-attention layers
 PRESETS = {
-    "qwen3-8b-pv": ServingLaw(name="T029 mixed + prefix variants", t1=1000 / 112.54, t_ref=11.845, mixed=30.169),
-    "qwen3-8b-dc": ServingLaw(name="T033 + decode context variants", t1=8.672, t_ref=10.25, mixed=29.937),
+    "qwen3-8b-pv": ServingLaw(name="T029 mixed + prefix variants", t1=1000 / 112.54, t_ref=11.845,
+                              mixed=30.169, delta=_QWEN3_8B_DELTA),
+    "qwen3-8b-dc": ServingLaw(name="T033 + decode context variants", t1=8.672, t_ref=10.25,
+                              mixed=29.937, delta=_QWEN3_8B_DELTA),
     "qwen3-8b-b8": ServingLaw(name="T021 batching, no mixing", t1=1000 / 59.08, t_ref=16.938,
-                              mixed=None, prefill_ref_ms=64.631),
+                              mixed=None, prefill_ref_ms=64.631, delta=_QWEN3_8B_DELTA),
 }
 
 
@@ -251,7 +256,10 @@ def main(argv=None):
     ap.add_argument("--b-ref", type=int, default=None)
     ap.add_argument("--mixed", type=float)
     ap.add_argument("--chunk", type=int, default=None)
+    ap.add_argument("--mixed-c2", type=float, help="second mixed-step measurement to fit chunk_fixed_ms + gamma")
+    ap.add_argument("--chunk2", type=int, help="chunk size for --mixed-c2")
     ap.add_argument("--chunk-fixed-ms", type=float, default=0.0)
+    ap.add_argument("--delta", type=float, default=0.0, help="prior-context ms per chunk token per prior token")
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--isl", type=int, default=1024)
     ap.add_argument("--osl", type=int, default=512)
@@ -267,8 +275,12 @@ def main(argv=None):
         law = from_entitle(a.campaign, hardware=a.hardware, tp=a.tp, b_ref=a.b_ref,
                            chunk=a.chunk, chunk_fixed_ms=a.chunk_fixed_ms)
     elif a.t1 and a.t_ref:
+        c1 = a.chunk or 256
+        fixed, gamma_ov = a.chunk_fixed_ms, None
+        if a.mixed and a.mixed_c2 and a.chunk2:
+            fixed, gamma_ov = fit_chunk_split(a.mixed, c1, a.mixed_c2, a.chunk2, a.t_ref, delta=a.delta)
         law = ServingLaw(t1=a.t1, t_ref=a.t_ref, b_ref=a.b_ref or 8, mixed=a.mixed,
-                         chunk=a.chunk or 256, chunk_fixed_ms=a.chunk_fixed_ms)
+                         chunk=c1, chunk_fixed_ms=fixed, gamma_override=gamma_ov, delta=a.delta)
     else:
         law = PRESETS["qwen3-8b-dc"]
     chunk = a.chunk or law.chunk

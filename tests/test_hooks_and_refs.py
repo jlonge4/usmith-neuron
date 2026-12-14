@@ -98,10 +98,11 @@ def test_pre_bash_blocks_unbracketed_pkill_and_enforces_lease(tmp_path, monkeypa
     assert code == 0
 
 
-def test_pre_bash_blocks_git_push_when_status_bloated(tmp_path, monkeypatch):
+def test_pre_bash_blocks_git_push_when_tactics_corrupt(tmp_path, monkeypatch):
     repo, camp = _make_mini_repo(tmp_path)
     monkeypatch.delenv("USMITH_SKIP_AUDIT", raising=False)
-    (camp / "STATUS.md").write_text("\n".join(f"line {i}" for i in range(150)))
+    # Duplicate tactic ID fails pre-push schema/tactics check
+    (camp / "tactics.jsonl").write_text('{"id": 1, "direction": "a"}\n{"id": 1, "direction": "dup"}\n')
     code, msg = hooks.check_pre_bash({"tool_input": {"command": "git push origin main"}}, repo_root=repo)
     assert code == 2 and "audit failed" in msg
 
@@ -135,3 +136,36 @@ def test_post_inspect_only_touches_active_campaign(tmp_path):
 def test_refs_matches_split_cd_shell_command():
     cmd = "cd /tmp/venv/site-packages/transformers/models/gemma3 && sed -n 1,50p modeling_gemma3.py"
     assert refs.matches_ref("transformers/models/gemma3/modeling_gemma3.py", cmd)
+
+
+def test_post_inspect_ignores_pip_install_and_git_commands(tmp_path):
+    repo, camp = _make_mini_repo(tmp_path)
+    assert hooks.handle_post_inspect({"tool_input": {"command": "pip install nkilib"}}, repo_root=repo) == []
+    assert hooks.handle_post_inspect({"tool_input": {"command": "git commit -m 'touch nkilib'"}}, repo_root=repo) == []
+    assert not (camp / refs.INIT_REFS_FILE).exists()
+
+
+def test_detect_campaign_env_active_file_and_mtime(tmp_path, monkeypatch):
+    import os
+
+    from usmith.loop import orient
+
+    repo, c1 = _make_mini_repo(tmp_path)
+    c2 = repo / "campaigns" / "z_second"
+    c2.mkdir(parents=True)
+    (c2 / "campaign.yaml").write_text((c1 / "campaign.yaml").read_text().replace("demo", "z_second"))
+    (c2 / "STATUS.md").write_text("# STATUS: z_second\n")
+    # Make z_second newer than demo -> mtime fallback picks z_second
+    os.utime(c1 / "STATUS.md", (1_000_000, 1_000_000))
+    os.utime(c2 / "STATUS.md", (2_000_000, 2_000_000))
+    monkeypatch.delenv("USMITH_CAMPAIGN", raising=False)
+    assert orient.detect_campaign(repo).name == "z_second"
+
+    # .usmith/active overrides mtime
+    (repo / ".usmith").mkdir()
+    (repo / ".usmith" / "active").write_text("demo\n")
+    assert orient.detect_campaign(repo).name == "demo"
+
+    # USMITH_CAMPAIGN env var overrides .usmith/active
+    monkeypatch.setenv("USMITH_CAMPAIGN", "z_second")
+    assert orient.detect_campaign(repo).name == "z_second"

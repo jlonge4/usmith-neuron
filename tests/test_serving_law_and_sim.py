@@ -91,3 +91,13 @@ def test_serving_law_cli_campaign_auto_picks_declared_buckets(capsys):
     assert serving_law.main(["--campaign", str(frontier), "--hardware", "trn2-lnc1", "--tp", "8"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["chunk"] == 256 and out["tpot_ms"] > 0
+
+    # Default delta is 0.0 (model-agnostic), and --mixed-c2/--chunk2 fits chunk_fixed_ms + gamma
+    assert serving_law.ServingLaw(t1=3.25, t_ref=9.4, mixed=37.9, chunk=512).delta == 0.0
+    assert serving_law.main([
+        "--t1", "3.25", "--t-ref", "9.4", "--mixed", "37.912", "--chunk", "512",
+        "--mixed-c2", "39.448", "--chunk2", "2048", "--isl", "2048", "--osl", "512",
+    ]) == 0
+    fit = json.loads(capsys.readouterr().out)
+    assert fit["chunk_fixed_ms"] == pytest.approx(28.0, abs=0.05)
+    assert fit["gamma_ms_per_tok"] == pytest.approx(0.001, abs=1e-4)

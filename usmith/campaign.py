@@ -35,10 +35,11 @@ class Campaign:
         return list(self.config.references) if self.config else list(self.cfg.get("references", []))
 
 
-def load(path: str | Path, hardware: str | None = None, tp: int | None = None) -> Campaign:
-    """``hardware`` and ``tp`` override campaign.yaml for analysis on another target (for example the
-    trn2 host a Phase 0 runs on). Roofs from the campaign's roofs file apply only when the file names
-    that hardware (``Hardware.with_overrides``)."""
+def load(path: str | Path, hardware: str | None = None, tp: int | None = None,
+         moe_layout: str | None = None) -> Campaign:
+    """``hardware``, ``tp`` and ``moe_layout`` override campaign.yaml for analysis on another
+    target (for example the trn2 host a Phase 0 runs on). Roofs from the campaign's roofs file
+    apply only when the file names that hardware (``Hardware.with_overrides``)."""
     p = Path(path)
     config = CampaignConfig.from_yaml(p / "campaign.yaml")
     cfg = config.model_dump()
@@ -48,4 +49,6 @@ def load(path: str | Path, hardware: str | None = None, tp: int | None = None) -
     lay = Layout(**lay_data)
     if tp:
         lay = replace(lay, tp=tp)
+    if moe_layout and "moe_layout" in layout_keys:
+        lay = replace(lay, moe_layout=moe_layout)
     return Campaign(p, cfg, hw, lay, config=config)

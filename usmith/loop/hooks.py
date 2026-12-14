@@ -104,10 +104,18 @@ def check_pre_edit(payload: dict, repo_root: Path | None = None) -> tuple[int, s
     return 0, ""
 
 
+_NON_INSPECT_CMD = re.compile(
+    r"^\s*(?:uv\s+pip|pip3?|python3?\s+-m\s+pip|git\s+(?:add|commit|push|status|checkout|branch|merge|fetch|pull))\b",
+)
+
+
 def handle_post_inspect(payload: dict, repo_root: Path | None = None) -> list[str]:
     root = repo_root or _repo_root(payload)
     ti = payload.get("tool_input") or {}
-    target = str(ti.get("file_path") or ti.get("path") or ti.get("command") or "")
+    cmd = str(ti.get("command") or "")
+    if cmd and _NON_INSPECT_CMD.search(cmd):
+        return []
+    target = str(ti.get("file_path") or ti.get("path") or cmd)
     if not target:
         return []
     camp = orient.detect_campaign(root)
@@ -158,11 +166,11 @@ def check_pre_bash(payload: dict, repo_root: Path | None = None,
                     return 2, (f"BLOCKED: cores {sorted(want)} are not covered by any active lease in {lf}. "
                                "Run `usmith lease acquire` first.")
 
-    # 3. Audit check before `git push` (skip branch deletes and explicit opt-out)
+    # 3. Schema + tactics integrity check before `git push` (STATUS length is enforced by `usmith audit`)
     if _GIT_PUSH.search(cmd) and "--delete" not in cmd and os.environ.get("USMITH_SKIP_AUDIT") != "1":
         camp = orient.detect_campaign(root)
         if camp is not None:
-            errs = audit.check_schemas(camp) + audit.check_tactics(camp) + audit.check_status_length(camp)
+            errs = audit.check_schemas(camp) + audit.check_tactics(camp)
             if errs:
                 return 2, "BLOCKED: campaign audit failed before git push:\n  " + "\n  ".join(errs)
 

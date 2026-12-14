@@ -11,6 +11,7 @@ deterministic briefing containing:
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 
 from ..campaign import load
@@ -20,20 +21,53 @@ from . import gates, lease, refs, tactics
 MAX_STATUS_LINES = 100
 
 
+def _resolve_campaign_ref(repo: Path, ref: str) -> Path | None:
+    s = ref.strip()
+    if not s:
+        return None
+    for cand in (Path(s), repo / s, repo / "campaigns" / s):
+        if (cand / "campaign.yaml").exists():
+            return cand
+    return None
+
+
+def _campaign_mtime(camp: Path) -> float:
+    mtimes = [p.stat().st_mtime for p in (camp / "STATUS.md", camp / "tactics.jsonl") if p.exists()]
+    return max(mtimes) if mtimes else 0.0
+
+
 def detect_campaign(repo: str | Path = ".") -> Path | None:
-    """First active campaign under ``campaigns/`` (skips STATUS marked done or waiting)."""
-    cdir = Path(repo) / "campaigns"
+    """Resolve the active campaign in priority order:
+    1. ``USMITH_CAMPAIGN`` environment variable (name or path),
+    2. ``<repo>/.usmith/active`` file (name or path),
+    3. Most recently modified non-done, non-waiting campaign under ``campaigns/``."""
+    root = Path(repo)
+    env_ref = os.environ.get("USMITH_CAMPAIGN", "")
+    if env_ref:
+        hit = _resolve_campaign_ref(root, env_ref)
+        if hit is not None:
+            return hit
+    active_file = root / ".usmith" / "active"
+    if active_file.exists():
+        hit = _resolve_campaign_ref(root, active_file.read_text().splitlines()[0] if active_file.read_text().strip() else "")
+        if hit is not None:
+            return hit
+    cdir = root / "campaigns"
     if not cdir.exists():
         return None
+    cands: list[Path] = []
     for cfg in sorted(cdir.glob("*/campaign.yaml")):
         camp = cfg.parent
         st = camp / "STATUS.md"
         if not st.exists():
-            return camp
+            cands.append(camp)
+            continue
         head = "\n".join(st.read_text().splitlines()[:12]).lower()
         if "status: done" not in head and "phase: done" not in head and "waiting on " not in head:
-            return camp
-    return None
+            cands.append(camp)
+    if not cands:
+        return None
+    return max(cands, key=lambda c: (_campaign_mtime(c), c.name))
 
 
 def _goal_summary(camp: Path) -> str:

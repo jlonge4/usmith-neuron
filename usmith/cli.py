@@ -26,9 +26,9 @@ import sys
 from pathlib import Path
 
 
-def _campaign(path, hardware=None, tp=None):
+def _campaign(path, hardware=None, tp=None, moe_layout=None):
     from .campaign import load
-    return load(path, hardware, tp)
+    return load(path, hardware, tp, moe_layout)
 
 
 def cmd_programs(a):
@@ -42,7 +42,7 @@ def cmd_programs(a):
 
 def cmd_entitle(a):
     from .entitle import entitle, gap
-    c = _campaign(a.campaign, a.hardware, a.tp)
+    c = _campaign(a.campaign, a.hardware, a.tp, getattr(a, "moe_layout", None))
     p = c.programs()[(a.phase, a.bucket)]
     ctx = {"kv_len": a.kv_len} if a.phase == "decode" else {"prefix": a.prefix}
     e = entitle(p, c.hw, ctx)
@@ -69,7 +69,7 @@ def cmd_attribute(a):
 
     from .entitle import attribute, entitle
     from .profile.neuron import _num, by_source_file, group_rows, read_instructions
-    c = _campaign(a.campaign, a.hardware, a.tp)
+    c = _campaign(a.campaign, a.hardware, a.tp, getattr(a, "moe_layout", None))
     ctx = {"kv_len": a.kv_len} if a.phase == "decode" else {"prefix": a.prefix}
     e = entitle(c.programs()[(a.phase, a.bucket)], c.hw, ctx)
     mod, _, attr = a.map.partition(":")
@@ -153,6 +153,7 @@ def main(argv=None):
     e.add_argument("--target-ms", type=float, help="goal step time: report whether it is at or above the floor")
     e.add_argument("--hardware", help="usmith.hw name, overriding campaign.yaml (e.g. trn2-lnc1)")
     e.add_argument("--tp", type=int, help="TP degree, overriding the campaign layout")
+    e.add_argument("--moe-layout", choices=["tp", "ep"], help="MoE layout, overriding the campaign layout")
     e.set_defaults(fn=cmd_entitle)
     at = sub.add_parser("attribute", help="profile rows -> per-node span, bytes and %% of roof vs floors")
     at.add_argument("campaign")
@@ -165,6 +166,7 @@ def main(argv=None):
     at.add_argument("--measured-us", type=float, help="default: the profile's span")
     at.add_argument("--hardware")
     at.add_argument("--tp", type=int)
+    at.add_argument("--moe-layout", choices=["tp", "ep"], help="MoE layout, overriding the campaign layout")
     at.set_defaults(fn=cmd_attribute)
     lo = sub.add_parser("lower")
     lo.add_argument("campaign")

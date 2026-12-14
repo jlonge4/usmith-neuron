@@ -76,8 +76,40 @@ def test_check_paths_combines_hbm_and_dma_lints(tmp_path):
         "import nki.isa as nisa\nimport nki.language as nl\n"
         "def k(x):\n"
         "    t = nl.ndarray((128, 64), dtype=nl.bfloat16, buffer=nl.shared_hbm)\n"
-        "    nisa.dma_copy(dst=t, src=x)\n"
+        "    for i in nl.affine_range(8):\n"
+        "        nisa.dma_copy(dst=t, src=x[i])\n"
     )
     errs = dma_lint.check_paths([tmp_path])
     assert any("shared_hbm" in e for e in errs)
     assert any("128 B" in e for e in errs)
+
+
+def test_dma_lint_ignores_small_scalar_index_loads_and_resolves_runtime_dims():
+    # Small 4 B index load (512 B total < 64 KiB bulk threshold) must NOT false-positive
+    scalar_src = """
+import nki.isa as nisa
+import nki.language as nl
+def load_idx(ids):
+    idx = nl.ndarray((128, 1), dtype=nl.int32)
+    nisa.dma_copy(dst=idx, src=ids)
+"""
+    assert dma_lint.violations(scalar_src, "idx.py") == []
+
+    # Runtime-bounded nested loop (like DeltaNet bsz x hv) is caught when dims are supplied
+    gdn_src = """
+import nki.isa as nisa
+import nki.language as nl
+def gdn_decode(z, b, a, zf, bf, af, bsz, hv):
+    for i in nl.affine_range(bsz):
+        for h in nl.affine_range(hv):
+            s = nl.ndarray((1, 1), dtype=nl.bfloat16)
+            nisa.dma_copy(dst=s, src=b[i, h])
+            nisa.dma_copy(dst=bf[i, h], src=s)
+            nisa.dma_copy(dst=s, src=a[i, h])
+            nisa.dma_copy(dst=af[i, h], src=s)
+            nisa.dma_copy(dst=s, src=z[i, h])
+"""
+    assert dma_lint.violations(gdn_src, "gdn.py") == []
+    rep = dma_lint.analyze(gdn_src, "gdn.py", dims={"bsz": 8, "hv": 4})
+    assert rep.counts_by_func["gdn_decode"] == 160
+    assert any("160 static DMAs" in v for v in rep.violations)

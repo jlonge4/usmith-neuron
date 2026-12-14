@@ -104,8 +104,15 @@ def factory_floors_ms(campaign, configs: list, kv_len: int | None = None) -> dic
     return out
 
 
+_PER_LAYER = re.compile(r"(?:/layer\b|per[- ]layer\b|weight floor\b)", re.IGNORECASE)
+
+
 def _matches_floor(val_ms: float, floors: dict) -> bool:
-    return any(abs(val_ms - f) <= 0.01 * f or abs(val_ms - round(f, 1)) < 0.051 for f in floors.values())
+    return any(
+        abs(val_ms - f) <= max(0.01 * f, 0.005)
+        or (f >= 0.5 and abs(val_ms - round(f, 1)) < 0.051)
+        for f in floors.values()
+    )
 
 
 def check_floors(paths: list, floors: dict) -> list[str]:
@@ -116,6 +123,8 @@ def check_floors(paths: list, floors: dict) -> list[str]:
         if not p.exists():
             continue
         for i, line in enumerate(p.read_text().splitlines(), 1):
+            if _PER_LAYER.search(line):
+                continue
             for m in _FLOOR_MS.finditer(line):
                 v = float(m.group(1) or m.group(2))
                 if not _matches_floor(v, floors):
@@ -200,7 +209,8 @@ def main(argv=None):
     errs += check_tactics(a.campaign) + check_status_length(a.campaign, a.max_status_lines)
     pending = unmerged(a.repo)
     for k, v in floors.items():
-        print(f"factory floor {k}: {v:.2f} ms")
+        disp = f"{v:.2f} ms" if v >= 0.1 else f"{v * 1e3:.2f} us"
+        print(f"factory floor {k}: {disp}")
     for e in errs:
         print("FAIL", e)
     for p in pending:
