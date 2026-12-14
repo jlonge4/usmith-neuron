@@ -248,9 +248,9 @@ def main(argv=None):
     ap.add_argument("--stats-cb", help="path to c=B /stats JSON")
     ap.add_argument("--t1", type=float)
     ap.add_argument("--t-ref", type=float)
-    ap.add_argument("--b-ref", type=int, default=8)
+    ap.add_argument("--b-ref", type=int, default=None)
     ap.add_argument("--mixed", type=float)
-    ap.add_argument("--chunk", type=int, default=256)
+    ap.add_argument("--chunk", type=int, default=None)
     ap.add_argument("--chunk-fixed-ms", type=float, default=0.0)
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--isl", type=int, default=1024)
@@ -261,23 +261,24 @@ def main(argv=None):
     if a.preset:
         law = PRESETS[a.preset]
     elif a.stats_c1 and a.stats_cb:
-        law = from_stats_files(a.stats_c1, a.stats_cb, b_ref=a.b_ref, chunk=a.chunk,
+        law = from_stats_files(a.stats_c1, a.stats_cb, b_ref=a.b_ref or 8, chunk=a.chunk or 256,
                                chunk_fixed_ms=a.chunk_fixed_ms)
     elif a.campaign:
         law = from_entitle(a.campaign, hardware=a.hardware, tp=a.tp, b_ref=a.b_ref,
                            chunk=a.chunk, chunk_fixed_ms=a.chunk_fixed_ms)
     elif a.t1 and a.t_ref:
-        law = ServingLaw(t1=a.t1, t_ref=a.t_ref, b_ref=a.b_ref, mixed=a.mixed,
-                         chunk=a.chunk, chunk_fixed_ms=a.chunk_fixed_ms)
+        law = ServingLaw(t1=a.t1, t_ref=a.t_ref, b_ref=a.b_ref or 8, mixed=a.mixed,
+                         chunk=a.chunk or 256, chunk_fixed_ms=a.chunk_fixed_ms)
     else:
         law = PRESETS["qwen3-8b-dc"]
-    res = law.predict(a.batch, a.isl, a.osl, a.chunk)
+    chunk = a.chunk or law.chunk
+    res = law.predict(a.batch, a.isl, a.osl, chunk)
     res["alpha_ms"] = round(law.alpha, 3)
     res["beta_ms_per_row"] = round(law.beta, 4)
     res["chunk_fixed_ms"] = round(law.chunk_fixed_ms, 3)
     res["gamma_ms_per_tok"] = round(law.gamma, 5)
     if a.target_tpot:
-        res["b_star"] = round(law.b_star(a.target_tpot, a.isl, a.osl, a.chunk), 2)
+        res["b_star"] = round(law.b_star(a.target_tpot, a.isl, a.osl, chunk), 2)
     if a.target_itl:
         res["c_star"] = round(law.c_star(a.target_itl, a.batch, a.isl), 1)
     print(json.dumps(res, indent=2))

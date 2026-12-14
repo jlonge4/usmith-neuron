@@ -158,19 +158,41 @@ def unmerged_remotes(repo=".") -> list[str]:
     return out
 
 
+def default_docs(campaign: str | Path, repo: str | Path = ".") -> list[str]:
+    """Docs belonging to ``campaign``: its STATUS.md, its engine's NOTES.md, and README.md only
+    when README.md references this campaign."""
+    camp = Path(campaign)
+    root = Path(repo)
+    docs = [str(camp / "STATUS.md")]
+    cfg_path = camp / "campaign.yaml"
+    if cfg_path.exists():
+        try:
+            cfg = CampaignConfig.from_yaml(cfg_path)
+            parts = cfg.engine.split(".")
+            if len(parts) >= 2 and parts[0] == "engines":
+                notes = root / "engines" / parts[1] / "NOTES.md"
+                if notes.exists():
+                    docs.append(str(notes))
+        except (OSError, ValueError, TypeError):
+            pass
+    readme = root / "README.md"
+    if readme.exists() and f"campaigns/{camp.name}" in readme.read_text():
+        docs.insert(0, str(readme))
+    return docs
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="usmith audit", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("campaign")
-    ap.add_argument("--docs", nargs="*", help="default: README.md, the campaign's STATUS.md, engines/*/NOTES.md")
+    ap.add_argument("--docs", nargs="*", help="default: campaign STATUS.md, its engine NOTES.md, and README.md if linked")
     ap.add_argument("--config", nargs="*", default=[], help="hardware:tp pairs the docs also quote, e.g. trn2-lnc1:1")
     ap.add_argument("--max-status-lines", type=int, default=MAX_STATUS_LINES,
                     help="fail if STATUS.md exceeds this many lines (0 disables)")
     ap.add_argument("--repo", default=".")
     a = ap.parse_args(argv)
     configs = [(h, int(t)) for h, _, t in (c.partition(":") for c in a.config)]
-    docs = a.docs if a.docs is not None else (
-        ["README.md", str(Path(a.campaign) / "STATUS.md")] + [str(p) for p in Path("engines").glob("*/NOTES.md")])
+    docs = a.docs if a.docs is not None else default_docs(a.campaign, a.repo)
     errs = check_schemas(a.campaign)
     floors = factory_floors_ms(a.campaign, configs) if not errs else {}
     if floors:

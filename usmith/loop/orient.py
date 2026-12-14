@@ -62,6 +62,11 @@ def _format_tactic_line(e: dict) -> str:
     return f"  {tid} {tag:22s} {e.get('direction', '')}{delta}{tail}"
 
 
+def _fmt_floor(floor_s: float) -> str:
+    ms = floor_s * 1e3
+    return f"{ms:.2f} ms" if ms >= 0.1 else f"{floor_s * 1e6:.2f} us"
+
+
 def render(campaign: str | Path, *, hardware: str | None = None, tp: int | None = None,
            lease_file: str | Path | None = None) -> str:
     camp_path = Path(campaign)
@@ -75,7 +80,7 @@ def render(campaign: str | Path, *, hardware: str | None = None, tp: int | None 
         (f"Model: {c.cfg['model']} | HW: {c.hw.name} | Layout: TP{c.layout.tp} page={c.layout.page_size} "
          f"dtype={c.layout.dtype} | Buckets: decode={c.decode_buckets()} prefill={c.prefill_buckets()}"),
         (f"Roofs: BW={c.hw.hbm_bw.value/1e9:.0f} GB/s ({c.hw.hbm_bw.source}), "
-         f"decode B={bucket} kv={kv} ideal floor={ent.floor_ideal*1e3:.2f} ms ({1/ent.floor_ideal:.1f} tok/s ceiling)"),
+         f"decode B={bucket} kv={kv} ideal floor={_fmt_floor(ent.floor_ideal)} ({1/ent.floor_ideal:.1f} tok/s ceiling)"),
         "",
         "--- GOAL ---",
         _goal_summary(camp_path),

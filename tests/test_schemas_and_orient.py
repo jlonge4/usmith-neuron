@@ -100,3 +100,15 @@ def test_claude_md_commands_match_cli():
     block = claude.split("## Commands", 1)[1].split("```", 2)[1]
     documented = set(re.findall(r"^usmith\s+([a-z-]+)\b", block, re.MULTILINE))
     assert documented == set(cli.USER_COMMANDS)
+
+
+def test_audit_default_docs_scoped_and_orient_sub_ms_floor(tmp_path):
+    assert any(d.endswith("README.md") for d in audit.default_docs(CAMP, ROOT))
+    other = tmp_path / "campaigns" / "other-model"
+    other.mkdir(parents=True)
+    (other / "STATUS.md").write_text("# STATUS\n")
+    (tmp_path / "README.md").write_text("See campaigns/qwen3-8b-latency/GOAL.md (floor 6.18 ms)\n")
+    docs = audit.default_docs(other, tmp_path)
+    assert not any(d.endswith("README.md") for d in docs)
+    assert orient._fmt_floor(2.2e-6) == "2.20 us"
+    assert orient._fmt_floor(6.18e-3) == "6.18 ms"

@@ -110,14 +110,11 @@ def handle_post_inspect(payload: dict, repo_root: Path | None = None) -> list[st
     target = str(ti.get("file_path") or ti.get("path") or ti.get("command") or "")
     if not target:
         return []
-    recorded: list[str] = []
-    cdir = root / "campaigns"
-    if not cdir.exists():
+    camp = orient.detect_campaign(root)
+    if camp is None:
         return []
-    for cfg in sorted(cdir.glob("*/campaign.yaml")):
-        hits = refs.record_inspection(cfg.parent, target)
-        recorded.extend(f"{cfg.parent.name}:{h}" for h in hits)
-    return recorded
+    hits = refs.record_inspection(camp, target)
+    return [f"{camp.name}:{h}" for h in hits]
 
 
 def check_pre_bash(payload: dict, repo_root: Path | None = None,

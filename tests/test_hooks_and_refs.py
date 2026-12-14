@@ -115,3 +115,18 @@ def test_claude_settings_json_is_valid():
     assert "SessionStart" in cfg["hooks"]
     assert "PreToolUse" in cfg["hooks"]
     assert "PostToolUse" in cfg["hooks"]
+
+
+def test_post_inspect_only_touches_active_campaign(tmp_path):
+    repo, camp = _make_mini_repo(tmp_path)
+    # Add an archived sibling campaign sharing the same references
+    archived = repo / "campaigns" / "a_archived"
+    archived.mkdir(parents=True)
+    (archived / "campaign.yaml").write_text((camp / "campaign.yaml").read_text())
+    (archived / "STATUS.md").write_text("# STATUS: archived\n\nPhase: Done\n")
+
+    hits = hooks.handle_post_inspect({"tool_input": {"file_path": str(repo / "usmith/models/qwen3.py")}},
+                                     repo_root=repo)
+    assert hits == ["demo:usmith/models/qwen3.py"]
+    assert (camp / refs.INIT_REFS_FILE).exists()
+    assert not (archived / refs.INIT_REFS_FILE).exists()

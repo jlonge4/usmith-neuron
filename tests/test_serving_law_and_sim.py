@@ -82,3 +82,12 @@ def test_sched_sim_closed_and_open_loop():
     done_open, _ = sched_sim.simulate(open_reqs, chunk=256, max_running=8,
                                       cost=sched_sim.SimCost(dc, decode_buckets=(1, 8)), concurrency=None)
     assert len(done_open) == len(open_reqs)
+
+
+def test_serving_law_cli_campaign_auto_picks_declared_buckets(capsys):
+    import json
+
+    frontier = ROOT / "campaigns" / "qwen3-8b-frontier"
+    assert serving_law.main(["--campaign", str(frontier), "--hardware", "trn2-lnc1", "--tp", "8"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["chunk"] == 256 and out["tpot_ms"] > 0
