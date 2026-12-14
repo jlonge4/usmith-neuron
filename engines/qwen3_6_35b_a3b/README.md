@@ -26,8 +26,36 @@ step (4-5% of the step).
 
 Earlier runs on the same harness: 76.1 tok/s at c=1 and 3.40 at c=8 (`r1`), then 104.3 and 31.2 (`r2`).
 
-There is no tuned baseline (vLLM or other) for this model on Neuron yet, so these numbers carry no
-comparison.
+Comparison with upstream vllm-neuron on the same box: next section.
+
+## Against vllm-neuron (same box)
+
+Upstream: vllm-neuron 0.32.0.1.3.0 (vllm 0.32.0, torch 2.13, neuronx-cc 2.29) with the merged contrib model
+`contrib/models/qwen3_6_35b_a3b_fp8` (vllm-neuron PR #283), serving the same bf16 checkpoint. The contrib reads
+per-expert keys, so the fused expert tensors were split into per-expert tensors (same bf16 values). Config:
+TP4 LNC2 (the contrib's MoE prefill kernel runs at LNC2 only), max model length 2048, 2048-token prefill
+bucket, decode buckets 1/4/8, block size 128 with 136 blocks (the 32-token default ran out of HBM: the
+contrib keeps one DeltaNet state row per KV block), on-device greedy sampling. Both servers on the same
+trn2.3xlarge, one at a time. Client: `vllm bench serve`, random prompts, ISL 1024 / OSL 512, `--ignore-eos`,
+8 prompts per concurrency level. Raw: [`vllm_compare/`](../../campaigns/qwen3.6-35b-a3b/bench/vllm_compare/).
+
+| ms unless noted | c=1 usmith | c=1 vllm-neuron | c=4 usmith | c=4 vllm-neuron | c=8 usmith | c=8 vllm-neuron |
+|---|---|---|---|---|---|---|
+| TTFT p50 | 184 | 252 | 388 | 613 | 390 | 1092 |
+| TTFT p90 | 382 | 253 | 393 | 972 | 393 | 1919 |
+| TPOT p50 | 9.5 | 61.8 | 29.7 | 75.6 | 31.0 | 95.1 |
+| TPOT p90 | 18.0 | 62.5 | 32.8 | 76.6 | 32.7 | 97.0 |
+| ITL p50 | 9.4 | 61.8 | 28.9 | 74.8 | 29.0 | 93.6 |
+| ITL p90 | 9.5 | 63.3 | 29.1 | 76.6 | 29.1 | 95.5 |
+| E2E p50 | 4992 | 31841 | 15520 | 39351 | 16184 | 49658 |
+| E2E p90 | 5209 | 32176 | 16082 | 39545 | 16234 | 50304 |
+| output tok/s | 91.1 | 16.1 | 123 | 52.2 | 244 | 82.4 |
+
+Our c=1 TTFT p90 and TPOT p90 come from the first request after a server restart (8 samples). With
+`usmith bench` (120 s runs, same lengths) vllm-neuron gives 16.6 / 13.4 / 10.6 tok/s per user p50 at
+c=1 / 4 / 8 and TTFT p50 0.24 / 0.95 / 1.43 s (`vllm_compare/bench_vllm_tp4_c*.jsonl`). Our server sends
+several tokens per SSE chunk at times, which can skew ITL. Greedy outputs on 8 short prompts: 5 identical over
+the first 80 characters, 3 differ at near-tie tokens (word order, one word late in the text).
 
 ## Device time per step (nrt_time_tp median, all 8 ranks)
 
