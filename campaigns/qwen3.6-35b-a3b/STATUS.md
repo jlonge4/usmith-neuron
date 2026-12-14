@@ -20,28 +20,25 @@ every MoE path: run it on the device host. Run simulator tests one at a time (me
 Decode B=1 3.25 ms, B=8 9.40 ms; prefill C=1024 29.26 ms; mixed B=8 + C=1024 38.66 ms.
 MoE weights per layer per rank: ~197 MB (0.63 ms at 311 GB/s) for any chunk >= ~128 tokens.
 
-## Device numbers (2026-12-14, `qwen36-moe` 69eb973, real per-rank shapes, B=1, median of 100)
+## Device numbers (2026-12-14, `qwen36-moe` aa0dbe3, 40-layer NEFFs, prior 4096, nrt_time_tp median)
 
-| build | tkg | gather (default) |
-|---|---|---|
-| g / gg | 1216 / 1539 us | 1086 / 1334 us |
-| a / aa | 1198 / 1625 us | 1125 / 1511 us |
+| program | morning (5648333 / 9545f88) | now | floor |
+|---|---|---|---|
+| decode:1 | 13.3 ms | 9.60 ms | 3.25 |
+| decode:8 | 57.9 ms | 30.0 ms | 9.40 |
+| prefill:1024 | 237 ms | 167 ms | 29.26 |
+| mixed:8 (C=1024) | 286-370 ms | 190 ms | 38.66 |
 
-Per layer with gather: DeltaNet+MoE 249 us (406 on 2026-12-12; T020 gave ~83, gather ~74),
-attention+MoE 386 us, fixed ~840 us. Projects to ~12.2 ms per 40-layer step vs a 3.25 ms floor.
+1-layer B=8 builds (7e9bc2b): DeltaNet+MoE 1341 us, attention+MoE ~1.9 ms (B=1: 1028 / 1114 us).
+Where the gap is (T023-T028): decode is dependent small DMAs and per-row loops (latency, not bytes);
+prefill MoE is 320 static blocks at ~25% fill with 16 PE transposes per block (~0.45 us each).
 
-Device test runs (2026-12-14, tests run unchanged with simulate swapped for compile + NeuronCore run):
-test_moe_decode + test_moe_prefill 10/10, test_prefill + test_mixed_step 4/4, test_validate_gdn 10/10
-of those finished (the rollout was stopped: one process launch per step; it passes in the simulator;
-the in-place test cannot pass with copied inputs). test_step: g and ga h 8.3e-3 / 9.1e-3 pass.
+## End to end (2026-12-14, `qwen36-moe` aa0dbe3, Rust engine over libnrt, TP8 LNC1 trn2.3xlarge)
 
-## End to end (2026-12-14, `qwen36-moe` 5648333, Rust engine over libnrt, TP8 LNC1 trn2.3xlarge)
-
-40-layer `decode:1` and `prefill:1024` NEFFs (prior 4096) from the real checkpoint export; coherent
-greedy text (short prompts identical through decode-only and prefill paths; a 1944-token prompt runs
-as two chunks). c=1, ISL 1024, OSL 512, 120 s (`bench/tp8_c1_isl1024_osl512_r1.jsonl`): 76.1 tok/s
-per user p50 (TPOT ~13.1 ms), TTFT p50 0.245 s / p90 0.262 s, 18 requests. Accuracy gates vs HF not
-run yet; no tuned baseline measured. Not built: decode:8, mixed:8, prefill:2048/3072.
+ISL 1024 / OSL 512, 120 s, programs decode:1/8, prefill:1024, mixed:8 (`bench/*_r2.jsonl`, T028):
+c=1 104.3 tok/s per user p50, TTFT p50 0.176 s; c=8 31.2 tok/s per user p50, TTFT p50 0.40 / p90
+0.79 s, 244 tok/s total. Host time per decode step 3.8 us. Coherence: 7/8 prompts identical seq vs
+concurrent; "The capital of France is" diverges under c=8 (open). No HF accuracy gate, no baseline.
 
 ## Kernels (engines/qwen3_6_35b_a3b/kernels)
 
@@ -82,12 +79,11 @@ length (`test_chunk_state_error_over_gdn_cte_floor`). The chunk rec state is in/
 
 ## Next
 
-1. Device: time `moe_decode` and `moe_prefill_kernel` at T = 1, 8, 16, 32, 64, 1024; set the
-   decode/blockwise crossover from data; log achieved GB/s vs 311 in each MoE tactic.
-2. Device: `prefill.py` N/2N layer builds -> per-layer time, TTFT vs vllm-neuron PR #68 (228.9 ms).
-3. Device: mixed step N/2N timing vs the 38.66 ms floor (B=8 + C=1024).
-4. Decide the conv-state device check (exact bf16 vs a relative bound) and the attention-only bound.
-5. Accuracy gates vs HF; decode:8 + mixed:8 builds for continuous batching; c=8 bench.
+1. MoE prefill: x^T once per chunk (128 PE transposes, not 5120) + per-block column gather on GpSimd.
+2. Decode: keep activations/state in SBUF across a layer (vendored nkilib kernels, Apache header kept).
+3. The c=8 divergence on "The capital of France is": greedy tokens vs HF on CPU, per-row checks.
+4. Decode attention: one attention call for all B rows (nkilib attention_tkg block-KV; d=256 check).
+5. Accuracy gates vs HF; a tuned vllm-neuron baseline for this model; prefill:2048/3072 builds.
 
 ## Questions for the human
 

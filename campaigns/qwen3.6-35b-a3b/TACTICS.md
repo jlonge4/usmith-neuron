@@ -150,3 +150,42 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - predicted: 1.325 ms vs floor 0.56 ms (2.37x the floor); basis: STATUS target before measuring: MoE ~137 -> ~30 us per layer (moe_tkg's 256 one-column matmuls with a weight load each replaced by 8 + 1 expert rows streamed as the moving operand), so gg 1.539 - 2 x 0.107
 - lesson: Measured 1.334 vs predicted 1.325: MoE saved ~102 us per layer, close to the prediction. DeltaNet+MoE layer 323 -> 249 us, attention+MoE 427 -> 386; T020 alone took the DeltaNet layer 406 -> 323. Same device accuracy as tkg (g h 8.3e-3, ga 9.1e-3). Device-only test gaps: exact bf16 conv-state check off by one bf16 step; attention-only h 1.00e-2 vs bound 1e-2
 - evidence: `engines/qwen3_6_35b_a3b/tests/test_step.py`, `engines/qwen3_6_35b_a3b/tests/test_moe_decode.py`
+
+## T023 [kernel] prefill DeltaNet chunk: channel-major <-> token-major relayouts by contiguous loads + PE transposes instead of 2-byte strided DMAs -- **kept**
+- when: 2026-12-14T15:02:57+00:00, commit `04a45c2`
+- 40-layer prefill:1024 device ms (nrt_time_tp): 237.0 -> 167.0 (-29.5%)
+- entitlement: 29.26
+- predicted: 162.0 ms vs floor 29.26 ms (5.54x the floor); basis: strided DMAs moved one 2-byte element per descriptor, ~2.5 ms per DeltaNet layer x 30 layers
+- lesson: wall-clock windows per source file located it; per-line engine sums did not
+- evidence: `campaigns/qwen3.6-35b-a3b/bench/tp8_c1_isl1024_osl512_r2.jsonl`
+
+## T024 [kernel] decode attention: KV prefix gathered by 8 KB pages (one hardware-DGE indirect DMA of P/32 partitions) instead of nkilib gather of 4096 256-B rows on GpSimd -- **kept**
+- when: 2026-12-14T15:02:57+00:00, commit `c1fca81`
+- 1-layer attention+MoE decode build us, B=8 / B=1: 3465.0 -> 1970.0 (-43.1%)
+- entitlement: 0
+- predicted: 1.9 ms vs floor 0.24 ms (7.92x the floor); basis: row gather: P=4096 indirect rows per batch row on software DGE; pages: 128 descriptors of 8 KB
+- lesson: B=1 also gained 1.31->1.11 ms per attention layer
+
+## T025 [kernel] moe_decode B>1: 4 routed experts per gate-up matmul, 2 per down matmul; expert weights on hardware DGE alternating Sync/Scalar -- **inconclusive**
+- when: 2026-12-14T15:02:57+00:00, commit `44b5843`
+- 1-layer DeltaNet+MoE decode build us, B=8: 1968.0 -> 2006.0 (+1.9%)
+- predicted: 1.6 ms vs floor 0.24 ms (6.67x the floor); basis: 64 (row, expert) pairs, 768 KB each; matmul count cut 4x
+- lesson: matmul engine time fell 384->127 us but wall time did not move: the MoE window was waiting on the conv loop and weight DMA, not on matmul count
+
+## T026 [kernel] decode DeltaNet conv1d update for all rows at once (rows on partitions; 3 DMAs + 5 ops) instead of nkilib gdn_conv1d_decode rows x channel-tile loop -- **kept**
+- when: 2026-12-14T15:02:58+00:00, commit `d8fb7ed`
+- 1-layer DeltaNet+MoE decode build us, B=8 (B=1 1087->1056): 1974.0 -> 1429.0 (-27.6%)
+- predicted: 1.38 ms vs floor 0.24 ms (5.75x the floor); basis: nkilib: 64 serial iterations of 5 small dependent DMAs at B=8 (~620 us window) for 48 KB of state
+
+## T027 [kernel] moe_decode B>1: shared expert once for all rows (B stationary columns) + vendored gdn_tkg with silu(z) hoisted out of the per-head loop -- **kept**
+- when: 2026-12-14T15:02:58+00:00, commit `7e9bc2b`
+- 1-layer DeltaNet+MoE decode build us, B=8; 40-layer decode:8 31.8->30.0 ms: 1429.0 -> 1341.0 (-6.2%)
+- predicted: 1.28 ms vs floor 0.24 ms (5.33x the floor); basis: shared expert: 8 rows x 16 matmuls -> 16; gdn_tkg: rsqrt/silu table reload per head (55 at B=8)
+- lesson: gdn_tkg window 223->170 us, half the predicted saving
+
+## T028 [serving] end to end after the decode B>1 and prefill fixes: c=1 and c=8, ISL 1024 / OSL 512, TP8 -- **kept**
+- when: 2026-12-14T15:03:15+00:00, commit `de25382`
+- c=8 interactivity p50 tok/s per user (c=1 76.1->104.3; c=8 TTFT p50 1.13->0.40 s; c=8 output 56->244 tok/s): 3.4 -> 31.2 (+817.6%)
+- predicted: 30.0 ms vs floor 9.4 ms (3.19x the floor); basis: decode:8 step 30.0 ms device (33 tok/s per user upper bound) plus a 190 ms mixed:8 step per admitted prompt
+- lesson: Q terms the floor omits: per-row serial loops and dependent small DMAs (latency, not bytes) in decode; static 320-block MoE at 25% fill and per-block PE transposes in prefill. 6/8 coherence prompts identical seq vs concurrent; 'The capital of France is' still diverges
+- evidence: `campaigns/qwen3.6-35b-a3b/bench/tp8_c8_isl1024_osl512_r1.jsonl`, `campaigns/qwen3.6-35b-a3b/bench/tp8_c8_isl1024_osl512_r2.jsonl`, `campaigns/qwen3.6-35b-a3b/bench/tp8_c1_isl1024_osl512_r2.jsonl`

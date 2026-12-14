@@ -276,3 +276,29 @@ DMA-count lint (proposal "Harness").
   of ~2^-8 |h|/|dh|; attention rows here have |h|/|dh| up to 5.3 (DeltaNet 1.6), so decode row 0 read
   2.0e-2 while the attention output alone is 2.6e-3 (probe on the exact inputs) and K/V are exact.
   test_prefill / test_mixed_step bound h - embed by 1e-2 + that floor (`dh_tol`).
+
+## 2026-12-14 (moved from STATUS.md when the decode B>1 / prefill numbers replaced it)
+
+## Device numbers (2026-12-14, `qwen36-moe` 69eb973, real per-rank shapes, B=1, median of 100)
+
+| build | tkg | gather (default) |
+|---|---|---|
+| g / gg | 1216 / 1539 us | 1086 / 1334 us |
+| a / aa | 1198 / 1625 us | 1125 / 1511 us |
+
+Per layer with gather: DeltaNet+MoE 249 us (406 on 2026-12-12; T020 gave ~83, gather ~74),
+attention+MoE 386 us, fixed ~840 us. Projects to ~12.2 ms per 40-layer step vs a 3.25 ms floor.
+
+Device test runs (2026-12-14, tests run unchanged with simulate swapped for compile + NeuronCore run):
+test_moe_decode + test_moe_prefill 10/10, test_prefill + test_mixed_step 4/4, test_validate_gdn 10/10
+of those finished (the rollout was stopped: one process launch per step; it passes in the simulator;
+the in-place test cannot pass with copied inputs). test_step: g and ga h 8.3e-3 / 9.1e-3 pass.
+
+## End to end (2026-12-14, `qwen36-moe` 5648333, Rust engine over libnrt, TP8 LNC1 trn2.3xlarge)
+
+40-layer `decode:1` and `prefill:1024` NEFFs (prior 4096) from the real checkpoint export; coherent
+greedy text (short prompts identical through decode-only and prefill paths; a 1944-token prompt runs
+as two chunks). c=1, ISL 1024, OSL 512, 120 s (`bench/tp8_c1_isl1024_osl512_r1.jsonl`): 76.1 tok/s
+per user p50 (TPOT ~13.1 ms), TTFT p50 0.245 s / p90 0.262 s, 18 requests. Accuracy gates vs HF not
+run yet; no tuned baseline measured. Not built: decode:8, mixed:8, prefill:2048/3072.
+
