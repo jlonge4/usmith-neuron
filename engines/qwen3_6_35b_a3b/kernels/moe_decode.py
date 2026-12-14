@@ -78,6 +78,39 @@ def _flat_row(t, B, K, dtype, name):
     return o
 
 
+def _shared_all_rows(xn, xT, wsgu, wsd, w_sgate, B, H, I, J, G, HB, tag):
+    """The shared expert for all B rows at once: x^T columns {b * J + j} are the stationary (B columns),
+    so gate-up is J matmuls and down H / HB matmuls in total instead of per row. Returns
+    sigmoid(x . w_sgate) * down(silu(gate) * up) as SBUF [B, H] fp32."""
+    xs = nl.ndarray((B, H), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_shx")
+    nisa.dma_copy(dst=xs, src=xn)
+    ws = nl.ndarray((B, H), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_shw")
+    nisa.dma_copy(dst=ws, src=w_sgate.ap(pattern=[[0, B], [1, H]], offset=0))
+    nisa.tensor_tensor(xs, xs, ws, nl.multiply)
+    sg = nl.ndarray((B, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_shsg")
+    nisa.tensor_reduce(dst=sg, op=nl.add, data=xs, axis=1)
+    nisa.activation(sg, op=nl.sigmoid, data=sg)
+    gu = nl.ndarray((B, G), dtype=nl.float32, buffer=nl.psum)
+    for j in range(J):
+        nisa.nc_matmul(dst=gu, stationary=xT.ap(pattern=[[B * J, P], [J, B]], offset=j),
+                       moving=wsgu[0:P, j * G:(j + 1) * G], accumulate=j > 0)
+    gs = nl.ndarray((B, I), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_shgs")
+    nisa.activation(gs, op=nl.silu, data=gu[0:B, 0:I])
+    nisa.tensor_scalar(gs, gs, op0=nl.multiply, operand0=sg)
+    act = nl.ndarray((B, I), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{tag}_sha")
+    nisa.tensor_tensor(act, gs, gu[0:B, I:G], nl.multiply)
+    tp = nl.ndarray((I, B), dtype=nl.bfloat16, buffer=nl.psum)
+    nisa.nc_transpose(dst=tp, data=act)
+    aT = nl.ndarray((I, B), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{tag}_shaT")
+    nisa.tensor_copy(dst=aT, src=tp)
+    sh = nl.ndarray((B, H), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_sh")
+    for h0 in range(0, H, HB):
+        ps = nl.ndarray((B, HB), dtype=nl.float32, buffer=nl.psum)
+        nisa.nc_matmul(dst=ps, stationary=aT, moving=wsd[0:I, h0:h0 + HB])
+        nisa.tensor_copy(dst=sh[0:B, h0:h0 + HB], src=ps)
+    return sh
+
+
 def moe_decode_experts(xn, idx, aff_k, w_gu, w_d, w_sgu, w_sd, w_sgate, tag: str = "md", pre=None):
     """xn [B, H] bf16 (HBM, post-norm), idx [B, K] int32, aff_k [B, K] f32 (renormalised top-K; both in
     HBM, or SBUF with rows on partitions), w_gu [E, H, 2, I], w_d [E, I, H], w_sgu [H, 2I], w_sd [I, H],
@@ -96,15 +129,20 @@ def moe_decode_experts(xn, idx, aff_k, w_gu, w_d, w_sgu, w_sd, w_sgate, tag: str
     wsgu, wsd, xT, xr, wg = pre["wsgu"], pre["wsd"], pre["xT"], pre["xr"], pre["wg"]
     ids = _flat_row(idx, B, K, nl.int32, f"{tag}_ids")
     afs = _flat_row(aff_k, B, K, nl.float32, f"{tag}_afs")
+    shared_rows = B > 1  # B > 1: the shared expert once for all rows, added after the routed rows
+    if shared_rows:
+        sh = _shared_all_rows(xn, xT, wsgu, wsd, w_sgate, B, H, I, J, G, HB, tag)
+        acc = nl.ndarray((B, H), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_acc")
 
     for b in range(B):
         t = f"{tag}_r{b}"
-        # shared-expert gate sigmoid(x . w_sgate) on one partition
-        xg = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf, name=f"{t}_xg")
-        nisa.tensor_tensor(xg, xr[0:1, b * H:(b + 1) * H], wg, nl.multiply)
-        sg = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"{t}_sg")
-        nisa.tensor_reduce(dst=sg, op=nl.add, data=xg, axis=1)
-        nisa.activation(sg, op=nl.sigmoid, data=sg)
+        if not shared_rows:
+            # shared-expert gate sigmoid(x . w_sgate) on one partition
+            xg = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf, name=f"{t}_xg")
+            nisa.tensor_tensor(xg, xr[0:1, b * H:(b + 1) * H], wg, nl.multiply)
+            sg = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"{t}_sg")
+            nisa.tensor_reduce(dst=sg, op=nl.add, data=xg, axis=1)
+            nisa.activation(sg, op=nl.sigmoid, data=sg)
 
         acts = []  # per down matmul: (act^T [n, 1] bf16, down weights [n, H], n)
         for q0 in range(0, K, KQ):
@@ -147,33 +185,37 @@ def moe_decode_experts(xn, idx, aff_k, w_gu, w_d, w_sgu, w_sd, w_sgate, tag: str
                 nisa.tensor_copy(dst=aT, src=tp)
                 acts.append((aT, wds[pr], 2 * I))
 
-        # the shared expert, scaled by its gate
-        gu = nl.ndarray((1, G), dtype=nl.float32, buffer=nl.psum)
-        for j in range(J):
-            nisa.nc_matmul(dst=gu, stationary=xT[0:P, b * J + j:b * J + j + 1], moving=wsgu[0:P, j * G:(j + 1) * G],
-                           accumulate=j > 0)
-        gs = nl.ndarray((1, I), dtype=nl.float32, buffer=nl.sbuf, name=f"{t}_sh_gs")
-        nisa.activation(gs, op=nl.silu, data=gu[0:1, 0:I])
-        nisa.tensor_scalar(gs, gs, op0=nl.multiply, operand0=sg)
-        act = nl.ndarray((1, I), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{t}_sh_act")
-        nisa.tensor_tensor(act, gs, gu[0:1, I:G], nl.multiply)
-        tp = nl.ndarray((I, 1), dtype=nl.bfloat16, buffer=nl.psum)
-        nisa.nc_transpose(dst=tp, data=act)
-        aT = nl.ndarray((I, 1), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{t}_sh_aT")
-        nisa.tensor_copy(dst=aT, src=tp)
-        acts.append((aT, wsd, I))
+        if not shared_rows:
+            # the shared expert, scaled by its gate
+            gu = nl.ndarray((1, G), dtype=nl.float32, buffer=nl.psum)
+            for j in range(J):
+                nisa.nc_matmul(dst=gu, stationary=xT[0:P, b * J + j:b * J + j + 1], moving=wsgu[0:P, j * G:(j + 1) * G],
+                               accumulate=j > 0)
+            gs = nl.ndarray((1, I), dtype=nl.float32, buffer=nl.sbuf, name=f"{t}_sh_gs")
+            nisa.activation(gs, op=nl.silu, data=gu[0:1, 0:I])
+            nisa.tensor_scalar(gs, gs, op0=nl.multiply, operand0=sg)
+            act = nl.ndarray((1, I), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{t}_sh_act")
+            nisa.tensor_tensor(act, gs, gu[0:1, I:G], nl.multiply)
+            tp = nl.ndarray((I, 1), dtype=nl.bfloat16, buffer=nl.psum)
+            nisa.nc_transpose(dst=tp, data=act)
+            aT = nl.ndarray((I, 1), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{t}_sh_aT")
+            nisa.tensor_copy(dst=aT, src=tp)
+            acts.append((aT, wsd, I))
 
         # all K routed experts + the shared expert into one PSUM accumulation per 512-column bank;
         # engine ops may write a 1-partition slice only at partition 0/32/64/96 (compile error, not caught
         # by the simulator), so row b > 0 is built on partition 0 and placed by one 4 KB SBUF DMA
-        row = out if b == 0 else nl.ndarray((1, H), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{t}_row")
+        dst_all = acc if shared_rows else out
+        row = dst_all if b == 0 else nl.ndarray((1, H), dtype=dst_all.dtype, buffer=nl.sbuf, name=f"{t}_row")
         for h0 in range(0, H, HB):
             ps = nl.ndarray((1, HB), dtype=nl.float32, buffer=nl.psum)
             for k, (aT, wd, n) in enumerate(acts):
                 nisa.nc_matmul(dst=ps, stationary=aT, moving=wd[0:n, h0:h0 + HB], accumulate=k > 0)
             nisa.tensor_copy(dst=row[0:1, h0:h0 + HB], src=ps)
         if b > 0:
-            nisa.dma_copy(dst=out[b:b + 1, 0:H], src=row)  # dma-lint: budget=7 (rows 1..7 at B = 8)
+            nisa.dma_copy(dst=dst_all[b:b + 1, 0:H], src=row)  # dma-lint: budget=7 (rows 1..7 at B = 8)
+    if shared_rows:
+        nisa.tensor_tensor(out, acc, sh, nl.add)
     return out
 
 
