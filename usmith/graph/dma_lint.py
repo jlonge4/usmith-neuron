@@ -9,13 +9,15 @@ Catches two recurring Trainium performance cliffs before burning device time:
    routing/index metadata never causes false positives.
 
 Opt out on a line with ``# dma-lint: allowed``. Prefer a budget, which keeps the check:
-``# dma-lint: budget=N`` on a DMA line accepts that site while its static count is <= N (it then
-leaves the per-function total and the row check), and on a ``def`` line replaces the per-function
-limit with N. A budget whose loop bounds are unresolved still warns, so bind them with ``--dim``.
+``# dma-lint: budget=N`` on a DMA line accepts that site while its static count is <= N: it leaves
+the per-function total and waives the repeated-small-transfer case (many calls, each below the bulk
+cutoff), but a single call that is itself a bulk transfer with short rows still fails. On a ``def``
+line it replaces the per-function limit with N. A budget whose loop bounds are unresolved still warns, so bind them with ``--dim``.
 
 Runtime loop bounds can live next to the kernels: a ``lint_dims.json`` (``{"NAME": int}``) in a
 linted file's directory or any parent up to the repository root is merged in (nearest file wins
-per name; ``--dim`` and ``--campaign`` win over files).
+per name; ``--dim`` and ``--campaign`` win over files). Put it in an engine (or its kernels)
+directory, never at the repository root, where it would bind same-named variables in every engine.
 """
 from __future__ import annotations
 
@@ -291,9 +293,11 @@ def _walk_func(node: ast.FunctionDef | ast.AsyncFunctionDef, filename: str,
                         )
                         if msg not in rep.warnings:
                             rep.warnings.append(msg)
-                    if (budget is None and rb is not None and rb < min_row_bytes and tot_b is not None
-                            and tot_b >= min_bulk_bytes):
-                        if mult > 1 and single_tb is not None and single_tb < min_bulk_bytes:
+                    if rb is not None and rb < min_row_bytes and tot_b is not None and tot_b >= min_bulk_bytes:
+                        repeated_small = mult > 1 and single_tb is not None and single_tb < min_bulk_bytes
+                        if budget is not None and repeated_small:
+                            continue  # the budget bounds the call count; a bulk call with short rows still fails
+                        if repeated_small:
                             # many small calls, not one bulk transfer: the cost is the per-DMA fixed cost
                             what = (f"repeated small transfer (~{mult} calls x {single_tb} B = "
                                     f"{tot_b // 1024} KiB)")

@@ -25,9 +25,6 @@ include = ["usmith*", "engines*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = [
-    "large_memory: needs more host RAM than a small CPU box (e.g. multi-rank nki.multi_rank_simulate at real shapes); deselect with -m 'not large_memory'",
-]
 
 [tool.ruff]
 target-version = "py310"

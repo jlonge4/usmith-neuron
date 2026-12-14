@@ -199,6 +199,10 @@ def one_call(x):
     hw = replace(TRN2_LNC1, min_dma_row_bytes=1024, min_dma_bulk_bytes=16 * 1024)
     vb = dma_lint.violations(bulk, "bulk.py", hw=hw)
     assert len(vb) == 1 and "bulk transfer (64 KiB)" in vb[0]
+    # a budget bounds the call count only: a bulk call with short rows still fails (HARNESS §4)
+    budgeted = bulk.replace("src=x)", "src=x)  # dma-lint: budget=1")
+    vbb = dma_lint.violations(budgeted, "bulk.py", hw=hw)
+    assert len(vbb) == 1 and "bulk transfer (64 KiB)" in vbb[0]
 
 
 def test_dma_lint_site_budget_passes_within_and_fails_above():
