@@ -231,7 +231,7 @@ def _cte_alone(w, chunk):
     conv0, rec0 = warm_state(w, 300, seed=7)
     torch.manual_seed(4)
     chunk_in = proj(w, torch.randn(chunk, D))
-    qkv, z, b, a = chunk_in
+    qkv, _z, b, a = chunk_in
     conv, rec = conv0, rec0.clone()
     qs, ks, vs, gs, bs = [], [], [], [], []
     for t in range(chunk):

@@ -156,7 +156,7 @@ def _layer_zeros(kinds):
     import ml_dtypes
     bf = ml_dtypes.bfloat16
     D, CONV, HV, DK, DV, HQ, HD, E, IE, S, SLOTS = 2048, 1024, 4, 128, 128, 2, 256, 256, 64, 9, 4096
-    z = lambda shape, dt=bf: np.zeros(shape, dt)  # noqa: E731
+    z = lambda shape, dt=bf: np.zeros(shape, dt)
     weights, states = [], []
     for kind in kinds:
         if kind == "g":
@@ -179,8 +179,8 @@ def _prefill(kinds, T=1024, prior=128):
 
     from engines.qwen3_6_35b_a3b.kernels.prefill import load_prefill
     bf = ml_dtypes.bfloat16
-    D, CONV, HV, DK, DV, HQ, HD, E, IE, V, S, SLOTS = 2048, 1024, 4, 128, 128, 2, 256, 256, 64, 4096, 4, 4096
-    z = lambda shape, dt=bf: np.zeros(shape, dt)  # noqa: E731
+    D, V = 2048, 4096
+    z = lambda shape, dt=bf: np.zeros(shape, dt)
     args = [np.arange(T, dtype=np.int32), np.arange(prior, prior + T, dtype=np.int32), np.array([[T]], np.int32),
             z((V, D)), z((4096, 32), np.float32), z((4096, 32), np.float32), np.arange(prior, prior + T, dtype=np.int32),
             np.arange(prior, dtype=np.int32), np.array([prior], np.int32), np.array([1], np.int32),
@@ -199,7 +199,7 @@ def _mixed(kinds, T=1024, B=8, prior=128):
     from engines.qwen3_6_35b_a3b.kernels.mixed_step import load_mixed
     bf = ml_dtypes.bfloat16
     D, V = 2048, 4096
-    i32 = lambda a: np.asarray(a, np.int32)  # noqa: E731
+    i32 = lambda a: np.asarray(a, np.int32)
     args = [i32(np.arange(T)), i32(np.arange(prior, prior + T)), i32([[T]]), i32(np.arange(prior, prior + T)),
             i32(np.arange(prior)), i32([prior]), i32([1]), build_mask_pack().astype(np.float32),
             i32(np.zeros(B)), i32(np.full(B, prior)), i32(np.arange(2048, 2048 + B)),

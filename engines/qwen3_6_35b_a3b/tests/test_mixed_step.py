@@ -16,14 +16,36 @@ nki = pytest.importorskip("nki", reason="needs NKI")
 pytest.importorskip("nkilib", reason="needs nkilib")
 torch = pytest.importorskip("torch")
 
-from engines.qwen3_6_35b_a3b.tests import test_prefill as TP_  # noqa: E402
-from engines.qwen3_6_35b_a3b.tests.test_prefill import (  # noqa: E402
-    CHUNK, CONV, D, DK, DV, HD, HQ, HV, N_REAL, PRIOR, SCRATCH, SLOT, STATE_SLOTS, TPS, V,
-    Model, bf, dh_tol, f32, moe_golden, rbf,
+from engines.qwen3_6_35b_a3b.tests import test_prefill as TP_
+from engines.qwen3_6_35b_a3b.tests.test_prefill import (
+    CHUNK,
+    CONV,
+    DK,
+    DV,
+    HD,
+    HQ,
+    HV,
+    N_REAL,
+    PRIOR,
+    SCRATCH,
+    SLOT,
+    TPS,
+    D,
+    Model,
+    V,
+    bf,
+    dh_tol,
+    f32,
+    moe_golden,
+    rbf,
 )
-from engines.qwen3_6_35b_a3b.tests.test_step import norm_1p_head, rms1p, rope  # noqa: E402
-from engines.qwen3_6_35b_a3b.tests.test_validate_gdn import (  # noqa: E402
-    proj, rel_l2, run_golden, step_golden, warm_state,
+from engines.qwen3_6_35b_a3b.tests.test_step import norm_1p_head, rms1p, rope
+from engines.qwen3_6_35b_a3b.tests.test_validate_gdn import (
+    proj,
+    rel_l2,
+    run_golden,
+    step_golden,
+    warm_state,
 )
 
 warnings.filterwarnings("ignore")

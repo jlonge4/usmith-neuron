@@ -18,10 +18,10 @@ nki = pytest.importorskip("nki", reason="needs NKI")
 pytest.importorskip("nkilib", reason="needs nkilib")
 torch = pytest.importorskip("torch")
 
-import ml_dtypes  # noqa: E402
+import ml_dtypes
 
-from engines.qwen3_6_35b_a3b.ref_common import rope_cos_sin  # noqa: E402
-from engines.qwen3_6_35b_a3b.tests.test_step import (  # noqa: E402
+from engines.qwen3_6_35b_a3b.ref_common import rope_cos_sin
+from engines.qwen3_6_35b_a3b.tests.test_step import (
     attn_rank,
     gdn_rank,
     norm1p,
@@ -30,7 +30,12 @@ from engines.qwen3_6_35b_a3b.tests.test_step import (  # noqa: E402
     rope,
     silu,
 )
-from engines.qwen3_6_35b_a3b.tests.test_validate_gdn import proj, rel_l2, run_golden, warm_state  # noqa: E402
+from engines.qwen3_6_35b_a3b.tests.test_validate_gdn import (
+    proj,
+    rel_l2,
+    run_golden,
+    warm_state,
+)
 
 warnings.filterwarnings("ignore")
 TPS, D = 2, 2048

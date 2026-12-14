@@ -21,7 +21,10 @@ from __future__ import annotations
 import nki.isa as nisa
 import nki.language as nl
 
-from engines.qwen3_6_35b_a3b.kernels.mixed_attention import attention_chunk_body, attention_decode_body
+from engines.qwen3_6_35b_a3b.kernels.mixed_attention import (
+    attention_chunk_body,
+    attention_decode_body,
+)
 from engines.qwen3_6_35b_a3b.kernels.mixed_gdn import gdn_chunk_body, gdn_decode_body
 from engines.qwen3_6_35b_a3b.kernels.moe_prefill import moe_prefill
 from engines.qwen3_6_35b_a3b.kernels.prefill import (
@@ -36,7 +39,6 @@ from engines.qwen3_6_35b_a3b.kernels.step import (
     CONV,
     CONV_C,
     CONV_R,
-    D,
     DK,
     DV,
     GDN_N,
@@ -49,6 +51,7 @@ from engines.qwen3_6_35b_a3b.kernels.step import (
     TOPK,
     TP,
     ZW,
+    D,
     slot_rows,
     slot_store,
 )
@@ -187,8 +190,8 @@ def mixed_source(kinds, chunk, bsz, prior_max_c, prior_max_d, tp=TP):
         f"def mixed_step({sig}):",
         f"    T, B = {chunk}, {bsz}",
         f"    group = ncc.ReplicaGroup([list(range({tp}))])",
-        "    hc, cos_c, sin_c, hd, cos_d, sin_d = prep_mixed(tokens_c, positions_c, tokens_d, positions_d, embed, "
-        "cos_table, sin_table)",
+        ("    hc, cos_c, sin_c, hd, cos_d, sin_d = prep_mixed(tokens_c, positions_c, tokens_d, positions_d, embed, "
+         "cos_table, sin_table)"),
         *body,
         f"    hc_out = nl.ndarray((T, {D}), dtype=nl.bfloat16, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)",
         "    for q in range(T // 128):",

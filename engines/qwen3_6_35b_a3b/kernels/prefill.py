@@ -28,7 +28,6 @@ from engines.qwen3_6_35b_a3b.kernels.step import (
     CONV,
     CONV_C,
     CONV_R,
-    D,
     DK,
     DV,
     EPS,
@@ -42,7 +41,8 @@ from engines.qwen3_6_35b_a3b.kernels.step import (
     TOPK,
     TP,
     ZW,
-    head_body,
+    D,
+    head_body,  # noqa: F401  (re-exported: generated prefill programs import it from this module)
     slot_rows,
     slot_store,
 )
