@@ -134,8 +134,12 @@ impl PagedKv {
     /// Whether this program can run a step whose chunk starts at `start` (cached prefix) and whose
     /// decode rows sit at positions up to `max_decode_pos`.
     pub fn fits(&self, start: i32, max_decode_pos: i32) -> bool {
-        // prior 0: no cached prefix, so only a chunk that starts at position 0 fits
-        self.prior >= start.max(0) as usize && (self.ctx == 0 || self.ctx > max_decode_pos.max(0) as usize)
+        // prior 0: no cached prefix, so only a chunk that starts at position 0 fits. A program with a prefix
+        // buffer gathers every decode row's prefix into it too (`step_input_bytes`), so those must fit as well.
+        let dec = max_decode_pos.max(0) as usize;
+        self.prior >= start.max(0) as usize
+            && (self.prior == 0 || self.prior >= dec)
+            && (self.ctx == 0 || self.ctx > dec)
     }
 }
 
@@ -800,6 +804,28 @@ mod tests {
                 .prior,
             3840
         );
+    }
+
+    #[test]
+    fn capped_prior_mixed_variant_is_skipped_when_a_decode_row_is_past_its_prior() {
+        let neffs: HashMap<String, String> = [
+            ("a".to_string(), "a.neff".to_string()),
+            ("b".to_string(), "b.neff".to_string()),
+        ]
+        .into();
+        let progs: HashMap<String, ProgramSpec> = serde_json::from_str(
+            r#"{"mixed:8": {"calls": [{"neff": "a"}], "paged_kv": {"heads": 1, "page_size": 16, "prior": 3840, "chunk": 256}},
+                "mixed:8@p1024": {"calls": [{"neff": "b"}], "paged_kv": {"heads": 1, "page_size": 16, "prior": 1024, "chunk": 256}}}"#,
+        )
+        .unwrap();
+        let (plans, index, _) = super::plans(&progs, &neffs).unwrap();
+        let v = &index[&(Phase::Mixed, 8)];
+        let prior = |start: i32, dec: i32| {
+            plans[pick(v, |i| plans[i].paged_kv.as_ref().unwrap().fits(start, dec))].paged_kv.as_ref().unwrap().prior
+        };
+        assert_eq!(prior(0, 1024), 1024); // chunk and every decode row inside the capped prefix
+        assert_eq!(prior(0, 1025), 3840); // a decode row past 1024: the capped variant cannot hold its prefix
+        assert_eq!(prior(1025, 10), 3840);
     }
 
     #[test]
