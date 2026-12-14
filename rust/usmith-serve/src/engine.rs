@@ -256,7 +256,10 @@ impl Engine {
     fn pick_prefill_bucket(&self, remaining: usize, start: usize) -> Option<usize> {
         let fits = |b: usize| start == 0 || self.prefill_prior.get(&b).is_some_and(|&p| p >= start);
         let ok: Vec<usize> = self.prefill_buckets.iter().copied().filter(|&b| fits(b)).collect();
-        ok.iter().copied().find(|&b| b >= remaining).or_else(|| ok.last().copied())
+        ok.iter()
+            .copied()
+            .find(|&b| b >= remaining)
+            .or_else(|| ok.last().copied())
     }
 
     pub fn with_mixed(mut self, chunk: Option<usize>) -> Self {
@@ -538,7 +541,10 @@ impl Engine {
         let ps = self.lay.page_size;
         let mpp = self.lay.max_pages_per_seq;
         let bmax = *self.decode_buckets.last().unwrap();
-        if self.mixed_prior.is_some_and(|p| self.waiting.front().unwrap().prefilled > p) {
+        if self
+            .mixed_prior
+            .is_some_and(|p| self.waiting.front().unwrap().prefilled > p)
+        {
             return Ok(None); // the mixed program cannot attend to this chunk's prefix: prefill_step takes it
         }
         let mut batch: Vec<usize> = Vec::with_capacity(self.running.len());
@@ -809,11 +815,17 @@ mod tests {
     fn prefill_bucket_follows_the_chunk_start() {
         // bucket 16 holds only a 12-token prefix: a chunk starting at 16 must not take it
         let (e, log) = engine(vec![1], vec![4, 8, 16]);
-        let mut e = e.with_back_pad(true).with_prefill_prior(HashMap::from([(4, 28), (8, 20), (16, 12)]));
+        let mut e = e
+            .with_back_pad(true)
+            .with_prefill_prior(HashMap::from([(4, 28), (8, 20), (16, 12)]));
         e.submit((1..=30).collect(), 1, true, None).unwrap();
         e.run_until_idle(100).unwrap();
         let l = log.lock().unwrap();
-        let pre: Vec<(usize, i32)> = l.iter().filter(|c| c.0 == Phase::Prefill).map(|c| (c.1, c.3[0])).collect();
+        let pre: Vec<(usize, i32)> = l
+            .iter()
+            .filter(|c| c.0 == Phase::Prefill)
+            .map(|c| (c.1, c.3[0]))
+            .collect();
         assert_eq!(pre, vec![(16, 0), (8, 16), (4, 24), (4, 28)]);
         assert_eq!(e.completed.len(), 1);
     }

@@ -1,0 +1,18 @@
+# Trainium2 (`trn2.3xlarge`) chip and runtime facts
+
+Chip- and SDK-level facts measured on `trn2.3xlarge` (Neuron SDK 2.34, NKI 0.8). Model- or engine-specific kernel quirks belong in `engines/<engine>/NOTES.md`.
+
+## Host, memory and runtime
+
+| Fact | Evidence |
+|---|---|
+| Compile and serve at LNC1: `NEURON_LOGICAL_NC_CONFIG=1`. At default LNC2, nkilib's gather fails at B=1 (`index size (1) must be divisible by num_shards (2)`). | compile error, 2026-12-09 |
+| LNC1 exposes 8 NeuronCores sharing HBM capacity in pairs (0-1, 2-3, 4-5, 6-7): core 1 failed to allocate while core 0 held 17 GB; core 4 worked. | serve logs, 2026-12-09 |
+| A process must own both cores of an HBM pair: with `NEURON_RT_VISIBLE_CORES=0` alone, loading a NEFF fails with `TDRV:tdrv_scratchpad_model_init current process does not own all physical cores on HBM, while enabled optimizations assume otherwise`. Use `NEURON_RT_VISIBLE_CORES=0-1` and run on core 0. | prefill stage timing, 2026-12-10 |
+| All-core HBM roof: 1 core alone 622 GB/s, 2 cores of a pair 320 GB/s each, all 8 cores 311 GB/s each (2.49 TB/s chip). Measure with every core copying at once. | `scripts/probe/hbm_roof.py`, 2026-12-11 |
+| `nki.execute` writes `$NKI_ARTIFACTS_DIR/kernel.neff`, then raises `ImportError` (no nrtpy in container); Rust `nrt` runs the NEFF. | every compile |
+| NKI parses kernel source from a `.py` file; generated kernels must be written to disk and imported. | `device.py:layers_source` |
+| Collective NEFFs require `NEURON_RT_ROOT_COMM_ID` (`127.0.0.1:<port>` on one node) and concurrent first-execution across all rank threads (serial scheduling deadlocks CCOM bootstrap). | commit `d8918d5`, T034 |
+| At LNC1 with `NKI_LNC1_SHARED_HBM=1`, `nl.shared_hbm` is one buffer shared by both cores of an HBM pair (0-1, 2-3, ...); private `nl.hbm` is per core. TP across paired cores at LNC1 must not write intermediates to `nl.shared_hbm` (enforced by `usmith lint`). | 1-layer TP4 runner, T015 |
+| 8-rank 8 KB all-reduce: 8-11 us idle, 21-33 us when weight DMAs run concurrently. HBM store+reload of an 8 KB tile costs ~15 us on critical path. | 4-layer TP8 profile, 2026-12-11 |
+| DMA lint cutoffs (`usmith/hw.py: TRN2_LNC1/LNC2`): `min_dma_row_bytes=512`, `min_dma_bulk_bytes=64 KiB`, `max_static_dmas=128`. | row-size probe T032, T014 |

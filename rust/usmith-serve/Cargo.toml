@@ -25,9 +25,6 @@ neuron = []
 name = "nrt_probe"
 required-features = ["neuron"]
 
-[profile.release]
-debug = 1
-
 [[example]]
 name = "nrt_probe_tp"
 required-features = ["neuron"]
@@ -43,3 +40,6 @@ required-features = ["neuron"]
 [[example]]
 name = "nrt_run_tp"
 required-features = ["neuron"]
+
+[profile.release]
+debug = 1

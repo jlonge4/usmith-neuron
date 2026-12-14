@@ -8,10 +8,11 @@ version = "0.1.0"
 description = "µSmith for Trainium: an agentic factory for specialized Neuron serving engines"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["numpy>=1.26", "pyyaml>=6", "aiohttp>=3.9"]
+dependencies = ["numpy>=1.26", "pyyaml>=6", "aiohttp>=3.9", "pydantic>=2.0"]
 
 [project.optional-dependencies]
 test = ["pytest>=8", "torch>=2.4", "transformers>=4.51"]
+lint = ["ruff>=0.9", "ty", "vulture>=2.14"]
 hf = ["safetensors>=0.4", "transformers>=4.51", "ml_dtypes>=0.4", "tokenizers>=0.20"]
 plot = ["matplotlib>=3.8"]
 gates = ["datasets>=2.19"]
@@ -25,9 +26,24 @@ include = ["usmith*", "engines*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
-[tool.ty.environment]
-python = "~/.venvs/usmith"
+[tool.ruff]
+target-version = "py310"
 
 [tool.ty.analysis]
-# optional extras (hf, gates, plot): imported lazily where they are used
-allowed-unresolved-imports = ["nkilib", "nkilib.**", "torch", "tokenizers", "safetensors", "safetensors.**", "transformers", "datasets", "matplotlib", "matplotlib.**"]
+# device-only (nki/nkilib) and optional extras (hf, gates, plot): imported lazily where used
+allowed-unresolved-imports = [
+    "nki", "nki.**", "nkilib", "nkilib.**",
+    "ml_dtypes",
+    "torch", "tokenizers", "safetensors", "safetensors.**",
+    "transformers", "datasets", "matplotlib", "matplotlib.**",
+]
+
+[tool.ty.rules]
+# Device-only `ty: ignore[...]` comments on nki calls are active on Trainium hosts where nki is installed
+unused-ignore-comment = "ignore"
+
+[tool.vulture]
+paths = ["usmith", "engines", "tests", ".github/vulture_whitelist.py"]
+exclude = ["usmith/schemas.py"]
+ignore_decorators = ["@nki.jit", "@field_validator", "@model_validator"]
+min_confidence = 60

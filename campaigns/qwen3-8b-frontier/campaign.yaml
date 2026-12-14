@@ -7,6 +7,11 @@ hardware: trn3-lnc1                   # usmith.hw name; trn2-lnc2 if the host is
 roofs: roofs.json                     # measured roofs written in Phase 0 (overrides spec values)
 engine: engines.qwen3_8b.engine
 
+references:                           # inspected during project init before editing engines/
+  - usmith/models/qwen3.py
+  - usmith/kernels/reference.py
+  - nkilib
+
 layout:                               # per TP rank
   tp: 4
   page_size: 32

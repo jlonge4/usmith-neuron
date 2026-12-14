@@ -58,20 +58,27 @@ def test_tactics_log(tmp_path):
 
 
 def test_kept_change_needs_prediction_or_correctness_reason(tmp_path):
-    kw = dict(direction="fused moe", outcome="kept", before=1.0, after=1.0)
+    def add_kept(category: str, *, predicted_ms: float | None = None, floor_ms: float | None = None,
+                 basis: str = "", correctness_only: str = ""):
+        return tactics.add(
+            tmp_path, direction="fused moe", category=category, outcome="kept", before=1.0, after=1.0,
+            predicted_ms=predicted_ms, floor_ms=floor_ms, basis=basis, correctness_only=correctness_only,
+        )
+
     with pytest.raises(ValueError, match="--predicted-ms, --floor-ms, --basis"):
-        tactics.add(tmp_path, category="kernel", **kw)
+        add_kept("kernel")
     with pytest.raises(ValueError, match="--basis"):
-        tactics.add(tmp_path, category="deployment", predicted_ms=40.0, floor_ms=38.0, **kw)
+        add_kept("deployment", predicted_ms=40.0, floor_ms=38.0)
     with pytest.raises(ValueError, match="exclusive"):
-        tactics.add(tmp_path, category="kernel", predicted_ms=40.0, floor_ms=38.0, basis="b",
-                    correctness_only="lint", **kw)
+        add_kept("kernel", predicted_ms=40.0, floor_ms=38.0, basis="b", correctness_only="lint")
     with pytest.raises(ValueError, match="positive"):
-        tactics.add(tmp_path, category="between", predicted_ms=0.0, floor_ms=38.0, basis="b", **kw)
-    # allowed: a prediction, a correctness-only reason, any serving change, and dropped/inconclusive entries
-    tactics.add(tmp_path, category="kernel", predicted_ms=40.0, floor_ms=38.0, basis="one moe_cte call", **kw)
-    tactics.add(tmp_path, category="between", correctness_only="HBM-pair lint, no step-time change", **kw)
-    tactics.add(tmp_path, category="serving", **kw)
+        add_kept("between", predicted_ms=0.0, floor_ms=38.0, basis="b")
+    with pytest.raises(ValueError, match="--predicted-ms, --floor-ms, --basis"):
+        add_kept("serving")
+    # allowed: a prediction (W/Q or usmith law), a correctness-only reason, and dropped/inconclusive entries
+    add_kept("kernel", predicted_ms=40.0, floor_ms=38.0, basis="one moe_cte call")
+    add_kept("between", correctness_only="HBM-pair lint, no step-time change")
+    add_kept("serving", predicted_ms=11.45, floor_ms=8.67, basis="usmith law C=512 mixed chunk at B=8")
     tactics.add(tmp_path, direction="tiled moe_tkg", category="kernel", outcome="dropped")
     md = (tmp_path / "TACTICS.md").read_text()
     assert "correctness only (no step-time change): HBM-pair lint" in md
@@ -84,7 +91,7 @@ def test_prediction_gap_warning():
     assert tactics.prediction_warning(None, 38.0) is None
     # the T008 case: a 3072-token chunk tiled through moe_tkg re-reads the experts 24 times
     w = tactics.prediction_warning(24 * 27.0, 37.5)
-    assert w.startswith("PREDICTION GAP") and "17.3x" in w and "re-read weights" in w
+    assert w is not None and w.startswith("PREDICTION GAP") and "17.3x" in w and "re-read weights" in w
 
 
 def test_tactic_cli_prints_gap_warning(tmp_path, capsys):

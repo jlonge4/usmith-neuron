@@ -11,6 +11,12 @@
   usmith gates    CAMPAIGN [--milestone]         correctness gates
   usmith bench    ...                            fixed-concurrency benchmark (any OpenAI server)
   usmith pareto   results.jsonl ... --engine usmith --baselines vllm-neuron sglang-neuron
+  usmith orient   [CAMPAIGN]                     compact boot/post-compaction briefing (status + all tactics)
+  usmith refs     status|mark CAMPAIGN ...       project-init reference-library inspection gate
+  usmith lint     PATHS...                       static LNC1 HBM-pair and DMA-count/row-size kernel lints
+  usmith hook     session-start|pre-edit|...     Claude Code mechanical hook entrypoint
+  usmith law      ...                            Level-3 closed-form serving law (dense & MoE)
+  usmith sweep    ...                            CPU discrete-event scheduler sweep
 """
 from __future__ import annotations
 
@@ -20,9 +26,9 @@ import sys
 from pathlib import Path
 
 
-def _campaign(path, hardware=None, tp=None):
+def _campaign(path, hardware=None, tp=None, moe_layout=None):
     from .campaign import load
-    return load(path, hardware, tp)
+    return load(path, hardware, tp, moe_layout)
 
 
 def cmd_programs(a):
@@ -36,7 +42,7 @@ def cmd_programs(a):
 
 def cmd_entitle(a):
     from .entitle import entitle, gap
-    c = _campaign(a.campaign, a.hardware, a.tp)
+    c = _campaign(a.campaign, a.hardware, a.tp, getattr(a, "moe_layout", None))
     p = c.programs()[(a.phase, a.bucket)]
     ctx = {"kv_len": a.kv_len} if a.phase == "decode" else {"prefix": a.prefix}
     e = entitle(p, c.hw, ctx)
@@ -63,8 +69,9 @@ def cmd_attribute(a):
 
     from .entitle import attribute, entitle
     from .profile.neuron import _num, by_source_file, group_rows, read_instructions
-    c = _campaign(a.campaign, a.hardware, a.tp)
-    e = entitle(c.programs()[(a.phase, a.bucket)], c.hw, {"kv_len": a.kv_len})
+    c = _campaign(a.campaign, a.hardware, a.tp, getattr(a, "moe_layout", None))
+    ctx = {"kv_len": a.kv_len} if a.phase == "decode" else {"prefix": a.prefix}
+    e = entitle(c.programs()[(a.phase, a.bucket)], c.hw, ctx)
     mod, _, attr = a.map.partition(":")
     mapping = getattr(importlib.import_module(mod), attr)
     rows = read_instructions(a.profile_dir)
@@ -103,14 +110,32 @@ def cmd_export(a):
           f"resident={len(m['resident'])} tensors")
 
 
+DISPATCH_COMMANDS = {
+    "tactic": "usmith.loop.tactics",
+    "gates": "usmith.loop.gates",
+    "bench": "usmith.bench.client",
+    "pareto": "usmith.bench.pareto",
+    "brief": "usmith.loop.brief",
+    "lease": "usmith.loop.lease",
+    "audit": "usmith.loop.audit",
+    "timeline": "usmith.profile.timeline",
+    "orient": "usmith.loop.orient",
+    "refs": "usmith.loop.refs",
+    "lint": "usmith.graph.dma_lint",
+    "hook": "usmith.loop.hooks",
+    "law": "usmith.serving_law",
+    "sweep": "usmith.sched_sim",
+}
+BUILTIN_COMMANDS = ("programs", "entitle", "attribute", "lower", "export")
+INTERNAL_COMMANDS = ("hook",)
+USER_COMMANDS = tuple(sorted((set(DISPATCH_COMMANDS) | set(BUILTIN_COMMANDS)) - set(INTERNAL_COMMANDS)))
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    if argv and argv[0] in ("tactic", "gates", "bench", "pareto", "brief", "lease", "audit", "timeline"):
-        mod = {"tactic": "usmith.loop.tactics", "gates": "usmith.loop.gates", "bench": "usmith.bench.client",
-               "pareto": "usmith.bench.pareto", "brief": "usmith.loop.brief", "lease": "usmith.loop.lease",
-               "audit": "usmith.loop.audit", "timeline": "usmith.profile.timeline"}[argv[0]]
+    if argv and argv[0] in DISPATCH_COMMANDS:
         import importlib
-        return importlib.import_module(mod).main(argv[1:])
+        return importlib.import_module(DISPATCH_COMMANDS[argv[0]]).main(argv[1:])
     ap = argparse.ArgumentParser(prog="usmith", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("programs")
@@ -128,17 +153,20 @@ def main(argv=None):
     e.add_argument("--target-ms", type=float, help="goal step time: report whether it is at or above the floor")
     e.add_argument("--hardware", help="usmith.hw name, overriding campaign.yaml (e.g. trn2-lnc1)")
     e.add_argument("--tp", type=int, help="TP degree, overriding the campaign layout")
+    e.add_argument("--moe-layout", choices=["tp", "ep"], help="MoE layout, overriding the campaign layout")
     e.set_defaults(fn=cmd_entitle)
     at = sub.add_parser("attribute", help="profile rows -> per-node span, bytes and %% of roof vs floors")
     at.add_argument("campaign")
     at.add_argument("--profile-dir", required=True, help="neuron-explorer parquet directory")
     at.add_argument("--map", required=True, help="module:dict of source file -> node, e.g. engines.<engine>.profile_map:LAYER0")
-    at.add_argument("--phase", choices=["decode"], default="decode")
+    at.add_argument("--phase", choices=["decode", "prefill"], default="decode")
     at.add_argument("--bucket", type=int, default=1)
     at.add_argument("--kv-len", type=int, default=2048)
+    at.add_argument("--prefix", type=int, default=0)
     at.add_argument("--measured-us", type=float, help="default: the profile's span")
     at.add_argument("--hardware")
     at.add_argument("--tp", type=int)
+    at.add_argument("--moe-layout", choices=["tp", "ep"], help="MoE layout, overriding the campaign layout")
     at.set_defaults(fn=cmd_attribute)
     lo = sub.add_parser("lower")
     lo.add_argument("campaign")

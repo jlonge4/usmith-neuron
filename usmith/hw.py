@@ -48,6 +48,11 @@ class Hardware:
     # per-collective fixed latency (s) at small message sizes, keyed by op.
     # Small decode collectives are latency-bound, not bandwidth-bound.
     collective_latency: dict = field(default_factory=dict)
+    # Static DMA lint cutoffs for this chip/LNC (methodology/hw/<chip>.md):
+    # short contiguous rows below min_dma_row_bytes hurt HBM efficiency on bulk transfers >= min_dma_bulk_bytes.
+    min_dma_row_bytes: int = 512
+    min_dma_bulk_bytes: int = 64 * 1024
+    max_static_dmas: int = 128
 
     def peak(self, dtype: str) -> float:
         try:
@@ -69,30 +74,34 @@ class Hardware:
         ``hardware`` names the target the roofs were measured on. A file measured on other hardware
         is not applied (returns ``self`` unchanged): a trn2 roof must not override a trn3 entry.
         """
-        data = json.loads(Path(path).read_text())
-        if data.get("hardware", self.name) != self.name:
+        from .schemas import RoofConfig
+        raw = json.loads(Path(path).read_text())
+        if "hardware" not in raw:
+            raw = {**raw, "hardware": self.name}
+        cfg = RoofConfig.model_validate(raw)
+        if cfg.hardware != self.name:
             return self
-        note = data.get("note", f"measured ({Path(path).name})")
+        note = cfg.note or f"measured ({Path(path).name})"
         hw = self
-        if "hbm_bw" in data:
-            bw = float(data["hbm_bw"])
+        if cfg.hbm_bw is not None:
+            bw = cfg.hbm_bw
             n = note
             if self.hbm_bw.source == "spec" and bw > 1.2 * self.hbm_bw.value:
                 # A per-core roof above the per-core share of the chip spec was measured with idle neighbours:
                 # every core of a TP deployment loads HBM at once, so the floor would be too optimistic.
                 n = f"{ROOF_ABOVE_SPEC} {note}"
             hw = replace(hw, hbm_bw=Roof(bw, "measured", n))
-        if "te_peak" in data:
+        if cfg.te_peak:
             te = dict(hw.te_peak)
-            for dt, v in data["te_peak"].items():
-                te[dt] = Roof(float(v), "measured", note)
+            for dt, v in cfg.te_peak.items():
+                te[dt] = Roof(v, "measured", note)
             hw = replace(hw, te_peak=te)
-        if "link_bw" in data:
-            hw = replace(hw, link_bw=Roof(float(data["link_bw"]), "measured", note))
-        if "collective_latency" in data:
+        if cfg.link_bw is not None:
+            hw = replace(hw, link_bw=Roof(cfg.link_bw, "measured", note))
+        if cfg.collective_latency:
             lat = dict(hw.collective_latency)
-            for op, v in data["collective_latency"].items():
-                lat[op] = Roof(float(v), "measured", note)
+            for op, v in cfg.collective_latency.items():
+                lat[op] = Roof(v, "measured", note)
             hw = replace(hw, collective_latency=lat)
         return hw
 
@@ -124,6 +133,9 @@ TRN2_LNC1 = Hardware(
     # No collective latency here: measure it on the host and put it in roofs.json
     # ("collective_latency"). Until then entitle warns that collective floors are bandwidth only.
     link_bw=Roof(0.64e12, "spec", "trn2-lnc2 within-node link 1.28 TB/s per LNC2 rank / 2 physical cores"),
+    min_dma_row_bytes=512,
+    min_dma_bulk_bytes=64 * 1024,
+    max_static_dmas=128,
 )
 
 # Trainium2, LNC=2 (default). Profiler metadata from a trn2 host (as used by
@@ -146,6 +158,9 @@ TRN2_LNC2 = Hardware(
         "all_gather": Roof(3.3e-6, "measured", "nccom-test all_gather g=4 on_chip, 256 B"),
         "reduce_scatter": Roof(8.5e-6, "measured", "nccom-test reduce_scatter g=4 on_chip, 256 B"),
     },
+    min_dma_row_bytes=512,
+    min_dma_bulk_bytes=64 * 1024,
+    max_static_dmas=128,
 )
 
 # Trainium3, LNC=1. Published per-chip ceilings / 8 cores (equal shares):
@@ -163,6 +178,9 @@ TRN3_LNC1 = Hardware(
         "all_reduce": Roof(3.7e-6, "measured", "nccom-test all_reduce g=8 on_chip, 256 B"),
         "all_gather": Roof(3.7e-6, "spec", "assumed = all_reduce; no record"),
     },
+    min_dma_row_bytes=512,
+    min_dma_bulk_bytes=64 * 1024,
+    max_static_dmas=128,
 )
 
 HARDWARE = {hw.name: hw for hw in (TRN2_LNC1, TRN2_LNC2, TRN3_LNC1)}

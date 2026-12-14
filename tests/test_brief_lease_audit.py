@@ -111,7 +111,8 @@ def test_stop_rule_after_three_unkept(tmp_path):
         tactics.add(tmp_path, direction=d, category="kernel", outcome="dropped")
     assert tactics.stop_message(tmp_path) is None
     tactics.add(tmp_path, direction="d", category="kernel", outcome="inconclusive")
-    assert tactics.unkept_streak(tmp_path) == 3 and "STOP RULE" in tactics.stop_message(tmp_path)
+    msg = tactics.stop_message(tmp_path)
+    assert tactics.unkept_streak(tmp_path) == 3 and msg is not None and "STOP RULE" in msg
     tactics.add(tmp_path, direction="e", category="kernel", outcome="kept", before=2.0, after=1.0,
                 correctness_only="test entry")
     assert tactics.stop_message(tmp_path) is None

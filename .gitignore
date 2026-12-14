@@ -5,5 +5,7 @@ build/
 *.neff
 *.ntff
 campaigns/*/gates/
+campaigns/*/entitle/*.json
+.usmith/
 bench_results.jsonl
 target/
