@@ -35,6 +35,14 @@ test_moe_decode + test_moe_prefill 10/10, test_prefill + test_mixed_step 4/4, te
 of those finished (the rollout was stopped: one process launch per step; it passes in the simulator;
 the in-place test cannot pass with copied inputs). test_step: g and ga h 8.3e-3 / 9.1e-3 pass.
 
+## End to end (2026-12-14, `qwen36-moe` 5648333, Rust engine over libnrt, TP8 LNC1 trn2.3xlarge)
+
+40-layer `decode:1` and `prefill:1024` NEFFs (prior 4096) from the real checkpoint export; coherent
+greedy text (short prompts identical through decode-only and prefill paths; a 1944-token prompt runs
+as two chunks). c=1, ISL 1024, OSL 512, 120 s (`bench/tp8_c1_isl1024_osl512_r1.jsonl`): 76.1 tok/s
+per user p50 (TPOT ~13.1 ms), TTFT p50 0.245 s / p90 0.262 s, 18 requests. Accuracy gates vs HF not
+run yet; no tuned baseline measured. Not built: decode:8, mixed:8, prefill:2048/3072.
+
 ## Kernels (engines/qwen3_6_35b_a3b/kernels)
 
 | kernel | state |
@@ -79,7 +87,7 @@ length (`test_chunk_state_error_over_gdn_cte_floor`). The chunk rec state is in/
 2. Device: `prefill.py` N/2N layer builds -> per-layer time, TTFT vs vllm-neuron PR #68 (228.9 ms).
 3. Device: mixed step N/2N timing vs the 38.66 ms floor (B=8 + C=1024).
 4. Decide the conv-state device check (exact bf16 vs a relative bound) and the attention-only bound.
-5. 40-layer build, checkpoint export, Rust engine, accuracy gates, c=1 bench.
+5. Accuracy gates vs HF; decode:8 + mixed:8 builds for continuous batching; c=8 bench.
 
 ## Questions for the human
 
