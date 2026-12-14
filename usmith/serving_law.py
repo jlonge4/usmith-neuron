@@ -1,0 +1,288 @@
+"""Level-3 serving entitlement: closed-form law for mixed prefill + decode steps.
+
+Ported and generalized from neuron-sched-lab (usmith/law.py), extended with an
+explicit ``chunk_fixed_ms`` term for MoE models where every chunk streams nearly
+all experts regardless of chunk size (usmith-neuron#6):
+
+  t(B) = alpha + beta * B                              decode step with B rows
+  g(c, P) = chunk_fixed_ms + gamma * c + delta * c * P extra time a c-token chunk adds at prior P
+  C(I) = sum_{chunks} g(c_i, P_i)                      prefill time one request adds to the batch
+
+At saturation (B slots busy, closed loop, O output tokens):
+  TPOT  solves  TPOT * (1 - B * C / (O * TPOT + TTFT)) = t(B)
+  tok/s = 1000 * B * O / (TTFT + O * TPOT)             (Little's law)
+  ITL_max = t(B) + g(c, P)                             (worst decode gap carrying a chunk)
+  B*(tau) = (tau - alpha) / (beta + C / O)             (best batch for TPOT target tau)
+  c*(L)   = (L - t(B) - chunk_fixed_ms) / (gamma + delta * P)
+
+Can be parameterized either from measured `/stats` JSON files or directly from
+CPU-only ``usmith entitle`` floors before compiling a single NEFF.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+from pydantic import Field
+
+from .schemas import StrictModel
+
+TRN2_PRICE_PER_HOUR = 2.235  # trn2.3xlarge EC2 Capacity Block rate
+
+
+class ServingLaw(StrictModel):
+    name: str = ""
+    t1: float = Field(gt=0)                             # decode step at B=1 (ms)
+    t_ref: float = Field(gt=0)                          # decode step at B=b_ref (ms)
+    b_ref: int = Field(default=8, gt=1)
+    mixed: float | None = Field(default=None, gt=0)     # mixed step: chunk + b_ref decode rows (ms)
+    prefill_ref_ms: float | None = Field(default=None, gt=0)  # prefill-only step when mixed is None
+    prefill_ref_tokens: int = Field(default=1024, gt=0)
+    chunk: int = Field(default=256, gt=0)
+    chunk_fixed_ms: float = Field(default=0.0, ge=0.0)  # fixed per-chunk cost (e.g., MoE expert stream)
+    gamma_override: float | None = Field(default=None, ge=0.0)
+    delta: float = Field(default=0.00197 / 256, ge=0.0) # prior-context cost per chunk token per prior token
+    avg_prior_1024: float = Field(default=384.0, ge=0.0)
+
+    @property
+    def beta(self) -> float:
+        return (self.t_ref - self.t1) / (self.b_ref - 1)
+
+    @property
+    def alpha(self) -> float:
+        return self.t1 - self.beta
+
+    def t(self, b: float) -> float:
+        return self.alpha + self.beta * b
+
+    @property
+    def gamma(self) -> float:
+        if self.gamma_override is not None:
+            return self.gamma_override
+        if self.mixed is None:
+            return 0.0
+        extra = self.mixed - self.t_ref - self.chunk_fixed_ms - self.delta * self.chunk * self.avg_prior_1024
+        return max(0.0, extra / self.chunk)
+
+    def g(self, c: float, prior: float) -> float:
+        return self.chunk_fixed_ms + self.gamma * c + self.delta * c * prior
+
+    def C(self, isl: int, c: int | None = None) -> float:
+        """Total extra prefill time one request adds to the running batch."""
+        if self.mixed is None:
+            if self.prefill_ref_ms is None:
+                raise ValueError("non-mixing law requires prefill_ref_ms")
+            return self.prefill_ref_ms * isl / self.prefill_ref_tokens
+        c = c or self.chunk
+        return sum(self.g(min(c, isl - p), p) for p in range(0, isl, c))
+
+    def ttft(self, isl: int, b: int = 8, c: int | None = None) -> float:
+        """No queueing: prompt chunks in back-to-back steps plus one step of wait."""
+        c = c or self.chunk
+        if self.mixed is None:
+            if self.prefill_ref_ms is None:
+                raise ValueError("non-mixing law requires prefill_ref_ms")
+            return self.prefill_ref_ms * isl / self.prefill_ref_tokens + self.t(b)
+        return sum(self.t(b) + self.g(min(c, isl - p), p) for p in range(0, isl, c)) + self.t(b)
+
+    def lane(self, isl: int, b: int = 8, c: int | None = None) -> float:
+        return self.ttft(isl, b, c) - self.t(b)
+
+    def tpot(self, b: int, isl: int, osl: int, ttft: float | None = None, c: int | None = None) -> float:
+        tt = self.ttft(isl, b, c) if ttft is None else ttft
+        C_val, tb = self.C(isl, c), self.t(b)
+        x = tb
+        for _ in range(100):
+            denom = 1.0 - b * C_val / (osl * x + tt)
+            if denom <= 1e-6:
+                return float("inf")
+            x = tb / denom
+        return x
+
+    def ttft_queued(self, b: int, isl: int, osl: int, c: int | None = None) -> float:
+        """Own prefill plus M/D/1 wait for the prefill lane."""
+        S, tt0 = self.lane(isl, b, c), self.ttft(isl, b, c)
+        tt = tt0
+        for _ in range(100):
+            tp = self.tpot(b, isl, osl, ttft=tt, c=c)
+            lam = b / (tt + osl * tp)
+            rho = lam * S
+            if rho >= 0.999:
+                return float("inf")
+            tt = tt0 + rho * S / (2.0 * (1.0 - rho))
+        return tt
+
+    def tok_s(self, b: int, isl: int, osl: int, c: int | None = None, queued: bool = True) -> float:
+        tt = self.ttft_queued(b, isl, osl, c) if queued else self.ttft(isl, b, c)
+        tp = self.tpot(b, isl, osl, ttft=tt, c=c)
+        return 1e3 * b * osl / (tt + osl * tp)
+
+    def itl_max(self, b: int, isl: int, c: int | None = None) -> float:
+        c = c or self.chunk
+        prior = min(max(0, isl - c), self.avg_prior_1024 * isl / 1024.0)
+        return self.t(b) + self.g(c, prior)
+
+    def V_K(self, isl: int, osl: int, c: int | None = None) -> tuple[float, float]:
+        s = self.beta + self.C(isl, c) / osl
+        return 1e3 / s, self.alpha / s
+
+    def b_star(self, tau_ms: float, isl: int, osl: int, c: int | None = None) -> float:
+        return (tau_ms - self.alpha) / (self.beta + self.C(isl, c) / osl)
+
+    def c_star(self, max_gap_ms: float, b: int, isl: int) -> float:
+        prior = self.avg_prior_1024 * isl / 1024.0
+        denom = self.gamma + self.delta * prior
+        if denom <= 0:
+            return float("inf")
+        return (max_gap_ms - self.t(b) - self.chunk_fixed_ms) / denom
+
+    def cost_per_1k_turns(self, b: int, isl: int, osl: int,
+                          price_per_hour: float = TRN2_PRICE_PER_HOUR,
+                          c: int | None = None) -> tuple[float, dict[str, float]]:
+        tt = self.ttft_queued(b, isl, osl, c)
+        ms = (tt + osl * self.tpot(b, isl, osl, ttft=tt, c=c)) / b
+        parts = {"weights": osl * self.alpha / b, "per_user": osl * self.beta, "prefill": self.C(isl, c)}
+        tot = sum(parts.values())
+        return 1e3 * price_per_hour / 3.6e6 * ms, {k: v / tot for k, v in parts.items()}
+
+    def predict(self, b: int, isl: int, osl: int, c: int | None = None) -> dict:
+        tt_q = self.ttft_queued(b, isl, osl, c)
+        tp = self.tpot(b, isl, osl, ttft=tt_q, c=c)
+        V, K = self.V_K(isl, osl, c)
+        return {
+            "batch": b, "isl": isl, "osl": osl, "chunk": c or self.chunk,
+            "tpot_ms": round(tp, 3),
+            "interactivity_tok_s": round(1e3 / tp, 2) if tp > 0 else 0.0,
+            "output_tok_s": round(self.tok_s(b, isl, osl, c), 2),
+            "ttft_ms": round(tt_q, 2),
+            "itl_max_ms": round(self.itl_max(b, isl, c), 2) if self.mixed is not None else None,
+            "V_tok_s": round(V, 1),
+            "K_rows": round(K, 2),
+        }
+
+
+def fit_chunk_split(mixed_c1_ms: float, c1: int, mixed_c2_ms: float, c2: int, t_decode_ms: float, *,
+                    delta: float = 0.0, prior1: float = 0.0, prior2: float = 0.0) -> tuple[float, float]:
+    """Separate fixed per-chunk cost (e.g. MoE expert stream) from per-token cost using two chunk sizes."""
+    if c1 == c2:
+        raise ValueError("c1 and c2 must differ to separate fixed and per-token chunk costs")
+    g1 = mixed_c1_ms - t_decode_ms - delta * c1 * prior1
+    g2 = mixed_c2_ms - t_decode_ms - delta * c2 * prior2
+    gamma = max(0.0, (g2 - g1) / (c2 - c1))
+    fixed = max(0.0, g1 - gamma * c1)
+    return fixed, gamma
+
+
+def from_stats_files(stats_c1: str | Path, stats_cb: str | Path, *,
+                     b_ref: int = 8, chunk: int = 256, chunk_fixed_ms: float = 0.0,
+                     name: str = "") -> ServingLaw:
+    """Fit a ServingLaw directly from two `GET /stats` JSON dumps (c=1 and c=b_ref)."""
+    s1 = json.loads(Path(stats_c1).read_text())
+    sb = json.loads(Path(stats_cb).read_text())
+    t1 = float(s1["decode"]["exec_us_p50"]) / 1e3
+    tb = float(sb["decode"]["exec_us_p50"]) / 1e3
+    mixed = float(sb["mixed"]["exec_us_p50"]) / 1e3 if "mixed" in sb and sb["mixed"].get("steps") else None
+    prefill = float(sb["prefill"]["exec_us_p50"]) / 1e3 if mixed is None and "prefill" in sb else None
+    return ServingLaw(name=name or Path(stats_cb).stem, t1=t1, t_ref=tb, b_ref=b_ref,
+                      mixed=mixed, prefill_ref_ms=prefill, chunk=chunk, chunk_fixed_ms=chunk_fixed_ms)
+
+
+def from_entitle(campaign: str | Path, *, hardware: str | None = None, tp: int | None = None,
+                 b_ref: int | None = None, chunk: int | None = None, kv_len: int = 1536,
+                 chunk_fixed_ms: float = 0.0) -> ServingLaw:
+    """Build a floor-based ServingLaw from CPU-only ``usmith entitle`` (model-agnostic).
+
+    Reads decode B=1, decode B=b_ref, and prefill C=chunk strictly from ``campaign.programs()``.
+    Raises KeyError listing declared buckets if a requested bucket is missing from campaign.yaml.
+    """
+    from .campaign import load
+    from .entitle import entitle
+
+    c = load(campaign, hardware=hardware, tp=tp)
+    progs = c.programs()
+    dec_buckets = sorted(c.decode_buckets())
+    pre_buckets = sorted(c.prefill_buckets())
+    if b_ref is None:
+        larger = [b for b in dec_buckets if b > 1]
+        if not larger:
+            raise KeyError(
+                f"{c.cfg['name']}: need a decode bucket > 1 in campaign.yaml for ServingLaw (have {dec_buckets})"
+            )
+        b_ref = larger[-1]
+    if chunk is None:
+        chunk = pre_buckets[0]
+    for key, avail in ((("decode", 1), dec_buckets), (("decode", b_ref), dec_buckets), (("prefill", chunk), pre_buckets)):
+        if key not in progs:
+            raise KeyError(
+                f"{c.cfg['name']}: bucket {key} is not declared in campaign.yaml (declared {key[0]} buckets: {avail})"
+            )
+    t1 = entitle(progs[("decode", 1)], c.hw, {"kv_len": kv_len}).floor_ideal * 1e3
+    tb = entitle(progs[("decode", b_ref)], c.hw, {"kv_len": kv_len}).floor_ideal * 1e3
+    tc = entitle(progs[("prefill", chunk)], c.hw, {"prefix": int(384 * chunk / 256)}).floor_ideal * 1e3
+    # In a mixed step, weights are shared so marginal prefill cost is max(tc - t1, 0.1) + chunk_fixed_ms
+    mixed = tb + max(0.1, tc - t1) + chunk_fixed_ms
+    return ServingLaw(
+        name=f"{c.cfg['name']} floor ({c.hw.name} TP{c.layout.tp})",
+        t1=t1, t_ref=tb, b_ref=b_ref, mixed=mixed, chunk=chunk, chunk_fixed_ms=chunk_fixed_ms,
+    )
+
+
+# Reference builds validated against usmith-neuron's real Trainium2 benches (neuron-sched-lab).
+PRESETS = {
+    "qwen3-8b-pv": ServingLaw(name="T029 mixed + prefix variants", t1=1000 / 112.54, t_ref=11.845, mixed=30.169),
+    "qwen3-8b-dc": ServingLaw(name="T033 + decode context variants", t1=8.672, t_ref=10.25, mixed=29.937),
+    "qwen3-8b-b8": ServingLaw(name="T021 batching, no mixing", t1=1000 / 59.08, t_ref=16.938,
+                              mixed=None, prefill_ref_ms=64.631),
+}
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="usmith law", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--preset", choices=sorted(PRESETS))
+    ap.add_argument("--campaign", help="derive floor-based law from usmith entitle")
+    ap.add_argument("--hardware")
+    ap.add_argument("--tp", type=int)
+    ap.add_argument("--stats-c1", help="path to c=1 /stats JSON")
+    ap.add_argument("--stats-cb", help="path to c=B /stats JSON")
+    ap.add_argument("--t1", type=float)
+    ap.add_argument("--t-ref", type=float)
+    ap.add_argument("--b-ref", type=int, default=8)
+    ap.add_argument("--mixed", type=float)
+    ap.add_argument("--chunk", type=int, default=256)
+    ap.add_argument("--chunk-fixed-ms", type=float, default=0.0)
+    ap.add_argument("--batch", type=int, default=8)
+    ap.add_argument("--isl", type=int, default=1024)
+    ap.add_argument("--osl", type=int, default=512)
+    ap.add_argument("--target-tpot", type=float, help="solve B* for this TPOT target (ms)")
+    ap.add_argument("--target-itl", type=float, help="solve c* for this worst-gap target (ms)")
+    a = ap.parse_args(argv)
+    if a.preset:
+        law = PRESETS[a.preset]
+    elif a.stats_c1 and a.stats_cb:
+        law = from_stats_files(a.stats_c1, a.stats_cb, b_ref=a.b_ref, chunk=a.chunk,
+                               chunk_fixed_ms=a.chunk_fixed_ms)
+    elif a.campaign:
+        law = from_entitle(a.campaign, hardware=a.hardware, tp=a.tp, b_ref=a.b_ref,
+                           chunk=a.chunk, chunk_fixed_ms=a.chunk_fixed_ms)
+    elif a.t1 and a.t_ref:
+        law = ServingLaw(t1=a.t1, t_ref=a.t_ref, b_ref=a.b_ref, mixed=a.mixed,
+                         chunk=a.chunk, chunk_fixed_ms=a.chunk_fixed_ms)
+    else:
+        law = PRESETS["qwen3-8b-dc"]
+    res = law.predict(a.batch, a.isl, a.osl, a.chunk)
+    res["alpha_ms"] = round(law.alpha, 3)
+    res["beta_ms_per_row"] = round(law.beta, 4)
+    res["chunk_fixed_ms"] = round(law.chunk_fixed_ms, 3)
+    res["gamma_ms_per_tok"] = round(law.gamma, 5)
+    if a.target_tpot:
+        res["b_star"] = round(law.b_star(a.target_tpot, a.isl, a.osl, a.chunk), 2)
+    if a.target_itl:
+        res["c_star"] = round(law.c_star(a.target_itl, a.batch, a.isl), 1)
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    main()

@@ -69,30 +69,34 @@ class Hardware:
         ``hardware`` names the target the roofs were measured on. A file measured on other hardware
         is not applied (returns ``self`` unchanged): a trn2 roof must not override a trn3 entry.
         """
-        data = json.loads(Path(path).read_text())
-        if data.get("hardware", self.name) != self.name:
+        from .schemas import RoofConfig
+        raw = json.loads(Path(path).read_text())
+        if "hardware" not in raw:
+            raw = {**raw, "hardware": self.name}
+        cfg = RoofConfig.model_validate(raw)
+        if cfg.hardware != self.name:
             return self
-        note = data.get("note", f"measured ({Path(path).name})")
+        note = cfg.note or f"measured ({Path(path).name})"
         hw = self
-        if "hbm_bw" in data:
-            bw = float(data["hbm_bw"])
+        if cfg.hbm_bw is not None:
+            bw = cfg.hbm_bw
             n = note
             if self.hbm_bw.source == "spec" and bw > 1.2 * self.hbm_bw.value:
                 # A per-core roof above the per-core share of the chip spec was measured with idle neighbours:
                 # every core of a TP deployment loads HBM at once, so the floor would be too optimistic.
                 n = f"{ROOF_ABOVE_SPEC} {note}"
             hw = replace(hw, hbm_bw=Roof(bw, "measured", n))
-        if "te_peak" in data:
+        if cfg.te_peak:
             te = dict(hw.te_peak)
-            for dt, v in data["te_peak"].items():
-                te[dt] = Roof(float(v), "measured", note)
+            for dt, v in cfg.te_peak.items():
+                te[dt] = Roof(v, "measured", note)
             hw = replace(hw, te_peak=te)
-        if "link_bw" in data:
-            hw = replace(hw, link_bw=Roof(float(data["link_bw"]), "measured", note))
-        if "collective_latency" in data:
+        if cfg.link_bw is not None:
+            hw = replace(hw, link_bw=Roof(cfg.link_bw, "measured", note))
+        if cfg.collective_latency:
             lat = dict(hw.collective_latency)
-            for op, v in data["collective_latency"].items():
-                lat[op] = Roof(float(v), "measured", note)
+            for op, v in cfg.collective_latency.items():
+                lat[op] = Roof(v, "measured", note)
             hw = replace(hw, collective_latency=lat)
         return hw
 

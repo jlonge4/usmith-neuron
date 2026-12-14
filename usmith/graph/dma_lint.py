@@ -1,0 +1,283 @@
+"""Static DMA-count and short-row lint for NKI kernels (CPU-checkable).
+
+Catches two recurring Trainium performance cliffs before burning device time:
+1. Excessive DMA count inside a kernel/layer (e.g. 1,536 small DMAs at ~2 us
+   fixed cost each, or 256 per-expert single-column loads).
+2. Short contiguous DMA rows (< 512 B): rows under 512 B run well below the
+   HBM bandwidth plateau (e.g. 64 bf16 columns = 128 B rows).
+
+Both checks resolve module-level integer constants and statically bounded
+``range`` / ``nl.affine_range`` / ``nl.sequential_range`` / ``nl.static_range``
+loops. Opt out on a line with ``# dma-lint: allowed``.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import hbm_lint
+
+DMA_FUNCS = {"dma_copy", "dma_transpose", "load", "store"}
+RANGE_FUNCS = {"range", "affine_range", "sequential_range", "static_range"}
+DTYPE_BYTES = {
+    "bfloat16": 2, "bf16": 2, "float16": 2, "fp16": 2,
+    "float32": 4, "fp32": 4, "int32": 4, "uint32": 4,
+    "float8_e4m3": 1, "float8_e5m2": 1, "fp8": 1, "int8": 1, "uint8": 1,
+}
+DEFAULT_MAX_DMAS = 128
+DEFAULT_MIN_ROW_BYTES = 512
+
+
+@dataclass
+class DmaSite:
+    func: str
+    line: int
+    op: str
+    count: int
+    row_bytes: int | None = None
+
+
+@dataclass
+class DmaReport:
+    filename: str
+    sites: list[DmaSite] = field(default_factory=list)
+    counts_by_func: dict[str, int] = field(default_factory=dict)
+    violations: list[str] = field(default_factory=list)
+
+
+def _eval_int(node: ast.AST | None, env: dict[str, int]) -> int | None:
+    if node is None:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return node.value
+    if isinstance(node, ast.Name) and node.id in env:
+        return env[node.id]
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        v = _eval_int(node.operand, env)
+        return -v if v is not None else None
+    if isinstance(node, ast.BinOp):
+        a, b = _eval_int(node.left, env), _eval_int(node.right, env)
+        if a is None or b is None:
+            return None
+        if isinstance(node.op, ast.Add):
+            return a + b
+        if isinstance(node.op, ast.Sub):
+            return a - b
+        if isinstance(node.op, ast.Mult):
+            return a * b
+        if isinstance(node.op, ast.FloorDiv) and b != 0:
+            return a // b
+    return None
+
+
+def _collect_consts(stmts: list[ast.stmt], base: dict[str, int] | None = None) -> dict[str, int]:
+    env = dict(base or {})
+    for s in stmts:
+        if isinstance(s, ast.Assign) and len(s.targets) == 1:
+            t = s.targets[0]
+            if isinstance(t, ast.Name):
+                v = _eval_int(s.value, env)
+                if v is not None:
+                    env[t.id] = v
+            elif isinstance(t, ast.Tuple) and isinstance(s.value, ast.Tuple) and len(t.elts) == len(s.value.elts):
+                for te, ve in zip(t.elts, s.value.elts):
+                    if isinstance(te, ast.Name):
+                        v = _eval_int(ve, env)
+                        if v is not None:
+                            env[te.id] = v
+    return env
+
+
+def _call_name(call: ast.Call) -> str | None:
+    fn = call.func
+    if isinstance(fn, ast.Attribute):
+        return fn.attr
+    if isinstance(fn, ast.Name):
+        return fn.id
+    return None
+
+
+def _range_count(iter_node: ast.AST, env: dict[str, int]) -> int:
+    if not isinstance(iter_node, ast.Call):
+        return 1
+    if _call_name(iter_node) not in RANGE_FUNCS:
+        return 1
+    args = iter_node.args
+    if len(args) == 1:
+        hi = _eval_int(args[0], env)
+        return max(1, hi) if hi is not None else 1
+    if len(args) >= 2:
+        lo, hi = _eval_int(args[0], env), _eval_int(args[1], env)
+        step = _eval_int(args[2], env) if len(args) >= 3 else 1
+        if lo is not None and hi is not None and step and step > 0:
+            return max(1, (hi - lo + step - 1) // step)
+    return 1
+
+
+def _dtype_bytes(node: ast.AST | None) -> int | None:
+    if node is None:
+        return None
+    name = node.attr if isinstance(node, ast.Attribute) else (node.id if isinstance(node, ast.Name) else None)
+    if name in DTYPE_BYTES:
+        return DTYPE_BYTES[name]
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return DTYPE_BYTES.get(node.value)
+    return None
+
+
+def _collect_tile_rows(stmts: list[ast.stmt], env: dict[str, int]) -> dict[str, int]:
+    """Map local variable names allocated via ``nl.ndarray(shape, dtype=...)`` to trailing-dim bytes."""
+    rows: dict[str, int] = {}
+    for node in ast.walk(ast.Module(body=stmts, type_ignores=[])):
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+            continue
+        val = node.value
+        if not isinstance(val, ast.Call) or _call_name(val) not in ("ndarray", "zeros", "empty"):
+            continue
+        shape_node = val.args[0] if val.args else next((k.value for k in val.keywords if k.arg == "shape"), None)
+        dtype_node = val.args[1] if len(val.args) > 1 else next((k.value for k in val.keywords if k.arg == "dtype"), None)
+        if not isinstance(shape_node, (ast.Tuple, ast.List)) or not shape_node.elts:
+            continue
+        last_dim = _eval_int(shape_node.elts[-1], env)
+        bpe = _dtype_bytes(dtype_node) or 2
+        if last_dim is not None and last_dim > 0:
+            rows[node.targets[0].id] = last_dim * bpe
+    return rows
+
+
+def _infer_call_row_bytes(call: ast.Call, tile_rows: dict[str, int], env: dict[str, int]) -> int | None:
+    """Estimate contiguous row bytes of a DMA call from its dst/src operand shapes or slices."""
+    candidates: list[ast.AST] = list(call.args[:2])
+    for kw in call.keywords:
+        if kw.arg in ("dst", "src"):
+            candidates.append(kw.value)
+    best: int | None = None
+    for expr in candidates:
+        if isinstance(expr, ast.Name) and expr.id in tile_rows:
+            rb = tile_rows[expr.id]
+            best = rb if best is None else min(best, rb)
+        elif isinstance(expr, ast.Subscript):
+            # Check trailing slice width if statically known, e.g. x[:, :64]
+            sl = expr.slice
+            last = sl.elts[-1] if isinstance(sl, ast.Tuple) and sl.elts else sl
+            if isinstance(last, ast.Slice):
+                lo = _eval_int(last.lower, env) or 0
+                hi = _eval_int(last.upper, env)
+                if hi is not None and hi > lo:
+                    rb = (hi - lo) * 2  # conservative bf16 assumption unless known
+                    best = rb if best is None else min(best, rb)
+            elif isinstance(expr.value, ast.Name) and expr.value.id in tile_rows:
+                # Indexing without shrinking trailing dim
+                pass
+    return best
+
+
+def _walk_func(node: ast.FunctionDef | ast.AsyncFunctionDef, filename: str,
+               mod_env: dict[str, int], allowed: set[int], rep: DmaReport,
+               max_dmas: int, min_row_bytes: int) -> None:
+    fn_env = _collect_consts(node.body, mod_env)
+    tile_rows = _collect_tile_rows(node.body, fn_env)
+    fn_total = 0
+
+    def walk_block(stmts: list[ast.stmt], mult: int) -> None:
+        nonlocal fn_total
+        for s in stmts:
+            if isinstance(s, ast.For):
+                walk_block(s.body, mult * _range_count(s.iter, fn_env))
+                walk_block(s.orelse, mult)
+            elif isinstance(s, (ast.If, ast.With)):
+                walk_block(s.body, mult)
+                if isinstance(s, ast.If):
+                    walk_block(s.orelse, mult)
+            else:
+                for sub in ast.walk(s):
+                    if not isinstance(sub, ast.Call):
+                        continue
+                    op = _call_name(sub)
+                    if op not in DMA_FUNCS or sub.lineno in allowed or node.lineno in allowed:
+                        continue
+                    rb = _infer_call_row_bytes(sub, tile_rows, fn_env)
+                    rep.sites.append(DmaSite(node.name, sub.lineno, op, mult, rb))
+                    fn_total += mult
+                    if rb is not None and rb < min_row_bytes:
+                        rep.violations.append(
+                            f"{filename}:{sub.lineno}: {node.name}: {op} contiguous row is ~{rb} B "
+                            f"(< {min_row_bytes} B threshold; short DMA rows under-utilize HBM; "
+                            "annotate `# dma-lint: allowed` if intentional)"
+                        )
+
+    walk_block(node.body, 1)
+    if fn_total:
+        rep.counts_by_func[node.name] = fn_total
+    if fn_total > max_dmas and node.lineno not in allowed:
+        rep.violations.append(
+            f"{filename}:{node.lineno}: {node.name}: ~{fn_total} static DMAs (> {max_dmas} limit; "
+            "high per-DMA fixed cost; batch/coalesce or annotate `# dma-lint: allowed`)"
+        )
+
+
+def analyze(source: str, filename: str = "<source>", *,
+            max_dmas: int = DEFAULT_MAX_DMAS, min_row_bytes: int = DEFAULT_MIN_ROW_BYTES) -> DmaReport:
+    tree = ast.parse(source, filename=filename)
+    allowed = {i for i, line in enumerate(source.splitlines(), 1) if "dma-lint: allowed" in line}
+    mod_env = _collect_consts(tree.body)
+    rep = DmaReport(filename=filename)
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _walk_func(node, filename, mod_env, allowed, rep, max_dmas, min_row_bytes)
+    return rep
+
+
+def violations(source: str, filename: str = "<source>", *,
+               max_dmas: int = DEFAULT_MAX_DMAS, min_row_bytes: int = DEFAULT_MIN_ROW_BYTES) -> list[str]:
+    return analyze(source, filename, max_dmas=max_dmas, min_row_bytes=min_row_bytes).violations
+
+
+def check_file(path: str | Path, *, max_dmas: int = DEFAULT_MAX_DMAS,
+               min_row_bytes: int = DEFAULT_MIN_ROW_BYTES) -> list[str]:
+    p = Path(path)
+    return violations(p.read_text(), str(p), max_dmas=max_dmas, min_row_bytes=min_row_bytes)
+
+
+def check_paths(paths: list[str | Path], *, max_dmas: int = DEFAULT_MAX_DMAS,
+                min_row_bytes: int = DEFAULT_MIN_ROW_BYTES, check_hbm: bool = True,
+                check_dma: bool = True) -> list[str]:
+    files: list[Path] = []
+    for raw in paths:
+        p = Path(raw)
+        if p.is_dir():
+            files.extend(sorted(p.rglob("*.py")))
+        elif p.exists():
+            files.append(p)
+    out: list[str] = []
+    for f in files:
+        if check_hbm:
+            out.extend(hbm_lint.check_file(f))
+        if check_dma:
+            out.extend(check_file(f, max_dmas=max_dmas, min_row_bytes=min_row_bytes))
+    return out
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="usmith lint", description="Static LNC1 HBM-pair and DMA kernel lints.")
+    ap.add_argument("paths", nargs="+", help="kernel files or directories to lint")
+    ap.add_argument("--max-dmas", type=int, default=DEFAULT_MAX_DMAS)
+    ap.add_argument("--min-row-bytes", type=int, default=DEFAULT_MIN_ROW_BYTES)
+    ap.add_argument("--no-hbm", action="store_true")
+    ap.add_argument("--no-dma", action="store_true")
+    a = ap.parse_args(argv)
+    errs = check_paths(a.paths, max_dmas=a.max_dmas, min_row_bytes=a.min_row_bytes,
+                       check_hbm=not a.no_hbm, check_dma=not a.no_dma)
+    for e in errs:
+        print("FAIL", e)
+    if not errs:
+        print("lint: ok")
+    sys.exit(1 if errs else 0)
+
+
+if __name__ == "__main__":
+    main()

@@ -2,13 +2,12 @@
 from __future__ import annotations
 
 import importlib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
-
-import yaml
 
 from .hw import Hardware, get_hardware
 from .models.qwen3 import Layout
+from .schemas import CampaignConfig
 
 
 @dataclass
@@ -17,6 +16,7 @@ class Campaign:
     cfg: dict
     hw: Hardware
     layout: Layout
+    config: CampaignConfig | None = None
 
     @property
     def engine_module(self):
@@ -31,15 +31,21 @@ class Campaign:
     def prefill_buckets(self):
         return list(self.cfg["buckets"]["prefill"])
 
+    def references(self) -> list[str]:
+        return list(self.config.references) if self.config else list(self.cfg.get("references", []))
+
 
 def load(path: str | Path, hardware: str | None = None, tp: int | None = None) -> Campaign:
     """``hardware`` and ``tp`` override campaign.yaml for analysis on another target (for example the
     trn2 host a Phase 0 runs on). Roofs from the campaign's roofs file apply only when the file names
     that hardware (``Hardware.with_overrides``)."""
     p = Path(path)
-    cfg = yaml.safe_load((p / "campaign.yaml").read_text())
-    hw = get_hardware(hardware or cfg["hardware"], p / cfg.get("roofs", "roofs.json"))
-    lay = Layout(**cfg["layout"])
+    config = CampaignConfig.from_yaml(p / "campaign.yaml")
+    cfg = config.model_dump()
+    hw = get_hardware(hardware or config.hardware, p / config.roofs)
+    layout_keys = {f.name for f in fields(Layout)}
+    lay_data = {k: v for k, v in config.layout.model_dump().items() if k in layout_keys}
+    lay = Layout(**lay_data)
     if tp:
         lay = replace(lay, tp=tp)
-    return Campaign(p, cfg, hw, lay)
+    return Campaign(p, cfg, hw, lay, config=config)

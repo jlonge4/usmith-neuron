@@ -26,20 +26,22 @@ def _num(v) -> float:
     return 0.0 if math.isnan(f) else f
 
 
-def group_rows(rows, classify, start_key="start_ts", end_key="end_ts", bytes_key="hbm_read_bytes") -> dict:
+def group_rows(rows, classify, start_key="start_ts", end_key="end_ts",
+               bytes_key="hbm_read_bytes", write_bytes_key="hbm_write_bytes") -> dict:
     """Group profile instruction rows (dicts) by ``classify(row) -> group | None``.
 
-    Returns group -> {"start", "end" (ns), "span_s", "hbm_read_bytes", "rows"}. Spans of different
-    groups can overlap: kernels in one NEFF run concurrently (weight prefetch starts early)."""
+    Returns group -> {"start", "end" (ns), "span_s", "hbm_read_bytes", "hbm_write_bytes", "rows"}.
+    Spans of different groups can overlap: kernels in one NEFF run concurrently."""
     out: dict = {}
     for r in rows:
         g = classify(r)
         if g is None:
             continue
         s, e = float(r[start_key]), float(r[end_key])
-        d = out.setdefault(g, {"start": s, "end": e, "hbm_read_bytes": 0.0, "rows": 0})
+        d = out.setdefault(g, {"start": s, "end": e, "hbm_read_bytes": 0.0, "hbm_write_bytes": 0.0, "rows": 0})
         d["start"], d["end"] = min(d["start"], s), max(d["end"], e)
         d["hbm_read_bytes"] += _num(r.get(bytes_key))
+        d["hbm_write_bytes"] += _num(r.get(write_bytes_key))
         d["rows"] += 1
     for d in out.values():
         d["span_s"] = (d["end"] - d["start"]) * 1e-9
@@ -58,7 +60,10 @@ def by_source_file(mapping: dict, key: str = "nki_source_location"):
     return classify
 
 
-def read_instructions(profile_dir, columns=("start_ts", "end_ts", "nki_source_location", "hbm_read_bytes")):
+def read_instructions(
+    profile_dir,
+    columns=("start_ts", "end_ts", "nki_source_location", "hbm_read_bytes", "hbm_write_bytes"),
+):
     """Rows of the neuron-explorer Instruction table (parquet) in ``profile_dir`` as dicts."""
     import glob
 
@@ -68,7 +73,9 @@ def read_instructions(profile_dir, columns=("start_ts", "end_ts", "nki_source_lo
         raise FileNotFoundError(f"no Instruction*.parquet under {profile_dir}")
     rows = []
     for f in files:
-        rows += pq.read_table(f, columns=list(columns)).to_pylist()
+        avail = set(pq.read_schema(f).names)
+        cols = [c for c in columns if c in avail]
+        rows += pq.read_table(f, columns=cols).to_pylist()
     return rows
 
 

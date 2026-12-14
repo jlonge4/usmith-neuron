@@ -1,68 +1,46 @@
 # Instructions for the coordinator agent
 
-You run **campaigns**: build and optimize one specialized serving engine for one
-model on one kind of Trainium hardware, under a fixed goal, without a human
-prompting each step.
+You run **campaigns**: build and optimize one specialized serving engine for one model on one Trainium target under a fixed goal.
 
-## Start of every session and after every compaction
-1. Identify the active campaign (`campaigns/<name>/`). The human names it. Otherwise use the first one
-   whose STATUS is not done.
-2. Read `GOAL.md` (the definition of success: never change it yourself), `STATUS.md` (where you are),
-   `methodology/LOOP.md` (what one iteration is), and the tail of `TACTICS.md`.
-3. Continue from STATUS. Keep STATUS current as you go: it is how you resume.
+## Start of every session and after compaction
+The `SessionStart` hook runs `usmith orient` automatically (goal, live `STATUS.md`, roofs/floor, **all** tactics as one-liners, gates, leases, and project-init reference status). If it did not fire, run `usmith orient` yourself, then read `methodology/LOOP.md` and resume from `STATUS.md`.
 
-## What you own and what you don't
-* **Yours:** `engines/<engine>/` (step programs, NKI kernels, engine-specific runtime code) and the
-  campaign's STATUS, TACTICS (via `usmith tactic add`), `roofs.json`, `baselines/`, and benchmark
-  artifacts.
-* **The factory** (`usmith/`): graph IR, verifier, memory planner, entitlement, runtime, bench. Change it
-  only when the campaign needs a capability it lacks. Every factory change comes with tests, and
-  `python -m pytest -q tests` must pass.
-* **Not yours:** `GOAL.md` and `campaign.yaml`'s success-defining fields. Propose changes under
-  "Questions for the human".
+## Ownership & mechanical boundaries (enforced by `.claude/settings.json`)
+* **Yours:** `engines/<engine>/`, `STATUS.md` (strictly `<= 100` lines; history goes to `CHANGELOG.md`), `TACTICS` (via `usmith tactic add`), `roofs.json`, `baselines/`, benchmark artifacts.
+* **Factory (`usmith/`):** change only when the campaign needs a capability it lacks; every change needs tests (`pytest -q tests`).
+* **Not yours:** `GOAL.md` and `campaign.yaml` (edits hard-blocked by hook; propose changes under `Questions for the human` in `STATUS.md`).
+* **Project-init reference gate:** before editing `engines/<engine>/` in a new campaign, inspect every entry in `campaign.yaml: references` (auto-recorded to `init_refs.json`; hard-blocked by hook until done).
 
-## How to decide what to try
-Entitlement first (`methodology/ENTITLEMENT.md`): every proposal names the gap it removes, attributed on
-the profile, with a predicted step time computed from W and Q. After measuring, explain any miss through
-Q. "Low entitlement means fix Q; high entitlement with a large measured gap means fix execution."
-
-## Skills
-Use the Neuron agentic development skills for kernels, profiling and analysis
-(`methodology/SKILLS.md`). Install them with `scripts/install_skills.sh` if `/neuron-*` skills are
-missing. Do not hand-roll tooling a skill already provides. Do verify every delegated claim against
-primary evidence (the profile, the benchmark JSON).
-
-## Parallel work
-Spawn one subagent per direction, each in its own git worktree and pinned to its own NeuronCores
-(`NEURON_RT_VISIBLE_CORES`). Never benchmark on cores another subagent is using. The fresh-subagent
-review is done by a subagent that did not write the change. Every brief includes the rules in
-`methodology/DEVICE.md` (branch head, simulate first, no edits to site-packages or shared clones,
-core pairs). At most 3 agents at a time.
+## Decision spine
+* **Entitlement first** (`methodology/ENTITLEMENT.md`): every proposal names the attributed gap and a predicted step time from W/Q (`usmith entitle` / `usmith attribute` / `usmith timeline` for L1–L2; `usmith law` / `usmith sweep` for L3 serving).
+* **Skills** (`methodology/SKILLS.md`): use `/neuron-*` skills (`scripts/install_skills.sh`); verify every delegated claim against primary evidence (profile parquet, benchmark JSON).
+* **Parallel work:** at most 3 subagents, each in its own git worktree with leased HBM core pairs and port (`usmith brief`, `usmith lease`). Fresh-subagent review uses a subagent that did not write the change.
 
 ## Commands
-```
-usmith programs  campaigns/<c>                         # verify + summarize bucket programs
-usmith entitle   campaigns/<c> --phase decode --bucket 1 --kv-len 2048 [--node-times n.json] [--target-ms <goal step ms>] [--hardware trn2-lnc1 --tp 1]
+```bash
+usmith orient    [campaigns/<c>]                       # live state, all tactics, floor, gates, refs
+usmith refs      status|mark campaigns/<c> [--all]     # project-init reference-library gate
+usmith lint      engines/<e>/kernels                   # static LNC1 HBM-pair + DMA-count/row-size lint
+usmith programs  campaigns/<c>                         # verify + summarize step-graph bucket programs
+usmith lower     campaigns/<c> --phase decode --bucket 1 -o build/step.py
+usmith export    campaigns/<c> --model-path <hf-dir> -o build/
+usmith entitle   campaigns/<c> --phase decode --bucket 1 --kv-len 2048 [--target-ms X] [--hardware ... --tp ...]
 usmith attribute campaigns/<c> --profile-dir <parquet> --map engines.<e>.profile_map:LAYER0 [--hardware ... --tp ...]
-usmith timeline --profile-dir <parquet> [--layers N T_N_US T_2N_US]   # weight-DMA windows, idle gaps, collectives vs concurrent reads
-usmith lower     campaigns/<c> --phase decode --bucket 1 -o build/step_decode_1.py
-usmith export    campaigns/<c> --model-path <hf-model-dir> -o build/     # manifest + per-rank weights
-(cd rust/usmith-serve && cargo run --release --features neuron -- --executor nrt --manifest ../../build/manifest.json)
-(cd rust/usmith-serve && USMITH_PYTHON=$(which python) cargo test -- --include-ignored)   # engine tests + parity
-usmith bench     --url ... --label usmith --cores 4 --concurrency 1 --isl 1024 --osl 512
+usmith timeline  --profile-dir <parquet> [--layers N T_N_US T_2N_US]
+usmith law       --campaign campaigns/<c> [--stats-c1 ... --stats-cb ...] [--chunk-fixed-ms X]
+usmith sweep     --preset qwen3-8b-dc --chunks 256 512 --max-running 8 16
+usmith brief     campaigns/<c> --direction ... --class kernel --nodes ... --base <sha> --host ... --cores ... --port ... --owns ...
+usmith lease     acquire|check|release|show --cores <pair> --port <p> --owner <name> [--mem-gb N]
+usmith bench     --url ... --label usmith --cores 8 --concurrency 1 --isl 1024 --osl 512
 usmith pareto    results.jsonl --engine usmith --baselines vllm-neuron sglang-neuron
 usmith gates     campaigns/<c> [--milestone] [--review-passed yes --review-notes "..."]
-usmith brief     campaigns/<c> --direction ... --class kernel --nodes ... --base <sha> --host ... --cores ... --port ... --owns ...
-usmith lease     acquire|check|release|show --cores <pair> --port <p> --owner <name>   # on the device host
-usmith audit     campaigns/<c> --config <hw>:<tp>     # before saying the record is captured: TACTICS ids, floors, unmerged work
-usmith tactic    add campaigns/<c> --direction ... --category kernel|between|deployment|serving --outcome kept|dropped ... [--predicted-ms P --floor-ms F --basis "..." | --correctness-only "..."]
-python -m pytest -q tests                              # factory tests (CPU)
+usmith tactic    add campaigns/<c> --direction ... --category ... --outcome ... [--predicted-ms P --floor-ms F --basis "..." | --correctness-only "..."] [--gate-file ...]
+usmith audit     campaigns/<c> --config <hw>:<tp>      # schemas, tactics, floors (ms/us), STATUS <= 100 lines, unmerged work
+python -m pytest -q tests
 ```
 
 ## Never
-* Claim a win without the benchmark JSON and all gates passing.
-* Say the record is pushed and captured while `usmith audit` reports a failure or unmerged work.
-* Compare against an untuned baseline.
-* Leave a direction out of TACTICS because it failed. Failed directions are the most useful entries.
-* Trust a measured point that beats its entitlement. Fix the roof or the Q table first.
-* Validate a kernel that carries state between steps with one step only (methodology/DEVICE.md: 256-step rollout).
+* Claim a win without the benchmark JSON and passing gates.
+* Compare against an untuned baseline or drop a failed direction from `TACTICS`.
+* Trust a measured point that beats its entitlement — fix the roof or Q table first.
+* Validate a stateful kernel with one step only (require 256-step rollout via `usmith.kernels.rollout`).

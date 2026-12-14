@@ -1,0 +1,84 @@
+"""Tests for Level-3 serving entitlement law (dense & MoE) and CPU scheduler simulator."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from usmith import sched_sim, serving_law
+
+ROOT = Path(__file__).resolve().parents[1]
+CAMP = ROOT / "campaigns" / "qwen3-8b-latency"
+
+
+def test_serving_law_matches_measured_usmith_benches():
+    # Validated anchors from neuron-sched-lab (usmith/results.md)
+    pv = serving_law.PRESETS["qwen3-8b-pv"]
+    pred = pv.predict(b=8, isl=1024, osl=512)
+    assert pred["tpot_ms"] == pytest.approx(1000 / 77.89, rel=0.03)
+    assert pred["output_tok_s"] == pytest.approx(609.6, rel=0.02)
+    assert pred["ttft_ms"] == pytest.approx(150.4, rel=0.07)
+
+    dc = serving_law.PRESETS["qwen3-8b-dc"]
+    pred_dc = dc.predict(b=8, isl=1024, osl=256)
+    assert pred_dc["tpot_ms"] == pytest.approx(12.345, rel=0.03)
+    assert pred_dc["output_tok_s"] == pytest.approx(604.6, rel=0.02)
+    assert pred_dc["itl_max_ms"] == pytest.approx(30.16, rel=0.03)
+    assert dc.b_star(20.0, 1024, 256) > 15.0
+    assert dc.c_star(50.0, 8, 1024) > 450.0
+
+
+def test_moe_fixed_chunk_term_and_split_fit():
+    # MoE model (Qwen3.6-like): chunk streams ~28 ms of experts regardless of C, plus small per-token term
+    t_decode = 9.4
+    fixed_true, gamma_true = 28.0, 0.001
+    m512 = t_decode + fixed_true + gamma_true * 512
+    m2048 = t_decode + fixed_true + gamma_true * 2048
+    fixed, gamma = serving_law.fit_chunk_split(m512, 512, m2048, 2048, t_decode)
+    assert fixed == pytest.approx(fixed_true, rel=1e-6)
+    assert gamma == pytest.approx(gamma_true, rel=1e-6)
+
+    moe = serving_law.ServingLaw(
+        name="qwen3.6-moe-floor", t1=3.25, t_ref=9.4, b_ref=8,
+        mixed=m512, chunk=512, chunk_fixed_ms=fixed, delta=0.0,
+    )
+    # Bigger chunks pay fixed expert stream fewer times -> much lower prefill overhead C(2048)
+    assert moe.C(2048, c=2048) < moe.C(2048, c=512) / 3.0
+
+
+def test_serving_law_from_entitle_and_from_stats_files():
+    # qwen3-8b-latency only declares decode=[1], so asking for b_ref=8 raises a clear KeyError
+    with pytest.raises(KeyError, match="not declared in campaign.yaml"):
+        serving_law.from_entitle(CAMP, hardware="trn2-lnc1", tp=8, b_ref=8, chunk=256)
+
+    # qwen3-8b-frontier declares decode=[1, 2, 4, 8, ...], prefill=[256, 1024, 2048]
+    frontier = ROOT / "campaigns" / "qwen3-8b-frontier"
+    floor_law = serving_law.from_entitle(frontier, hardware="trn2-lnc1", tp=8, b_ref=8, chunk=256)
+    assert floor_law.t1 > 0 and floor_law.t_ref > floor_law.t1
+
+    stats = CAMP / "bench" / "tp8_sbuf_isl1024_stats.json"
+    fitted = serving_law.from_stats_files(stats, stats, b_ref=8, chunk=256)
+    assert fitted.t1 == pytest.approx(8.04, rel=0.01)
+    assert fitted.mixed == pytest.approx(29.95, rel=0.01)
+
+
+def test_sched_sim_closed_and_open_loop():
+    dc = serving_law.PRESETS["qwen3-8b-dc"]
+    reqs_256 = sched_sim.closed_loop(32, 1024, 256, range_ratio=0.1, seed=1)
+    done_256, steps_256 = sched_sim.simulate(reqs_256, chunk=256, max_running=8,
+                                             cost=sched_sim.SimCost(dc, decode_buckets=(1, 8)), concurrency=8)
+    s256 = sched_sim.summarize(done_256)
+    assert s256["requests"] == 32 and any(k == "mixed" for k, _ in steps_256)
+
+    # 512 chunk reduces TTFT vs 256 chunk on the same closed-loop workload (matches T037)
+    reqs_512 = sched_sim.closed_loop(32, 1024, 256, range_ratio=0.1, seed=1)
+    done_512, _ = sched_sim.simulate(reqs_512, chunk=512, max_running=8,
+                                     cost=sched_sim.SimCost(dc, decode_buckets=(1, 8)), concurrency=8)
+    s512 = sched_sim.summarize(done_512)
+    assert s512["ttft_p50_ms"] < s256["ttft_p50_ms"]
+
+    # Open-loop Poisson run completes cleanly
+    open_reqs = sched_sim.open_loop(2.0, 5.0, 256, 64, seed=2)
+    done_open, _ = sched_sim.simulate(open_reqs, chunk=256, max_running=8,
+                                      cost=sched_sim.SimCost(dc, decode_buckets=(1, 8)), concurrency=None)
+    assert len(done_open) == len(open_reqs)
