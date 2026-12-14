@@ -821,7 +821,11 @@ mod tests {
         let (plans, index, _) = super::plans(&progs, &neffs).unwrap();
         let v = &index[&(Phase::Mixed, 8)];
         let prior = |start: i32, dec: i32| {
-            plans[pick(v, |i| plans[i].paged_kv.as_ref().unwrap().fits(start, dec))].paged_kv.as_ref().unwrap().prior
+            plans[pick(v, |i| plans[i].paged_kv.as_ref().unwrap().fits(start, dec))]
+                .paged_kv
+                .as_ref()
+                .unwrap()
+                .prior
         };
         assert_eq!(prior(0, 1024), 1024); // chunk and every decode row inside the capped prefix
         assert_eq!(prior(0, 1025), 3840); // a decode row past 1024: the capped variant cannot hold its prefix
