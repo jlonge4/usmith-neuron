@@ -29,8 +29,9 @@ Each engine keeps its own results, raw bench links and known issues in its READM
 
 Agent time to bring up each engine, from commit, tactic and bench timestamps grouped into sessions
 (a gap of more than 90 minutes starts a new session). These are lower bounds: time before a session's
-first commit is not recorded. The CPU agent works without Trainium (NKI simulator, `neuronx-cc` on CPU,
-HF goldens); the device agent works on the trn2.3xlarge.
+first commit is not recorded. The CPU agent runs on a small AWS Lightsail instance (about 1 GB of RAM,
+no accelerator): NKI simulator, `neuronx-cc` on CPU, HF goldens. The device agent works on the
+trn2.3xlarge.
 
 | model | CPU agent | device agent | calendar | first end-to-end serving | same-box comparison |
 |---|---|---|---|---|---|
