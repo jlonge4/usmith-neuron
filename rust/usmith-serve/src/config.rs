@@ -40,6 +40,12 @@ pub struct ModelInfo {
     /// Largest cached prefix any mixed program variant can attend to (None: no mixed program).
     #[serde(default)]
     pub mixed_prior: Option<usize>,
+    /// Per-sequence state (Gated DeltaNet conv and recurrent state): the number of state slots, the
+    /// leading axis of every `seq_state` resident tensor. Slot 0 is scratch (padded rows); a request
+    /// holds one of slots 1.. from its first prefill chunk until it finishes or is aborted. None: the
+    /// model has no per-sequence state (Qwen3), and steps carry no state slot inputs.
+    #[serde(default)]
+    pub state_slots: Option<usize>,
 }
 
 pub fn eos_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<i32>, D::Error> {

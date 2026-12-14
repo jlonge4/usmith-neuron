@@ -119,6 +119,13 @@ def test_audit_default_docs_scoped_and_orient_sub_ms_floor(tmp_path):
     assert not any(d.endswith("README.md") for d in docs)
     assert orient._fmt_floor(2.2e-6) == "2.20 us"
     assert orient._fmt_floor(6.18e-3) == "6.18 ms"
-    # detect_campaign skips "Waiting on ..." (qwen3-8b-frontier) and selects qwen3-8b-latency
-    picked = orient.detect_campaign(ROOT)
-    assert picked is not None and picked.name == "qwen3-8b-latency"
+    # detect_campaign skips "Waiting on ..." and selects the sole active campaign (synthetic repo,
+    # so the test does not depend on which campaigns the real repo has open)
+    repo = tmp_path / "repo"
+    for name, head in (("a-waiting", "# STATUS\n\nWaiting on hardware\n"), ("b-active", "# STATUS\n")):
+        c = repo / "campaigns" / name
+        c.mkdir(parents=True)
+        (c / "campaign.yaml").write_text("name: x\n")
+        (c / "STATUS.md").write_text(head)
+    picked = orient.detect_campaign(repo)
+    assert picked is not None and picked.name == "b-active"

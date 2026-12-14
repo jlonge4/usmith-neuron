@@ -13,14 +13,24 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("transformers.models.qwen3_5", reason="needs transformers with Qwen3.5 (>= 5.2)")
 
-from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig  # noqa: E402
-from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet  # noqa: E402
+from transformers.models.qwen3_5.configuration_qwen3_5 import (
+    Qwen3_5TextConfig,
+)
+from transformers.models.qwen3_5.modeling_qwen3_5 import (
+    Qwen3_5GatedDeltaNet,
+)
 
-from engines.qwen38_27b.mixed_gdn_ref import QWEN36_35B_A3B, QWEN38_27B, mixed_step, shard_hf_layer, zero_states  # noqa: E402
+from engines.qwen38_27b.mixed_gdn_ref import (
+    QWEN36_35B_A3B,
+    QWEN38_27B,
+    mixed_step,
+    shard_hf_layer,
+    zero_states,
+)
 
 TP = 8
 D = QWEN38_27B  # rebound per model by the `dims` fixture
-TOL = dict(rtol=2e-4, atol=2e-5)
+TOL = {"rtol": 2e-4, "atol": 2e-5}
 
 
 @pytest.fixture(scope="module", params=[QWEN38_27B, QWEN36_35B_A3B], ids=["qwen3.8-27b", "qwen3.6-35b-a3b"])

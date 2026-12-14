@@ -9,6 +9,15 @@
 //!   bucket so the last real token is the last row). Otherwise decode every
 //!   running request in one step, padded to a decode bucket.
 //! * Greedy sampling on device (the step program's argmax); EOS optional.
+//! * Per-sequence state (models with Gated DeltaNet layers, `ModelInfo::state_slots`): a request takes
+//!   a state slot from a free list when its first prefill chunk is scheduled, the executor zeroes that
+//!   slot's state (`Executor::reset_state`) before the chunk runs, and the slot is freed when the
+//!   request finishes, fails or is aborted. Slot 0 is scratch for padded decode rows. Every step passes
+//!   the slots of its sequences (`state_slots` for decode rows, `state_slot` for the chunk). Such models
+//!   always back-pad prefill chunks: a front pad row would run through the recurrence before the prompt.
+//!   No state is ever shared between requests (there is no cross-request prefix reuse in this engine;
+//!   a recurrent state cannot be reused from another request's prefix). A request's later chunks attend
+//!   to its own cached KV prefix and continue its own state slot.
 //!
 //! Every step records host time and executor time, so a campaign can see how
 //! much of a step is runtime overhead versus device work (`/stats`).
@@ -59,6 +68,34 @@ impl PageAllocator {
     }
 }
 
+/// Per-sequence state slots (`ModelInfo::state_slots`): slot 0 is scratch, slots 1.. are handed out
+/// one per admitted request.
+pub struct StateSlots {
+    free: VecDeque<i32>,
+}
+
+impl StateSlots {
+    pub fn new(num_slots: usize) -> Self {
+        assert!(num_slots >= 2, "state_slots must be >= 2 (slot 0 is scratch)");
+        StateSlots {
+            free: (1..num_slots as i32).collect(),
+        }
+    }
+    pub fn alloc(&mut self) -> Option<i32> {
+        self.free.pop_front()
+    }
+    pub fn release(&mut self, slot: i32) {
+        debug_assert!(
+            slot > 0 && !self.free.contains(&slot),
+            "double free of state slot {slot}"
+        );
+        self.free.push_back(slot);
+    }
+    pub fn free_count(&self) -> usize {
+        self.free.len()
+    }
+}
+
 pub struct Request {
     pub rid: u64,
     pub prompt: Vec<i32>,
@@ -66,6 +103,8 @@ pub struct Request {
     pub ignore_eos: bool,
     pub sink: Option<Sink>,
     pages: Vec<i32>,
+    /// Per-sequence state slot, held from the first prefill chunk until the request leaves the engine.
+    state_slot: Option<i32>,
     prefilled: usize,
     pub output: Vec<i32>,
 }
@@ -168,6 +207,8 @@ pub struct Engine {
     prefill_prior: HashMap<usize, usize>,
     mixed_prior: Option<usize>,
     pages: PageAllocator,
+    /// Per-sequence state slots, for models that declare per-sequence state.
+    states: Option<StateSlots>,
     waiting: VecDeque<Request>,
     running: Vec<Request>,
     next_rid: u64,
@@ -181,6 +222,8 @@ pub struct Engine {
     b_tables: Vec<i32>,
     b_lens: Vec<i32>,
     b_ctable: Vec<i32>,
+    b_sslots: Vec<i32>,
+    b_sslot: Vec<i32>,
 }
 
 /// Index of the first bucket >= n (Python `bisect_left`).
@@ -205,6 +248,7 @@ impl Engine {
         Engine {
             ex,
             pages: PageAllocator::new(lay.num_pages),
+            states: None,
             lay,
             decode_buckets,
             prefill_buckets,
@@ -225,12 +269,26 @@ impl Engine {
             b_tables: Vec::new(),
             b_lens: Vec::new(),
             b_ctable: Vec::new(),
+            b_sslots: Vec::new(),
+            b_sslot: Vec::new(),
         }
+    }
+
+    /// Per-sequence state with `n` state slots (`ModelInfo::state_slots`; None: no state). At most
+    /// `n - 1` requests run at once (slot 0 is scratch), and prefill chunks are back-padded.
+    pub fn with_state_slots(mut self, n: Option<usize>) -> Self {
+        if let Some(n) = n {
+            self.states = Some(StateSlots::new(n));
+            self.max_running = self.max_running.min(n - 1);
+            self.back_pad = true;
+        }
+        self
     }
 
     /// Back-pad prefill chunks (chunked prefill programs); see the `back_pad` field.
     pub fn with_back_pad(mut self, on: bool) -> Self {
-        self.back_pad = on;
+        // state models always back-pad (see `with_state_slots`)
+        self.back_pad = on || self.states.is_some();
         self
     }
 
@@ -287,10 +345,48 @@ impl Engine {
             ignore_eos,
             sink,
             pages: Vec::new(),
+            state_slot: None,
             prefilled: 0,
             output: Vec::new(),
         });
         Ok(rid)
+    }
+
+    /// Remove a waiting or running request (client gone, or cancelled): its pages and state slot are
+    /// freed and its stream gets an error. Returns false if no such request is in the engine.
+    pub fn abort(&mut self, rid: u64) -> bool {
+        let r = if let Some(i) = self.waiting.iter().position(|r| r.rid == rid) {
+            self.waiting.remove(i)
+        } else if let Some(i) = self.running.iter().position(|r| r.rid == rid) {
+            Some(self.running.remove(i))
+        } else {
+            None
+        };
+        let Some(mut r) = r else { return false };
+        release(&mut self.pages, &mut self.states, &mut r);
+        if let Some(s) = &r.sink {
+            let _ = s.send(Event::Error("aborted".into()));
+        }
+        true
+    }
+
+    /// Abort every request whose stream receiver is gone (the client disconnected).
+    fn reap_closed(&mut self) {
+        let gone: Vec<u64> = self
+            .waiting
+            .iter()
+            .chain(self.running.iter())
+            .filter(|r| r.sink.as_ref().is_some_and(|s| s.is_closed()))
+            .map(|r| r.rid)
+            .collect();
+        for rid in gone {
+            self.abort(rid);
+        }
+    }
+
+    /// Free state slots (None: the model has no per-sequence state).
+    pub fn free_state_slots(&self) -> Option<usize> {
+        self.states.as_ref().map(StateSlots::free_count)
     }
 
     pub fn idle(&self) -> bool {
@@ -335,13 +431,41 @@ impl Engine {
     }
 
     fn finish(&mut self, mut r: Request) {
-        self.pages.release(&std::mem::take(&mut r.pages));
+        release(&mut self.pages, &mut self.states, &mut r);
         finished_hold(&mut self.completed, r);
+    }
+
+    /// Give the front waiting request its state slot before its first chunk runs, zeroed on the
+    /// device, so a new prompt never sees an earlier request's state. Returns the slot (0 for models
+    /// without state), or None when no slot is free (the request waits).
+    fn admit_state(&mut self) -> Result<Option<i32>> {
+        let Some(states) = self.states.as_mut() else {
+            return Ok(Some(0));
+        };
+        let r = self.waiting.front_mut().unwrap();
+        if let Some(s) = r.state_slot {
+            return Ok(Some(s));
+        }
+        if r.prefilled > 0 {
+            bail!(
+                "request {} has prefilled {} tokens but no state slot",
+                r.rid,
+                r.prefilled
+            );
+        }
+        let Some(slot) = states.alloc() else { return Ok(None) };
+        if let Err(e) = self.ex.reset_state(&[slot]) {
+            states.release(slot);
+            return Err(e);
+        }
+        r.state_slot = Some(slot);
+        Ok(Some(slot))
     }
 
     // ------------------------------------------------------------ steps
     /// One scheduling step. `Ok(None)` means nothing could run.
     pub fn step(&mut self) -> Result<Option<StepRecord>> {
+        self.reap_closed();
         let t0 = Instant::now();
         // Continuous batching: decodes and the next prefill chunk in one step, while a slot is free.
         if let Some(c) = self.mixed_chunk
@@ -384,8 +508,8 @@ impl Engine {
                 Some(b) => b,
                 None => {
                     // fail only this request: no program can attend to its cached prefix
-                    let r = self.waiting.pop_front().unwrap();
-                    self.pages.release(&r.pages);
+                    let mut r = self.waiting.pop_front().unwrap();
+                    release(&mut self.pages, &mut self.states, &mut r);
                     if let Some(s) = &r.sink {
                         let _ = s.send(Event::Error(format!(
                             "no prefill bucket attends to a {prefilled}-token cached prefix (prompt {plen} tokens)"
@@ -400,6 +524,10 @@ impl Engine {
         if !Self::ensure_pages(&mut self.pages, ps, r, r.prefilled + n + 1) {
             return Ok(None); // wait for pages to free up
         }
+        let Some(sslot) = self.admit_state()? else {
+            return Ok(None);
+        };
+        let r = self.waiting.front_mut().unwrap();
         let start = r.prefilled;
         // Front padding (prefix-0 programs read the last row): real rows at [pad, bucket), pad rows carry
         // the chunk's first position. Back padding (chunked programs): real rows at [0, n), pad rows
@@ -426,6 +554,9 @@ impl Engine {
         self.b_lens.push((start + n) as i32);
         self.b_tables.resize(mpp, 0);
         Self::write_block_table(&mut self.b_tables[..mpp], r);
+        self.b_sslot.clear();
+        self.b_sslot.push(sslot);
+        let stateful = self.states.is_some();
         let t1 = Instant::now();
         let out = self.ex.run(
             Phase::Prefill,
@@ -437,6 +568,8 @@ impl Engine {
                 block_tables: &self.b_tables[..mpp],
                 seq_lens: self.back_pad.then_some(&self.b_lens[..]),
                 chunk_table: None,
+                state_slots: None,
+                state_slot: stateful.then_some(&self.b_sslot[..]),
             },
         )?;
         let t2 = Instant::now();
@@ -484,9 +617,12 @@ impl Engine {
         self.b_lens.resize(bucket, 1);
         self.b_tables.clear();
         self.b_tables.resize(bucket * mpp, 0);
+        self.b_sslots.clear();
+        self.b_sslots.resize(bucket, 0); // padded rows -> scratch state slot 0
         for (j, &idx) in batch.iter().enumerate() {
             let r = &self.running[idx];
             let p = r.kv_len();
+            self.b_sslots[j] = r.state_slot.unwrap_or(0);
             self.b_tokens[j] = *r.output.last().unwrap();
             self.b_positions[j] = p as i32;
             self.b_slots[j] = Self::slot(ps, &r.pages, p);
@@ -504,6 +640,8 @@ impl Engine {
                 block_tables: &self.b_tables,
                 seq_lens: Some(&self.b_lens),
                 chunk_table: None,
+                state_slots: self.states.is_some().then_some(&self.b_sslots[..]),
+                state_slot: None,
             },
         )?;
         let t2 = Instant::now();
@@ -516,8 +654,7 @@ impl Engine {
             }
         }
         for &idx in &finished {
-            let pages = std::mem::take(&mut self.running[idx].pages);
-            self.pages.release(&pages);
+            release(&mut self.pages, &mut self.states, &mut self.running[idx]);
         }
         for &idx in finished.iter().rev() {
             let r = self.running.remove(idx);
@@ -560,6 +697,10 @@ impl Engine {
         if batch.is_empty() || batch.len() > bmax || !Self::ensure_pages(&mut self.pages, ps, r, start + n + 1) {
             return Ok(None);
         }
+        let Some(sslot) = self.admit_state()? else {
+            return Ok(None);
+        };
+        let r = self.waiting.front().unwrap();
         let rows = c + bmax;
         let last_pos = (self.lay.max_model_len() - 1) as i32;
         for v in [&mut self.b_tokens, &mut self.b_positions, &mut self.b_slots] {
@@ -580,9 +721,14 @@ impl Engine {
         self.b_lens.push((start + n) as i32);
         self.b_tables.clear();
         self.b_tables.resize(bmax * mpp, 0);
+        self.b_sslot.clear();
+        self.b_sslot.push(sslot);
+        self.b_sslots.clear();
+        self.b_sslots.resize(bmax, 0); // padded rows -> scratch state slot 0
         for (j, &idx) in batch.iter().enumerate() {
             let d = &self.running[idx];
             let p = d.kv_len();
+            self.b_sslots[j] = d.state_slot.unwrap_or(0);
             self.b_tokens[c + j] = *d.output.last().unwrap();
             self.b_positions[c + j] = p as i32;
             self.b_slots[c + j] = Self::slot(ps, &d.pages, p);
@@ -599,6 +745,8 @@ impl Engine {
                 block_tables: &self.b_tables,
                 seq_lens: Some(&self.b_lens),
                 chunk_table: Some(&self.b_ctable),
+                state_slots: self.states.is_some().then_some(&self.b_sslots[..]),
+                state_slot: self.states.is_some().then_some(&self.b_sslot[..]),
             },
         )?;
         let t2 = Instant::now();
@@ -610,8 +758,7 @@ impl Engine {
             }
         }
         for &idx in &finished {
-            let pages = std::mem::take(&mut self.running[idx].pages);
-            self.pages.release(&pages);
+            release(&mut self.pages, &mut self.states, &mut self.running[idx]);
         }
         for &idx in finished.iter().rev() {
             let r = self.running.remove(idx);
@@ -641,8 +788,8 @@ impl Engine {
     /// Fail every queued and running request (executor error) and free their pages.
     fn fail_all(&mut self, msg: &str) {
         let all: Vec<Request> = self.waiting.drain(..).chain(self.running.drain(..)).collect();
-        for r in all {
-            self.pages.release(&r.pages);
+        for mut r in all {
+            release(&mut self.pages, &mut self.states, &mut r);
             if let Some(s) = &r.sink {
                 let _ = s.send(Event::Error(msg.to_string()));
             }
@@ -699,7 +846,15 @@ impl Engine {
     }
 }
 
-/// Finish a request removed from `running` (pages already released).
+/// Return a request's KV pages and state slot to their free lists.
+fn release(pages: &mut PageAllocator, states: &mut Option<StateSlots>, r: &mut Request) {
+    pages.release(&std::mem::take(&mut r.pages));
+    if let (Some(st), Some(s)) = (states.as_mut(), r.state_slot.take()) {
+        st.release(s);
+    }
+}
+
+/// Finish a request removed from `running` (pages and state slot already released).
 fn finished_hold(completed: &mut Vec<(u64, Vec<i32>)>, mut r: Request) {
     match &r.sink {
         Some(s) => {
@@ -938,5 +1093,255 @@ mod tests {
         e.submit(vec![5], 10, false, None).unwrap();
         e.run_until_idle(100).unwrap();
         assert_eq!(e.completed[0].1, vec![36]);
+    }
+
+    // ------------------------------------------------------------ per-sequence state
+
+    type Resets = Arc<StdMutex<Vec<i32>>>;
+    /// (phase, state_slots, state_slot) of every step.
+    type SlotCalls = Arc<StdMutex<Vec<(Phase, Vec<i32>, Vec<i32>)>>>;
+
+    /// A recurrent model with a state oracle. Each state slot holds (tokens absorbed, running hash of
+    /// them). A real row must run on a slot that holds exactly `position` tokens, so a slot that was
+    /// not zeroed on admission, or a row given another request's slot, fails the step. Two real rows
+    /// of one step on one slot fail too. The next token is the slot's hash after the row.
+    struct StateFake {
+        state: Vec<(i32, i64)>,
+        resets: Resets,
+        calls: SlotCalls,
+        zero_on_reset: bool,
+    }
+
+    impl StateFake {
+        fn absorb(&mut self, slot: i32, pos: i32, toks: &[i32]) -> Result<i32> {
+            let st = &mut self.state[slot as usize];
+            if st.0 != pos {
+                bail!("state slot {slot} holds {} tokens, row starts at position {pos}", st.0);
+            }
+            for &t in toks {
+                st.1 = (st.1 * 31 + t as i64 + 1) % 1_000_003;
+                st.0 += 1;
+            }
+            Ok((st.1 % 97) as i32)
+        }
+    }
+
+    impl Executor for StateFake {
+        fn reset_state(&mut self, slots: &[i32]) -> Result<()> {
+            for &s in slots {
+                assert!(s > 0, "the engine reset the scratch slot");
+                if self.zero_on_reset {
+                    self.state[s as usize] = (0, 0);
+                }
+                self.resets.lock().unwrap().push(s);
+            }
+            Ok(())
+        }
+
+        fn run(&mut self, phase: Phase, bucket: usize, i: &StepInputs) -> Result<Vec<i32>> {
+            let ss = i.state_slots.map(<[i32]>::to_vec).unwrap_or_default();
+            let s1 = i.state_slot.map(<[i32]>::to_vec).unwrap_or_default();
+            self.calls.lock().unwrap().push((phase, ss.clone(), s1.clone()));
+            let mut used: Vec<i32> = ss.iter().chain(&s1).copied().filter(|&s| s != 0).collect();
+            used.sort_unstable();
+            if used.windows(2).any(|w| w[0] == w[1]) {
+                bail!("two rows of one step on one state slot: {ss:?} {s1:?}");
+            }
+            let mut out = Vec::new();
+            let c = match phase {
+                Phase::Decode => 0,
+                Phase::Prefill => bucket,
+                Phase::Mixed => i.tokens.len() - bucket,
+            };
+            if phase != Phase::Decode {
+                // back-padded chunk: rows [0, n) are real
+                let (start, end) = (i.positions[0], i.seq_lens.expect("chunk without seq_lens")[0]);
+                let n = (end - start) as usize;
+                assert!(n >= 1 && n <= c, "chunk rows");
+                assert_eq!(s1.len(), 1, "chunk without state_slot");
+                assert_ne!(s1[0], 0, "chunk on the scratch slot");
+                out.push(self.absorb(s1[0], start, &i.tokens[..n])?);
+            }
+            if phase != Phase::Prefill {
+                assert_eq!(ss.len(), bucket, "one state slot per decode row");
+                for j in 0..bucket {
+                    out.push(if ss[j] == 0 {
+                        0 // padded row
+                    } else {
+                        self.absorb(ss[j], i.positions[c + j], &i.tokens[c + j..c + j + 1])?
+                    });
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    fn state_engine(decode: Vec<usize>, prefill: Vec<usize>, slots: usize, zero: bool) -> (Engine, Resets, SlotCalls) {
+        let (resets, calls) = (Arc::new(StdMutex::new(Vec::new())), Arc::new(StdMutex::new(Vec::new())));
+        let ex = StateFake {
+            state: vec![(0, 0); slots],
+            resets: resets.clone(),
+            calls: calls.clone(),
+            zero_on_reset: zero,
+        };
+        let e = Engine::new(Box::new(ex), lay(), decode, prefill, None, vec![]).with_state_slots(Some(slots));
+        (e, resets, calls)
+    }
+
+    /// Each request run alone on a fresh engine (the reference for batched runs).
+    fn alone(reqs: &[(Vec<i32>, usize)], mixed: Option<usize>) -> Vec<Vec<i32>> {
+        reqs.iter()
+            .map(|(p, m)| {
+                let (e, _, _) = state_engine(vec![1, 2, 4], vec![4, 8], 2, true);
+                let mut e = e.with_mixed(mixed);
+                e.submit(p.clone(), *m, true, None).unwrap();
+                e.run_until_idle(1000).unwrap();
+                e.completed[0].1.clone()
+            })
+            .collect()
+    }
+
+    fn sorted_outputs(e: &Engine) -> Vec<Vec<i32>> {
+        let mut c = e.completed.clone();
+        c.sort();
+        c.into_iter().map(|x| x.1).collect()
+    }
+
+    #[test]
+    fn state_slots_are_allocated_zeroed_on_admission_and_reused() {
+        // 3 state slots = scratch + 2: at most 2 requests run at once although the decode bucket is 4
+        let (mut e, resets, calls) = state_engine(vec![1, 2, 4], vec![4, 8], 3, true);
+        let reqs: Vec<(Vec<i32>, usize)> = vec![
+            ((1..=5).collect(), 4),
+            (vec![7, 8], 6),
+            ((3..=13).collect(), 2),
+            (vec![9], 3),
+        ];
+        for (p, m) in &reqs {
+            e.submit(p.clone(), *m, true, None).unwrap();
+        }
+        assert_eq!(e.free_state_slots(), Some(2));
+        e.run_until_idle(1000).unwrap();
+        assert_eq!(sorted_outputs(&e), alone(&reqs, None));
+        let r = resets.lock().unwrap();
+        assert_eq!(r.len(), 4); // one zeroing per admitted request
+        assert!(r.iter().all(|&s| s == 1 || s == 2));
+        let mut uniq = r.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq, vec![1, 2]); // the two slots are reused
+        for (ph, ss, _) in calls.lock().unwrap().iter() {
+            if *ph == Phase::Decode {
+                assert!(ss.iter().filter(|&&s| s != 0).count() <= 2);
+            }
+        }
+        assert_eq!(e.free_state_slots(), Some(2));
+        assert_eq!(e.free_pages(), 15);
+    }
+
+    #[test]
+    fn a_slot_that_is_not_zeroed_fails_the_oracle() {
+        // control for the tests above: without zeroing, the second request inherits the first's state
+        let (mut e, _, _) = state_engine(vec![1], vec![4], 2, false);
+        e.submit(vec![1, 2, 3], 2, true, None).unwrap();
+        e.submit(vec![4, 5], 2, true, None).unwrap();
+        let err = e.run_until_idle(100).unwrap_err().to_string();
+        assert!(err.contains("holds"), "{err}");
+    }
+
+    #[test]
+    fn concurrent_requests_keep_separate_states_in_mixed_and_decode_steps() {
+        let (e, _, calls) = state_engine(vec![1, 2, 4], vec![4, 8], 5, true);
+        let mut e = e.with_mixed(Some(4));
+        let reqs: Vec<(Vec<i32>, usize)> = vec![
+            (vec![1, 2], 9),
+            ((1..=10).collect(), 5),
+            ((20..=26).collect(), 4),
+            (vec![5, 6, 7], 3),
+        ];
+        for (p, m) in &reqs {
+            e.submit(p.clone(), *m, true, None).unwrap();
+        }
+        e.run_until_idle(1000).unwrap();
+        assert_eq!(sorted_outputs(&e), alone(&reqs, Some(4)));
+        let c = calls.lock().unwrap();
+        let mixed: Vec<_> = c.iter().filter(|x| x.0 == Phase::Mixed).collect();
+        assert!(!mixed.is_empty());
+        for (_, ss, s1) in mixed {
+            assert_eq!(ss.len(), 4); // decode rows padded to the largest bucket, pads on slot 0
+            assert!(!ss.contains(&s1[0]));
+        }
+        // padded decode rows ride on the scratch slot
+        assert!(c.iter().any(|x| x.0 == Phase::Decode && x.1.contains(&0)));
+        assert_eq!(e.free_state_slots(), Some(4));
+    }
+
+    #[test]
+    fn abort_frees_the_slot_and_its_next_owner_starts_from_zero() {
+        let (mut e, resets, _) = state_engine(vec![1, 2], vec![4], 3, true);
+        let a = e.submit(vec![1, 2, 3], 25, true, None).unwrap();
+        let b = e.submit(vec![4, 5], 6, true, None).unwrap();
+        for _ in 0..4 {
+            e.step().unwrap();
+        }
+        assert_eq!(e.free_state_slots(), Some(0));
+        let pages = e.free_pages();
+        assert!(e.abort(a));
+        assert!(!e.abort(a));
+        assert!(!e.abort(999));
+        assert_eq!(e.free_state_slots(), Some(1));
+        assert!(e.free_pages() > pages);
+        let c = e.submit((10..=17).collect(), 3, true, None).unwrap();
+        e.run_until_idle(1000).unwrap();
+        let r = resets.lock().unwrap();
+        assert_eq!(r[2], r[0]); // C took A's slot and it was zeroed again
+        let out: HashMap<u64, Vec<i32>> = e.completed.iter().cloned().collect();
+        assert!(!out.contains_key(&a));
+        let want = alone(&[(vec![4, 5], 6), ((10..=17).collect(), 3)], None);
+        assert_eq!((&out[&b], &out[&c]), (&want[0], &want[1]));
+        assert_eq!(e.free_state_slots(), Some(2));
+        assert_eq!(e.free_pages(), 15);
+    }
+
+    #[test]
+    fn abort_during_chunked_prefill_and_closed_streams_free_slots() {
+        let (mut e, _, _) = state_engine(vec![1], vec![4], 2, true);
+        let a = e.submit((1..=12).collect(), 2, true, None).unwrap();
+        e.step().unwrap(); // first of three chunks: A holds the only slot while still waiting
+        assert_eq!(e.free_state_slots(), Some(0));
+        assert!(e.abort(a));
+        assert_eq!(e.free_state_slots(), Some(1));
+        assert_eq!(e.free_pages(), 15);
+        // a client that went away: the engine aborts its request at the next step
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        e.submit(vec![1, 2, 3], 20, true, Some(tx)).unwrap();
+        e.step().unwrap();
+        assert_eq!(e.free_state_slots(), Some(0));
+        drop(rx);
+        e.step().unwrap();
+        assert!(e.idle());
+        assert_eq!(e.free_state_slots(), Some(1));
+        assert_eq!(e.free_pages(), 15);
+    }
+
+    #[test]
+    fn state_models_back_pad_and_failures_free_slots() {
+        let (e, _, calls) = state_engine(vec![1], vec![8], 2, true);
+        let mut e = e.with_back_pad(false); // ignored: a front pad row would enter the recurrence
+        e.submit(vec![1, 2, 3], 1, true, None).unwrap();
+        e.run_until_idle(10).unwrap();
+        assert_eq!(calls.lock().unwrap()[0].2, vec![1]);
+        assert_eq!(e.completed.len(), 1);
+        // a failing step fails every request in flight and frees its slot
+        e.submit(vec![1; 3], 4, true, None).unwrap();
+        e.step().unwrap();
+        e.fail_all("boom");
+        assert_eq!(e.free_state_slots(), Some(1));
+        // models without state pass no state slots and never reset
+        let (mut f, log) = engine(vec![1], vec![4]);
+        assert_eq!(f.free_state_slots(), None);
+        f.submit(vec![1, 2], 2, true, None).unwrap();
+        f.run_until_idle(10).unwrap();
+        assert_eq!(log.lock().unwrap().len(), 2);
     }
 }

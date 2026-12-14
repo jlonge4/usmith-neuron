@@ -70,7 +70,7 @@ class GdnRankWeights:
 def shard_hf_layer(layer, dims: GdnDims, tp: int, rank: int) -> GdnRankWeights:
     """Slice a transformers Qwen3_5GatedDeltaNet module for one rank."""
     hk, hv, _ = dims.per_rank(tp)
-    kd, vd = dims.k_heads * dims.dk, dims.v_heads * dims.dv
+    kd, _vd = dims.k_heads * dims.dk, dims.v_heads * dims.dv
     qs = slice(rank * hk * dims.dk, (rank + 1) * hk * dims.dk)
     vs = slice(rank * hv * dims.dv, (rank + 1) * hv * dims.dv)
     hs = slice(rank * hv, (rank + 1) * hv)
@@ -86,7 +86,7 @@ def shard_hf_layer(layer, dims: GdnDims, tp: int, rank: int) -> GdnRankWeights:
 
 def zero_states(dims: GdnDims, tp: int, batch: int | None = None):
     """Fresh (conv_state, rec_state) for one sequence (batch None) or a batch of decode rows."""
-    hk, hv, c = dims.per_rank(tp)
+    _hk, hv, c = dims.per_rank(tp)
     lead = () if batch is None else (batch,)
     return (torch.zeros(*lead, c, dims.conv_k - 1), torch.zeros(*lead, hv, dims.dk, dims.dv))
 

@@ -1,0 +1,111 @@
+# TACTICS
+
+Optimization log. Append with `usmith tactic add`; never edit past entries.
+
+## T001 [deployment] MoE layout: TP8 (every expert split) vs EP8 (32 whole experts/rank + all-to-all) -- **kept**
+- when: 2026-12-12T15:24:23+00:00
+- ideal floor, decode B=1 (us); B8 and C512 in the lesson: 3251.1 -> 3247.6 (-0.1%)
+- entitlement: usmith entitle --hardware trn2-lnc1 --tp 8 --moe-layout {tp,ep}; entitl*/decode_B{1,8}_*.json, prefill_C512_*.json
+- lesson: TP chosen (campaign.yaml moe_layout: tp). Floors TP vs EP: B1 3247.6 vs 3251.1 us; B8 9395.3 vs 9423.9 us; C512 28763.3 vs 30598.3 us. Expert weight bytes are equal (n*k slices of 1/8 width equals whole experts), both layouts take one all-reduce per layer, and EP adds two all-to-alls per layer (1.8 ms at C512) plus an unpriced all-to-all latency (~0.6 ms at B1). Execution risk not priced by the floor: TP's expert GEMM is 64 columns wide, so keep EP as the fallback if a 1-layer device profile shows the TE under-filling.
+- evidence: `campaigns/qwen3.6-35b-a3b/entitle/decode_B1_tp.txt`, `campaigns/qwen3.6-35b-a3b/entitle/decode_B1_ep.txt`, `campaigns/qwen3.6-35b-a3b/entitle/decode_B8_tp.txt`, `campaigns/qwen3.6-35b-a3b/entitle/decode_B8_ep.txt`, `campaigns/qwen3.6-35b-a3b/entitle/prefill_C512_tp.txt`, `campaigns/qwen3.6-35b-a3b/entitle/prefill_C512_ep.txt`
+
+## T002 [deployment] TP expert slices must be exported contiguously (DMA row-size condition on T001) -- **kept**
+- when: 2026-12-12T15:58:34+00:00
+- copy-probe bandwidth at short vs long rows (GB/s), campaign T032: 108.0 -> 234.0 (+116.7%)
+- entitlement: T001 floors assume 311 GB/s; T032 probe: 108 GB/s at 768 B rows, 234 GB/s at 16 KB rows
+- lesson: Qualifies T001. At TP8 an expert slice is 64 intermediate columns wide: in checkpoint layout gate/up stream as 128 B rows and down as a 64-column band, so expert reads could run at about half the 311 GB/s the floor assumes. TP stays the choice only if usmith export writes each rank's gate, up and down slice for every expert as one contiguous block per expert, in the >=16 KB row regime. That is now a requirement of the export step. If export cannot guarantee it, EP8's whole 2 MB expert blocks plus the all-to-all is likely cheaper than the DMA penalty.
+- evidence: `campaigns/qwen3.6-35b-a3b/entitle/decode_B1_tp.json`
+
+## T003 [deployment] Prefill chunk bucket: 512 -> 1024/2048/3072 (weight stream amortization) -- **kept**
+- when: 2026-12-12T15:58:34+00:00
+- prefill floor per token (us), TP8: 56.2 -> 10.2 (-81.9%)
+- entitlement: usmith entitle prefill at C=512..4096: W/Q 41, 82, 166, 251, 339 FLOP/B against a bf16 ridge of 253
+- lesson: Chunk floor: C512 28.76 ms (56.2 us/token), C1024 29.26 (28.6), C2048 30.26 (14.8), C3072 31.26 (10.2), C4096 41.80 (10.2, now compute-bound at W/P=37.5 ms). W/Q reaches the 253 FLOP/B ridge at C3072. Buckets chosen: 1024, 2048, 3072. Mixed-step B=8 floors (the gap a running stream sees while a prompt is chunked in): C1024 38.66 ms, C2048 39.66 ms, C3072 40.65 ms vs 38.16 ms at C512; the extra chunk is almost free on the floor, so take the throughput.
+- evidence: `campaigns/qwen3.6-35b-a3b/entitle/prefill_C1024_tp.json`, `campaigns/qwen3.6-35b-a3b/entitle/prefill_C2048_tp.json`, `campaigns/qwen3.6-35b-a3b/entitle/prefill_C3072_tp.json`, `campaigns/qwen3.6-35b-a3b/entitle/prefill_C4096_tp.json`, `campaigns/qwen3.6-35b-a3b/entitle/mixed_B8_C1024_tp.json`, `campaigns/qwen3.6-35b-a3b/entitle/mixed_B8_C2048_tp.json`, `campaigns/qwen3.6-35b-a3b/entitle/mixed_B8_C3072_tp.json`
+
+## T004 [between] LNC1 HBM-pair lint + private HBM for every per-rank buffer -- **kept**
+- when: 2026-12-12T16:15:05+00:00
+- nl.shared_hbm writable buffers in engine kernels and lowered step outputs: 3.0 -> 0.0 (-100.0%)
+- entitlement: Qwen3-8B T15 (issue #1): two TP ranks on one HBM pair overwrote shared_hbm intermediates; the simulator runs ranks in separate processes and cannot see it
+- lesson: usmith.graph.hbm_lint scans kernel source: nl.shared_hbm is a violation unless inside private_shared_hbm() or annotated '# hbm-lint: allowed' for a real collective. lower_nki now emits nl.hbm for per-rank step outputs; qk_norm_rope uses nl.hbm; nkilib calls must be wrapped with usmith.kernels.nki_utils.private_shared_hbm. 6 lint tests pass, and the qk-norm/rope simulator tests still pass with private buffers.
+- evidence: `tests/test_hbm_lint.py`, `usmith/graph/hbm_lint.py`
+
+## T005 [kernel] Fused mixed GDN layer: chunk conv+delta and decode conv+gdn_tkg in one NEFF -- **kept**
+- when: 2026-12-12T16:26:59+00:00
+- relative error vs the token-by-token golden (chunk / decode): 100.0 -> 0.83 (-99.2%)
+- entitlement: Not a speed measurement: correctness at real TP8 shapes (chunk 128 + 1 decode row)
+- lesson: Two traps. (1) gdn_cte requires L2-normalised q/k (norm ~1), not RMS-normalised: an RMS kernel left norm ~sqrt(128)=11, q.k left [-1,1], and the chunked inverse produced NaNs (32768) and 1e28 values. rms=False in _norm_tile fixed it. (2) NEFF entry arguments must be shared_hbm, but nested kernels run under private_shared_hbm and return private-HBM states; every returned state is copied into a shared_hbm output buffer. Result: y_chunk 0.83%, y_dec 1.3%, conv states 0.24%, recurrent states ~1.1% vs the recurrence; NEFF compiles in 7.2 s / 172 MB / 179 KB on CPU. Attention and MoE fused mixed layers still to build.
+- evidence: `engines/qwen3_6_35b_a3b/tests/test_mixed_layers.py`, `campaigns/qwen3.6-35b-a3b/compile/gdn_mixed.json`
+
+## T006 [kernel] Fused attention mixed layer (qk-norm/rope + paged KV + gather + attention_cte + gate, pre-o_proj) -- **inconclusive**
+- when: 2026-12-12T16:31:00+00:00
+- relative error vs the reference (chunk rows / decode row): 136.0 -> 0.89 (-99.3%)
+- entitlement: real TP8 shapes: chunk 128 + 128 prefix, 1 decode row, d=256
+- lesson: Decode row matches (0.9%) and chunk row 0 matches (1.3%), but chunk rows 1+ diverge (~30% of scale). Ruled out: qk norm/rope (0.4% vs reference), the strided [C,hq*d]->[hq,C,d] copy (exact), standalone attention_cte on the same shapes/reference (0.7%), causal vs non-causal, no-prior, row shifts, and shared/private buffer aliasing (private copies of the qk outputs did not change it). Next suspects: attention_cte's interaction with a nested qk-produced k_active vs the prior (test it with k_active replaced by the reference k inside the fused kernel), or the gate path. Kernel removed rather than shipped unvalidated.
+- evidence: `/tmp/claude-1000/-home-ubuntu/8e4bfeea-6822-42ab-a733-b3a0a871365d/scratchpad/sim_attn_mixed.py`
+
+## T007 [kernel] Fused attention mixed layer (qk-norm/rope + paged KV + gather + attention_cte + gate, pre-o_proj) -- **kept**
+- when: 2026-12-12T17:46:20+00:00
+- max relative error vs the ref_attention golden (chunk / decode row): 136.0 -> 1.3 (-99.0%)
+- entitlement: real TP8 per-rank shapes: chunk 128 + 128 prefix, B=1..8 decode rows, d=256, rotary 64
+- lesson: Resolves T006. The kernel was right; the scratchpad reference compared a head-major tensor against a token-major one (an extra permute on the einsum output), which is what produced the 'row 0 fine, rows 1+ diverge' signature. Against the validated golden (ref_attention.mixed_step, pre-o_proj) the fused layer is 1.3% on both the chunk and the decode row, with the new K/V rows at the right slots and the prefix untouched. Real findings kept: (1) qk runs twice (chunk + decode) and every SBUF name must carry a per-call tag or neuronx-cc fails with duplicate op names; (2) the decode loop is unrolled, so buffers must be allocated once up front and passed in - allocating inside the loop duplicates names; (3) NEFF outputs must be shared_hbm, private nl.hbm outputs fail BIR entry validation; (4) nki.execute resolves neuronx-cc through PATH, so the venv bin/ must be first or it dies with 'can't open file <artifacts>/None'. Compiles on CPU in 6.4 s / 175 MB / 150 KB.
+- evidence: `engines/qwen3_6_35b_a3b/kernels/mixed_attention.py`, `engines/qwen3_6_35b_a3b/tests/test_mixed_layers.py`, `campaigns/qwen3.6-35b-a3b/compile/attention_mixed.json`
+
+## T008 [kernel] Fused mixed routed-experts layer (router top-8 + selected 256x64 experts, chunk + decode rows) -- **kept**
+- when: 2026-12-12T18:17:53+00:00
+- max error vs the routed-expert golden (rtol 5e-2, atol 1e-3): 100.0 -> 1.25 (-98.8%)
+- entitlement: real TP8 expert shapes: 256 experts sliced to 64 intermediate columns, hidden 2048, chunk 8 + 2 decode rows
+- lesson: nkilib's moe_tkg caps batch*seqlen at 128 on the selective-expert path, so a prefill chunk of 1024+ tokens has to be tiled through it in 128-token tiles. Routing is per token, so the chunk and the decode rows are one token set: the kernel assembles [chunk+bsz, H], calls router_topk and moe_tkg once, and splits the output rows. That also avoids the duplicate-op-name failure the compiler raises when nkilib's kernels (fixed internal buffer names, e.g. input_sb) are called from two call sites in one program - keep them at one call site inside an affine loop instead. Compiles on CPU in 401 s / 572 MB / 2.0 MB NEFF.
+- evidence: `engines/qwen3_6_35b_a3b/kernels/mixed_moe.py`, `engines/qwen3_6_35b_a3b/tests/test_mixed_layers.py`, `campaigns/qwen3.6-35b-a3b/compile/moe_mixed.json`
+
+## T009 [kernel] Validation of the CPU-built kernels on a NeuronCore (Rust nrt_run via a pytest plugin, no nrtpy) -- **kept**
+- when: 2026-12-13T03:50:21+00:00, commit `81b3ef8`
+- DeltaNet decode y rel L2 B=8 (sim / device): 0.0031 -> 0.0031 (+0.0%)
+- entitlement: correctness only
+- lesson: All 16 kernel tests pass on device; decode y 2.5e-3..4e-3, state 7e-4..9e-4, chunk 128 4.9e-3, chunk 1024 state 5.4e-3 (gdn_cte floor, does not grow with length). Simulator defaults to LNC2 on the box: set NEURON_LOGICAL_NC_CONFIG=1. Device outputs come in alphabetical order in outputs.json; order them by the mlir return line.
+- evidence: `engines/qwen3_6_35b_a3b/tests/test_validate_gdn.py`
+
+## T010 [kernel] Padded prefill chunk (100 real tokens in a 128 bucket) through gdn_mixed_mixer -- **dropped**
+- when: 2026-12-13T03:50:21+00:00
+- chunk recurrent state rel L2 (junk pad / zero pad): 0.005 -> 0.6 (+11900.0%)
+- entitlement: correctness only
+- lesson: Bug: the chunk kernel has no chunk-length input, so pad rows run the conv and the recurrence; zero pad rows still decay the state (g = -exp(A_log)*softplus(dt_bias) is not 0). Real-row outputs are right (4.7e-3), states are wrong (0.60 junk, 0.24 zero). Fix: pass the real length; g = beta = 0 on pad rows; conv state from the last real tokens. Also: gdn_mixed_mixer writes rec_state_c in place in the simulator.
+- evidence: `engines/qwen3_6_35b_a3b/tests/test_validate_gdn.py`
+
+## T011 [kernel] Fused TP8 decode step (embed, DeltaNet/attention layers with MoE, vocab-split head) in one NEFF -- **kept**
+- when: 2026-12-13T03:50:21+00:00, commit `40f4346`
+- hidden-state change rel L2, device (g / g,a): 0.0378 -> 0.00903 (-76.1%)
+- entitlement: correctness; floor 3247.6 us per 40-layer step
+- lesson: Runs on 8 NeuronCores with the right token on every rank. Traps: (1) LNC1 collective sources cannot be shared HBM: all-gather SBUF tiles; (2) the simulator does not check op names, the compiler does (duplicate L0_z between step code and a mixer body): separate prefixes; (3) the first device miss (3.8e-2) was a router near-tie (8th/9th experts 0.7% apart, the device's lower-precision router picked the 9th), not a kernel bug: tests need a peaked router and an 8th/9th gap check; (4) the golden must sum rank partials in bf16 like the all-reduce. Attention-only is at 1.0e-2 in sim and device (bf16 attention_cte decode), open.
+- evidence: `engines/qwen3_6_35b_a3b/kernels/step.py`, `engines/qwen3_6_35b_a3b/tests/test_step.py`
+
+## T012 [kernel] Shared expert as expert 256 of moe_tkg with top-(K+1) -- **reverted**
+- when: 2026-12-13T03:50:21+00:00, commit `7d7c01f`
+- kernel calls per MoE block: 3.0 -> 1.0 (-66.7%)
+- entitlement: saves two small matmuls
+- lesson: Reverted while chasing a device miss that turned out to be a router near-tie, not this change; it may be correct. The shared expert now runs as two gemvs beside moe_tkg (matches the export layout). Retry it with the near-tie-free test before keeping it.
+
+## T013 [kernel] First timing of the step at real per-rank shapes (vocab 248320, KV 65536, context 2048, B=1) -- **inconclusive**
+- when: 2026-12-13T03:50:21+00:00
+- per-layer us (DeltaNet+MoE / attention+MoE): 70.0 -> 622.0 (+788.6%)
+- entitlement: per-layer floor ~70-75 us; head ~410 us
+- lesson: N/2N builds: DeltaNet+MoE 622 us/layer, attention+MoE 416 us/layer, fixed ~1150 us. 40 layers project to ~24 ms/step (~42 tok/s) vs a 3.25 ms floor. Next: profile one DeltaNet layer; suspects are the slot gather/scatter of the 256 KB recurrent state (512-column DMAs), the per-head DMA loops in the mixer body, and gemv tile sizes.
+- evidence: `campaigns/qwen3.6-35b-a3b/TACTICS.md`
+
+## T014 [kernel] decode step: slot state in one indirect DMA per row (via SBUF), gemv with one weight DMA per 512-column block and x transposed on the tensor engine -- **kept**
+- when: 2026-12-13T04:16:31+00:00, commit `8962c4f`
+- real-shape gg step us (2 DeltaNet+MoE layers); g 1828->1213, a 1536->1203, aa 1952->1630: 2450.0 -> 1619.0 (-33.9%)
+- entitlement: 3247.6
+- lesson: DeltaNet+MoE layer 622 -> 406 us, fixed cost ~1150 -> ~800 us; slot scatter/gather (345 us/layer) gone from the profile. Vector DGE indirect DMA needs an SBUF non-indirect side; nc_transpose PSUM tile must match input dtype
+
+## T015 [kernel] MoE decode as two gemvs (x stationary, 8 routed + shared expert weights streamed, one indirect DMA per expert) replacing moe_tkg's swapped one-column matmuls -- **reverted**
+- when: 2026-12-13T04:16:31+00:00, commit `8895d3e`
+- real-shape gg step us; g 1213->1350: 1619.0 -> 1878.0 (+16.0%)
+- lesson: Correct in the simulator but slower: the gate-up expert gather (indirect into a [128,16,1152] SBUF tile) ran on GpSimd software DGE at ~167 us/layer with both 3D and 2D indirect sources, plus ~200 us unattributed GpSimd; 48 x 512-column matmuls took 47 us. Retry with one 2D [128,2048] SBUF tile per expert (like the down gather, 5 us) before dropping
+
+## T016 [kernel] Prefill MoE: single-core blockwise experts with on-device block metadata (replaces T008's 128-token moe_tkg tiles for a 1024-token chunk) -- **kept**
+- when: 2026-12-13T14:41:43+00:00, commit `f60808f`
+- expert weight MB read per rank per layer, C=1024 (T008 tiles / blockwise): 1580.0 -> 197.0 (-87.5%)
+- entitlement: predicted ~0.97 ms/layer MoE (~300 MB/rank: 197 MB weights, 32 MB token gathers, 64 MB routed write+combine read, 8 MB shared/IO at 311 GB/s) vs 0.63 ms weight floor; PE ~16 x 128-col matmuls + 16 transposes per block x ~256 real blocks, to be checked on device
+- lesson: nkilib moe_cte TRN2 variants are LNC2-only: shard_on_block reads block_to_expert with stride 2 (half the blocks at LNC1), shard_on_i sendrecv's partials to core 1-shard_id. Kept moe_cte's weight layout [E,H,2,I]/[E,I,H] and metadata format. Metadata needs no sort: one-hot M, rank = strict-lower ones matmul, nb = ceil(count/128) by compares, starts by a triangular matmul over experts, indirect scatter of slot and token ids; pads out of range so gathers/weight loads/scatters skip them (oob_mode.skip). Static bound N = T*K/B + E = 320 blocks; ~256 real at uniform routing. Decode can read the same layout with 4 KB/partition (h = p*16 + j), so one export layout serves both. Compiles on the CPU box in 37 s / 603 MB (the 401 s case was moe_tkg).
+- evidence: `engines/qwen3_6_35b_a3b/kernels/moe_prefill.py`, `engines/qwen3_6_35b_a3b/tests/test_moe_prefill.py`, `campaigns/qwen3.6-35b-a3b/compile/moe_prefill.json`

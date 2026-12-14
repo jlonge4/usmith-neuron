@@ -18,6 +18,27 @@ Tensor names are the NEFF's names: ``ident()`` of the program names (``l0.wqkv``
 
 State tensors (the KV cache) have no files: the engine allocates them zeroed.
 
+Per-sequence state (models with Gated DeltaNet layers; optional, Qwen3 manifests have none)::
+
+    {..., "state_slots": S, "prefill_back_pad": true,
+     "resident": [..., {"name": "l0_conv_state", "kind": "seq_state", "shape": [S, ...], ...}]}
+
+* ``kind: "seq_state"``: allocated zeroed like ``state``; the leading axis is the state slot. Every
+  ``seq_state`` tensor has the same ``S`` (the Rust engine checks), and ``state_slots`` repeats it.
+* Slot 0 is scratch (padded decode rows run on it). The engine gives a request one of slots 1..S-1
+  from its first prefill chunk until it finishes or is aborted, and zeroes that slot's row of every
+  ``seq_state`` tensor on every rank before the first chunk runs. So at most S-1 requests run at once.
+* Every step program of such a model reads int32 step inputs ``state_slots`` ``[B]`` (decode and
+  mixed: one per decode row, 0 for a padded row) and ``state_slot`` ``[1]`` (prefill and mixed: the
+  chunk's sequence). A prefill program that has only ``state_slots`` (prefill:1 running the decode
+  NEFF) gets the chunk's slot there.
+* Such models always back-pad prefill chunks and get ``seq_lens = [chunk start + real rows]``: rows
+  past the real ones must not update the state.
+* There is no cross-request prefix reuse: a recurrent state cannot be rebuilt from another request's
+  cached KV prefix. A request's later chunks continue its own slot.
+
+``usmith.runtime.export_qwen36`` writes this form for Qwen3.6-35B-A3B (per-rank layouts there).
+
 ``export_staged`` writes the multi-NEFF form, where a step is an ordered list of NEFF calls
 whose tensors bind to resident tensors, step inputs or activations passed between calls::
 

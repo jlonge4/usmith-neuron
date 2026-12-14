@@ -1,0 +1,27 @@
+trn2-lnc1 (LNC=1, per logical core)
+  P[bf16] = 78.60 TFLOP/s (spec) ridge=253
+  P[fp8] = 158.00 TFLOP/s (spec) ridge=508
+  P[fp32] = 20.00 TFLOP/s (spec) ridge=64
+  BW = 311.0 GB/s (measured)
+  link = 640 GB/s (spec)
+Entitlement of qwen36.decode.B1 on trn2-lnc1  context={'kv_len': 2048}
+  WARNING: no measured all_to_all latency on trn2-lnc1: collective floors are link bandwidth only
+  WARNING: no measured all_gather latency on trn2-lnc1: collective floors are link bandwidth only
+  roofs: {'P[bf16]': '78.60T spec', 'P[fp8]': '158.00T spec', 'P[fp32]': '20.00T spec', 'BW': '311G measured'}
+  floor_ideal           3251.1 us   (W=0.847 GFLOP, mandatory Q=0.810 GB, collectives 645.2 us)
+  floor_as_written      3321.5 us   (sum of node floors, no cross-node overlap)
+  structure headroom      70.3 us   (fix Q: fuse / keep resident)
+  by kernel (sum of node floors):
+    linear               1597.4 us   48.1%
+    moe_experts_ep        810.2 us   24.4%
+    all_reduce            640.9 us   19.3%
+    moe_router            135.4 us    4.1%
+    attn_decode            67.5 us    2.0%
+    gdn_delta_dec          50.9 us    1.5%
+    add                     4.7 us    0.1%
+    gdn_conv_dec            3.6 us    0.1%
+    rmsnorm_1p              3.2 us    0.1%
+    moe_dispatch            2.8 us    0.1%
+    argmax                  1.6 us    0.0%
+    sigmoid_mul             1.2 us    0.0%
+  => decode ceiling 307.6 tok/s per request

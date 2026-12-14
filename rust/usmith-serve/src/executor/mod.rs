@@ -33,6 +33,11 @@ impl Phase {
 /// Mixed (`bucket` = decode rows B): `tokens, positions, slots` have chunk + B rows (the back-padded
 /// chunk first), `block_tables` is the decode rows' tables (B x max_pages_per_seq), `chunk_table` the
 /// chunk sequence's table and `seq_lens` = [chunk start + real chunk rows].
+///
+/// Models with per-sequence state (`ModelInfo::state_slots`, e.g. Gated DeltaNet conv and recurrent
+/// state) also get the state slot of every sequence in the step: `state_slots` (one per decode row,
+/// scratch slot 0 for padded rows) and `state_slot` (`[1]`, the prefill chunk's sequence). Decode
+/// steps carry only `state_slots`, prefill steps only `state_slot`, mixed steps both.
 pub struct StepInputs<'a> {
     pub tokens: &'a [i32],
     pub positions: &'a [i32],
@@ -41,6 +46,10 @@ pub struct StepInputs<'a> {
     pub seq_lens: Option<&'a [i32]>,
     /// Mixed steps: the chunk sequence's block table.
     pub chunk_table: Option<&'a [i32]>,
+    /// Per-sequence state: the decode rows' state slots.
+    pub state_slots: Option<&'a [i32]>,
+    /// Per-sequence state: the prefill chunk's state slot (`[1]`).
+    pub state_slot: Option<&'a [i32]>,
 }
 
 impl StepInputs<'_> {
@@ -69,6 +78,12 @@ impl StepInputs<'_> {
                 v.push(("seq_lens", self.seq_lens.expect("mixed step without seq_lens")));
             }
         }
+        if let Some(s) = self.state_slots {
+            v.push(("state_slots", s));
+        }
+        if let Some(s) = self.state_slot {
+            v.push(("state_slot", s));
+        }
         v
     }
 }
@@ -76,4 +91,10 @@ impl StepInputs<'_> {
 pub trait Executor: Send {
     /// Run the `(phase, bucket)` program. Returns `next_tokens` (one per row).
     fn run(&mut self, phase: Phase, bucket: usize, inputs: &StepInputs) -> anyhow::Result<Vec<i32>>;
+
+    /// Zero every per-sequence state tensor at these state slots (a new request was admitted to
+    /// them). Called only for models that declare per-sequence state (`ModelInfo::state_slots`).
+    fn reset_state(&mut self, slots: &[i32]) -> anyhow::Result<()> {
+        anyhow::bail!("this executor has no per-sequence state (asked to reset slots {slots:?})")
+    }
 }
