@@ -129,3 +129,10 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - dense mixer weight reads per chunk (C=1024, 128-token tiles): 8.0 -> 1.0 (-87.5%)
 - predicted: 52.0 ms vs floor 29.26 ms (1.78x the floor); basis: C=1024, 40 layers per rank: moe_prefill 0.97 ms/layer (T016 prediction, 197 MB at 311 GB/s + block overhead) = 38.8 ms; in/out GEMMs ~8 MB/layer read once = 1 ms total; gdn_cte/attention_cte chunk compute ~0.3 ms/layer = 12 ms; 2 x 8 tile all-reduces/layer ~0.2 ms/layer
 - evidence: `engines/qwen3_6_35b_a3b/tests/test_prefill.py`, `campaigns/qwen3.6-35b-a3b/compile/prefill_g.json`, `campaigns/qwen3.6-35b-a3b/compile/prefill_a.json`, `campaigns/qwen3.6-35b-a3b/compile/prefill_ga.json`
+
+## T020 [kernel] DeltaNet decode: collapse per-row per-head re-layout DMAs (z/b/a as views, q/k/v split+expand in SBUF, y in one copy) -- **kept**
+- when: 2026-12-14T04:15:51+00:00, commit `26a5529`
+- DeltaNet decode re-layout DMAs per layer (B=1 / B=8): 60.0 -> 10.0 (-83.3%)
+- predicted: 11.4 ms vs floor 3.25 ms (3.51x the floor); basis: decode B=1 40 layers: T018's 12.9 ms - 30 DeltaNet layers x 50 fewer small DMAs x ~1 us effective (fixed ~2 us each, ~half overlapped across queues) = -1.5 ms; at B=8 ~470 fewer per layer
+- lesson: remaining gap to 3.25 ms: ~800 us fixed per step + gdn_tkg/attention compute and small-DMA tails; needs a device profile (usmith attribute) before the next direction
+- evidence: `engines/qwen3_6_35b_a3b/tests/test_validate_gdn.py`, `campaigns/qwen3.6-35b-a3b/compile/gdn_tkg.json`, `campaigns/qwen3.6-35b-a3b/compile/step_g_gather_b8.json`
