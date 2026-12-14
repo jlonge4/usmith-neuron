@@ -16,6 +16,7 @@ import argparse
 import ast
 import math
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -112,21 +113,42 @@ def _call_name(call: ast.Call) -> str | None:
     return None
 
 
-def _range_count(iter_node: ast.AST, env: dict[str, int]) -> tuple[int, str | None]:
-    """Return ``(trip_count, unresolved_expr)``. ``unresolved_expr`` is None when statically known."""
+def _unbound_names(nodes: Sequence[ast.AST], env: dict[str, int]) -> tuple[str, ...]:
+    """Identifier names inside range arguments that are not yet bound in ``env``."""
+    names: list[str] = []
+    for root in nodes:
+        for sub in ast.walk(root):
+            if isinstance(sub, ast.Call):
+                # Do not treat the callee name itself (e.g. `len`, `max`) as a dimension variable
+                continue
+            if isinstance(sub, ast.Name) and sub.id not in env and sub.id not in names:
+                names.append(sub.id)
+    # Exclude names that only appear as call targets or attribute bases (e.g. `nl` in `nl.x`)
+    skip: set[str] = set()
+    for root in nodes:
+        for sub in ast.walk(root):
+            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+                skip.add(sub.func.id)
+            elif isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name):
+                skip.add(sub.value.id)
+    return tuple(n for n in names if n not in skip)
+
+
+def _range_count(iter_node: ast.AST, env: dict[str, int]) -> tuple[int, str | None, tuple[str, ...]]:
+    """Return ``(trip_count, unresolved_expr, unbound_vars)``. ``unresolved_expr`` is None when statically known."""
     if not isinstance(iter_node, ast.Call) or _call_name(iter_node) not in RANGE_FUNCS:
-        return 1, ast.unparse(iter_node)
+        return 1, ast.unparse(iter_node), _unbound_names([iter_node], env)
     args = iter_node.args
     if len(args) == 1:
         hi = _eval_int(args[0], env)
-        return (max(1, hi), None) if hi is not None else (1, ast.unparse(args[0]))
+        return (max(1, hi), None, ()) if hi is not None else (1, ast.unparse(args[0]), _unbound_names(args, env))
     if len(args) >= 2:
         lo, hi = _eval_int(args[0], env), _eval_int(args[1], env)
         step = _eval_int(args[2], env) if len(args) >= 3 else 1
         if lo is not None and hi is not None and step and step > 0:
-            return max(1, (hi - lo + step - 1) // step), None
-        return 1, ast.unparse(iter_node)
-    return 1, ast.unparse(iter_node)
+            return max(1, (hi - lo + step - 1) // step), None, ()
+        return 1, ast.unparse(iter_node), _unbound_names(args, env)
+    return 1, ast.unparse(iter_node), ()
 
 
 def _dtype_bytes(node: ast.AST | None) -> int | None:
@@ -201,12 +223,13 @@ def _walk_func(node: ast.FunctionDef | ast.AsyncFunctionDef, filename: str,
     tile_info = _collect_tile_info(node.body, fn_env)
     fn_total = 0
 
-    def walk_block(stmts: list[ast.stmt], mult: int, unresolved: tuple[tuple[int, str], ...] = ()) -> None:
+    def walk_block(stmts: list[ast.stmt], mult: int,
+                   unresolved: tuple[tuple[int, str, tuple[str, ...]], ...] = ()) -> None:
         nonlocal fn_total
         for s in stmts:
             if isinstance(s, ast.For):
-                n_iter, unk = _range_count(s.iter, fn_env)
-                next_unk = (*unresolved, (s.lineno, unk)) if (unk and s.lineno not in allowed) else unresolved
+                n_iter, unk, uv = _range_count(s.iter, fn_env)
+                next_unk = (*unresolved, (s.lineno, unk, uv)) if (unk and s.lineno not in allowed) else unresolved
                 walk_block(s.body, mult * n_iter, next_unk)
                 walk_block(s.orelse, mult, unresolved)
             elif isinstance(s, (ast.If, ast.With)):
@@ -224,10 +247,14 @@ def _walk_func(node: ast.FunctionDef | ast.AsyncFunctionDef, filename: str,
                     tot_b = (single_tb * mult) if single_tb is not None else None
                     rep.sites.append(DmaSite(node.name, sub.lineno, op, mult, rb, tot_b))
                     fn_total += mult
-                    for loop_line, expr in unresolved:
+                    for loop_line, expr, uv in unresolved:
+                        if uv:
+                            bind_hint = "bind with " + " ".join(f"`--dim {v}=<N>`" for v in uv) + " or "
+                        else:
+                            bind_hint = ""
                         msg = (
                             f"{filename}:{loop_line}: {node.name}: DMA inside loop with unresolved bound "
-                            f"`{expr}` (count unknown; bind with `--dim {expr}=<N>` or annotate `# dma-lint: allowed`)"
+                            f"`{expr}` (count unknown; {bind_hint}annotate `# dma-lint: allowed`)"
                         )
                         if msg not in rep.warnings:
                             rep.warnings.append(msg)

@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import subprocess
 from pathlib import Path
 
 from ..campaign import load
@@ -32,39 +31,30 @@ def _resolve_campaign_ref(repo: Path, ref: str) -> Path | None:
     return None
 
 
-def _campaign_recency(repo: Path, camp: Path) -> tuple[int, float]:
-    """Recency key for campaign selection:
-    1. If the campaign has dirty/untracked local edits in git, rank by newest file mtime (tier 1).
-    2. Otherwise rank by last git commit timestamp touching ``camp`` (immune to clone/checkout/merge
-       resetting every file's mtime to the same instant).
-    3. Outside git repos, fall back to STATUS.md / tactics.jsonl mtime."""
-    mtimes = [p.stat().st_mtime for p in (camp / "STATUS.md", camp / "tactics.jsonl") if p.exists()]
-    mtime = max(mtimes) if mtimes else 0.0
-    if (repo / ".git").exists():
-        try:
-            rel = str(camp.resolve().relative_to(repo.resolve()))
-        except ValueError:
-            rel = str(camp)
-        dirty = subprocess.run(
-            ["git", "-C", str(repo), "status", "--porcelain", "--", rel],
-            capture_output=True, text=True, check=False,
-        )
-        if dirty.returncode == 0 and dirty.stdout.strip():
-            return (1, mtime)
-        log = subprocess.run(
-            ["git", "-C", str(repo), "log", "-1", "--format=%ct", "--", rel],
-            capture_output=True, text=True, check=False,
-        )
-        if log.returncode == 0 and log.stdout.strip().isdigit():
-            return (0, float(int(log.stdout.strip())))
-    return (0, mtime)
+def active_campaigns(repo: str | Path = ".") -> list[Path]:
+    """All non-done, non-waiting campaigns under ``<repo>/campaigns/`` in sorted order."""
+    cdir = Path(repo) / "campaigns"
+    if not cdir.exists():
+        return []
+    cands: list[Path] = []
+    for cfg in sorted(cdir.glob("*/campaign.yaml")):
+        camp = cfg.parent
+        st = camp / "STATUS.md"
+        if not st.exists():
+            cands.append(camp)
+            continue
+        head = "\n".join(st.read_text().splitlines()[:12]).lower()
+        if "status: done" not in head and "phase: done" not in head and "waiting on " not in head:
+            cands.append(camp)
+    return cands
 
 
 def detect_campaign(repo: str | Path = ".") -> Path | None:
-    """Resolve the active campaign in priority order:
+    """Resolve the active campaign without guessing from timestamps:
     1. ``USMITH_CAMPAIGN`` environment variable (name or path),
     2. ``<repo>/.usmith/active`` file (name or path),
-    3. Most recently edited or committed non-done, non-waiting campaign under ``campaigns/``."""
+    3. The sole active (non-done, non-waiting) campaign under ``campaigns/``.
+    Returns ``None`` when zero or multiple active campaigns exist and none is set explicitly."""
     root = Path(repo)
     env_ref = os.environ.get("USMITH_CAMPAIGN", "")
     if env_ref:
@@ -77,22 +67,22 @@ def detect_campaign(repo: str | Path = ".") -> Path | None:
         hit = _resolve_campaign_ref(root, text.splitlines()[0] if text else "")
         if hit is not None:
             return hit
-    cdir = root / "campaigns"
-    if not cdir.exists():
+    cands = active_campaigns(root)
+    return cands[0] if len(cands) == 1 else None
+
+
+def ambiguous_campaign_message(repo: str | Path = ".") -> str | None:
+    """Message listing active campaigns when more than one is active and none is explicitly selected."""
+    cands = active_campaigns(repo)
+    if len(cands) <= 1:
         return None
-    cands: list[Path] = []
-    for cfg in sorted(cdir.glob("*/campaign.yaml")):
-        camp = cfg.parent
-        st = camp / "STATUS.md"
-        if not st.exists():
-            cands.append(camp)
-            continue
-        head = "\n".join(st.read_text().splitlines()[:12]).lower()
-        if "status: done" not in head and "phase: done" not in head and "waiting on " not in head:
-            cands.append(camp)
-    if not cands:
-        return None
-    return max(cands, key=lambda c: (*_campaign_recency(root, c), c.name))
+    names = ", ".join(c.name for c in cands)
+    return (
+        f"Multiple active campaigns found: {names}\n"
+        "Set the active campaign explicitly instead of guessing:\n"
+        f"  mkdir -p .usmith && echo {cands[0].name} > .usmith/active\n"
+        "(or export USMITH_CAMPAIGN=<name> / pass the campaign path explicitly)"
+    )
 
 
 def _goal_summary(camp: Path) -> str:
@@ -224,7 +214,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     camp = Path(a.campaign) if a.campaign else detect_campaign(a.repo)
     if camp is None:
-        print("no active campaign found under campaigns/")
+        print(ambiguous_campaign_message(a.repo) or "no active campaign found under campaigns/")
         return 1
     print(render(camp, hardware=a.hardware, tp=a.tp))
     return 0

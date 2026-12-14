@@ -82,6 +82,7 @@ def test_check_paths_combines_hbm_and_dma_lints(tmp_path):
     errs = dma_lint.check_paths([tmp_path])
     assert any("shared_hbm" in e for e in errs)
     assert any("128 B" in e for e in errs)
+    assert len(hbm_lint.check_tree([f])) == 1
 
 
 def test_dma_lint_uses_hardware_profile_cutoffs():
@@ -140,3 +141,18 @@ def per_head_copy(src, dst, batch, heads):
     assert rep.warnings == []
     assert rep.counts_by_func["per_head_copy"] == 160
     assert any("160 static DMAs" in v for v in rep.violations)
+
+    # Multi-arg range expression suggests binding only the unbound variable (`rows`), not the full call
+    range_src = """
+import nki.isa as nisa
+import nki.language as nl
+def tiled(src, dst, rows):
+    k_tile = 128
+    t = nl.ndarray((128, 512), dtype=nl.bfloat16)
+    for r in nl.sequential_range(0, rows, k_tile):
+        nisa.dma_copy(dst=t, src=src[r])
+"""
+    rep_range = dma_lint.analyze(range_src, "tiled.py")
+    assert len(rep_range.warnings) == 1
+    assert "--dim rows=<N>" in rep_range.warnings[0]
+    assert "--dim nl.sequential_range" not in rep_range.warnings[0]

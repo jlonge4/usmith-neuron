@@ -7,7 +7,10 @@ and sparse MoE models in one formula:
   t(B) = alpha + beta * B + moe_expert_ms * E_active(B)
                                                        decode step with B rows (reduces to
                                                        linear alpha + beta * B for dense models)
-  g(c, P) = chunk_fixed_ms + gamma * c + delta * c * P extra time a c-token chunk adds at prior P
+  g(c, P, B) = chunk_fixed_ms + moe_expert_ms * (E_active(B + c) - E_active(B))
+               + gamma * c + delta * c * P
+                                                       extra time a c-token chunk adds to B decode rows
+                                                       (leave chunk_fixed_ms=0 when moe_expert_ms is set)
   C(I) = sum_{chunks} g(c_i, P_i)                      prefill time one request adds to the batch
 
 At saturation (B slots busy, closed loop, O output tokens):
@@ -39,7 +42,9 @@ class ServingLaw(StrictModel):
     prefill_ref_ms: float | None = Field(default=None, gt=0)  # prefill-only step when mixed is None
     prefill_ref_tokens: int = Field(default=1024, gt=0)
     chunk: int = Field(default=256, gt=0)
-    chunk_fixed_ms: float = Field(default=0.0, ge=0.0)  # fixed per-chunk cost (e.g., MoE expert stream)
+    # Non-MoE fixed per-chunk overhead (ms). Adds on top of the MoE expert term, so leave at 0.0 when
+    # moe_expert_ms is set (the chunk's expert read is already modeled by E_active(B + c) - E_active(B)).
+    chunk_fixed_ms: float = Field(default=0.0, ge=0.0)
     gamma_override: float | None = Field(default=None, ge=0.0)
     # Prior-context cost per chunk token per prior token. Default 0.0 (model-dependent: hybrid/GDN models
     # have far fewer attention layers than dense models; pass measured delta or fit from two prior lengths).

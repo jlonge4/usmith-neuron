@@ -145,24 +145,27 @@ def test_post_inspect_ignores_pip_install_and_git_commands(tmp_path):
     assert not (camp / refs.INIT_REFS_FILE).exists()
 
 
-def test_detect_campaign_env_active_file_and_mtime(tmp_path, monkeypatch):
-    import os
-
+def test_detect_campaign_explicit_selection_and_ambiguous_orient(tmp_path, monkeypatch):
     from usmith.loop import orient
 
     repo, c1 = _make_mini_repo(tmp_path)
+    monkeypatch.delenv("USMITH_CAMPAIGN", raising=False)
+    # Single active campaign resolves automatically
+    picked = orient.detect_campaign(repo)
+    assert picked is not None and picked.name == "demo"
+
+    # Second active campaign makes detection ambiguous -> returns None instead of guessing
     c2 = repo / "campaigns" / "z_second"
     c2.mkdir(parents=True)
     (c2 / "campaign.yaml").write_text((c1 / "campaign.yaml").read_text().replace("demo", "z_second"))
     (c2 / "STATUS.md").write_text("# STATUS: z_second\n")
-    # Make z_second newer than demo -> mtime fallback picks z_second
-    os.utime(c1 / "STATUS.md", (1_000_000, 1_000_000))
-    os.utime(c2 / "STATUS.md", (2_000_000, 2_000_000))
-    monkeypatch.delenv("USMITH_CAMPAIGN", raising=False)
-    picked = orient.detect_campaign(repo)
-    assert picked is not None and picked.name == "z_second"
+    assert orient.detect_campaign(repo) is None
 
-    # .usmith/active overrides mtime
+    # Session-start hook lists both campaigns and tells the agent to set .usmith/active
+    code, msg = hooks.handle_session_start({}, repo_root=repo)
+    assert code == 0 and "demo" in msg and "z_second" in msg and ".usmith/active" in msg
+
+    # .usmith/active disambiguates
     (repo / ".usmith").mkdir()
     (repo / ".usmith" / "active").write_text("demo\n")
     picked = orient.detect_campaign(repo)
@@ -174,34 +177,34 @@ def test_detect_campaign_env_active_file_and_mtime(tmp_path, monkeypatch):
     assert picked is not None and picked.name == "z_second"
 
 
-def test_detect_campaign_uses_git_commit_time_when_mtimes_equal(tmp_path, monkeypatch):
-    import os
+def test_pre_push_audits_every_changed_active_campaign(tmp_path, monkeypatch):
     import subprocess
-
-    from usmith.loop import orient
 
     monkeypatch.delenv("USMITH_CAMPAIGN", raising=False)
     repo = tmp_path / "gitrepo"
     repo.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.email", "t@t"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
 
     cfg_base = yaml.safe_load((CAMP / "campaign.yaml").read_text())
-    for name, ts in (("z_older", "1700000100 +0000"), ("a_newer", "1700000900 +0000")):
+    for name in ("a_clean", "z_broken"):
         c = repo / "campaigns" / name
         c.mkdir(parents=True)
-        cfg = {**cfg_base, "name": name}
-        (c / "campaign.yaml").write_text(yaml.safe_dump(cfg))
+        (c / "campaign.yaml").write_text(yaml.safe_dump({**cfg_base, "name": name}))
         (c / "STATUS.md").write_text(f"# STATUS: {name}\n")
-        subprocess.run(["git", "add", "."], cwd=repo, check=True)
-        env = {**os.environ, "GIT_AUTHOR_DATE": ts, "GIT_COMMITTER_DATE": ts}
-        subprocess.run(["git", "commit", "-q", "-m", name], cwd=repo, env=env, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, check=True)
 
-    # Simulate git clone/checkout: set identical mtimes on every campaign file
-    for p in (repo / "campaigns").rglob("*"):
-        if p.is_file():
-            os.utime(p, (1_700_005_000, 1_700_005_000))
-    # Even though z_older sorts after a_newer alphabetically, a_newer has the newer commit timestamp
-    picked = orient.detect_campaign(repo)
-    assert picked is not None and picked.name == "a_newer"
+    # Feature branch touches BOTH active campaigns (simulating a harness merge), with z_broken invalid
+    subprocess.run(["git", "checkout", "-q", "-b", "feat"], cwd=repo, check=True)
+    (repo / "campaigns" / "a_clean" / "STATUS.md").write_text("# STATUS: a_clean\nupdated\n")
+    (repo / "campaigns" / "z_broken" / "tactics.jsonl").write_text(
+        json.dumps({"id": 1, "direction": "x", "category": "kernel", "outcome": "kept"}) + "\n"
+    )
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "touch both"], cwd=repo, check=True)
+
+    # Even with no .usmith/active set, pre-push audits z_broken and blocks the push
+    code, msg = hooks.check_pre_bash({"tool_input": {"command": "git push origin feat"}}, repo_root=repo)
+    assert code == 2 and "z_broken" in msg

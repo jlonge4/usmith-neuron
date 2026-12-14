@@ -28,6 +28,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -125,6 +126,44 @@ def handle_post_inspect(payload: dict, repo_root: Path | None = None) -> list[st
     return [f"{camp.name}:{h}" for h in hits]
 
 
+def _pushed_changed_files(root: Path) -> list[str]:
+    """Files touched in commits about to be pushed (best effort across upstream/main/HEAD)."""
+    if not (root / ".git").exists():
+        return []
+    for git_args in (
+        ["diff", "--name-only", "@{u}..HEAD"],
+        ["diff", "--name-only", "origin/main..HEAD"],
+        ["diff", "--name-only", "main..HEAD"],
+        ["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+    ):
+        p = subprocess.run(["git", "-C", str(root), *git_args], capture_output=True, text=True, check=False)
+        if p.returncode == 0:
+            files = [ln.strip() for ln in p.stdout.splitlines() if ln.strip()]
+            if files:
+                return files
+    return []
+
+
+def _push_campaigns(root: Path) -> list[Path]:
+    """Active campaigns to audit before ``git push``: every active campaign with files
+    changed in the commits being pushed, plus any explicitly selected active campaign."""
+    active = orient.active_campaigns(root)
+    changed = _pushed_changed_files(root)
+    targets: list[Path] = []
+    seen: set[Path] = set()
+    for c in active:
+        prefix = f"campaigns/{c.name}/"
+        if any(f.startswith(prefix) for f in changed):
+            r = c.resolve()
+            if r not in seen:
+                seen.add(r)
+                targets.append(c)
+    picked = orient.detect_campaign(root)
+    if picked is not None and picked.resolve() not in seen:
+        targets.append(picked)
+    return targets
+
+
 def check_pre_bash(payload: dict, repo_root: Path | None = None,
                    lease_file: str | Path | None = None) -> tuple[int, str]:
     root = repo_root or _repo_root(payload)
@@ -168,11 +207,13 @@ def check_pre_bash(payload: dict, repo_root: Path | None = None,
 
     # 3. Schema + tactics integrity check before `git push` (STATUS length is enforced by `usmith audit`)
     if _GIT_PUSH.search(cmd) and "--delete" not in cmd and os.environ.get("USMITH_SKIP_AUDIT") != "1":
-        camp = orient.detect_campaign(root)
-        if camp is not None:
-            errs = audit.check_schemas(camp) + audit.check_tactics(camp)
-            if errs:
-                return 2, "BLOCKED: campaign audit failed before git push:\n  " + "\n  ".join(errs)
+        errs = [
+            f"{camp.name}: {e}"
+            for camp in _push_campaigns(root)
+            for e in (audit.check_schemas(camp) + audit.check_tactics(camp))
+        ]
+        if errs:
+            return 2, "BLOCKED: campaign audit failed before git push:\n  " + "\n  ".join(errs)
 
     return 0, ""
 
@@ -181,7 +222,7 @@ def handle_session_start(payload: dict, repo_root: Path | None = None) -> tuple[
     root = repo_root or _repo_root(payload)
     camp = orient.detect_campaign(root)
     if camp is None:
-        return 0, ""
+        return 0, orient.ambiguous_campaign_message(root) or ""
     try:
         return 0, orient.render(camp)
     except (OSError, ValueError, TypeError, KeyError) as e:

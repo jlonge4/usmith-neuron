@@ -52,3 +52,10 @@ def violations(source: str, filename: str = "<source>") -> list[str]:
 def check_file(path: str | Path) -> list[str]:
     p = Path(path)
     return violations(p.read_text(), str(p))
+
+
+def check_tree(paths) -> list[str]:
+    out = []
+    for p in paths:
+        out.extend(check_file(p))
+    return out
