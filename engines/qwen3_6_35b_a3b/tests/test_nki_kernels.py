@@ -181,11 +181,13 @@ def test_gdn_chunk_matches_golden():
 
 @nki.jit
 def _all_reduce(x):
-    # At LNC1 a collective's src must be private (a kernel argument is shared_hbm): copy it first
-    src = nl.ndarray(x.shape, dtype=x.dtype, buffer=nl.hbm)
+    # The engine's path (kernels/step.py all_reduce_residual): the collective runs on SBUF tiles
+    src = nl.ndarray(x.shape, dtype=x.dtype, buffer=nl.sbuf)
     nisa.dma_copy(dst=src, src=x)
+    s = nl.ndarray(x.shape, dtype=x.dtype, buffer=nl.sbuf)
+    ncc.all_reduce(srcs=[src], dsts=[s], replica_group=ncc.ReplicaGroup([list(range(TP))]), op=nl.add)
     out = nl.ndarray(x.shape, dtype=x.dtype, buffer=nl.shared_hbm)
-    ncc.all_reduce(srcs=[src], dsts=[out], replica_group=ncc.ReplicaGroup([list(range(TP))]), op=nl.add)
+    nisa.dma_copy(dst=out, src=s)
     return out
 
 
@@ -341,22 +343,22 @@ def test_paged_cache_gather():
 
 @nki.jit
 def _all_gather(x):
-    # HBM all-gather supports collective_dim=0 only, so the engine stores the
-    # lm_head shard as [vocab/tp, tokens] and transposes the gathered result.
-    src = nl.ndarray(x.shape, dtype=x.dtype, buffer=nl.hbm)
+    # The engine's lm_head gather (kernels/step.py): SBUF tiles, gathered along the free dim
+    src = nl.ndarray(x.shape, dtype=x.dtype, buffer=nl.sbuf)
     nisa.dma_copy(dst=src, src=x)
-    out = nl.ndarray((x.shape[0] * TP, x.shape[1]), dtype=x.dtype, buffer=nl.shared_hbm)
-    ncc.all_gather(srcs=[src], dsts=[out], replica_group=ncc.ReplicaGroup([list(range(TP))]),
-                   collective_dim=0)
+    g = nl.ndarray((x.shape[0], x.shape[1] * TP), dtype=x.dtype, buffer=nl.sbuf)
+    ncc.all_gather(srcs=[src], dsts=[g], replica_group=ncc.ReplicaGroup([list(range(TP))]), collective_dim=1)
+    out = nl.ndarray(g.shape, dtype=x.dtype, buffer=nl.shared_hbm)
+    nisa.dma_copy(dst=out, src=g)
     return out
 
 
 def test_collective_all_gather_multi_rank():
-    """lm_head's vocab-parallel gather: each rank contributes [32, 2], all ranks see [256, 2]."""
+    """lm_head's vocab-parallel gather: each rank contributes [32, 2], all ranks see [32, 2 * TP]."""
     xs = [(np.arange(32 * 2, dtype=np.float32).reshape(32, 2) + 10 * r).astype(ml_dtypes.bfloat16)
           for r in range(TP)]
     outs = nki.multi_rank_simulate(_all_gather, world_size=TP, per_rank_inputs=[((x,), {}) for x in xs])
-    expected = np.concatenate([x.astype(np.float32) for x in xs], axis=0)
+    expected = np.concatenate([x.astype(np.float32) for x in xs], axis=1)
     np.testing.assert_allclose(np.asarray(outs[0]).astype(np.float32), expected, rtol=2e-2, atol=1e-1)
 
 
