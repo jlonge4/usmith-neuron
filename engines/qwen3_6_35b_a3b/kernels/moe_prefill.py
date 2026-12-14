@@ -191,39 +191,20 @@ def routing_metadata(idx, aff_k, T: int, K: int, E: int, tag: str = "md"):
     return slot_T, tok_T, aff_T, b2e
 
 
-def _xT_chunk(x, T: int, H: int, tag):
-    """x [T, H] bf16 HBM -> SBUF [P, J * T]: column j * T + t holds x[t, h = p * J + j] (``_xT``'s
-    order, every token of the chunk). 16 PE transposes per 128 tokens, once per chunk."""
+def _xT(xg, tag):
+    """xg [P tok, H] bf16 SBUF -> x^T [P, 16 * P]: column block j holds h = p * 16 + j (the gate-up
+    weight rows each partition reads contiguously, 4 KB per partition per expert)."""
+    H = xg.shape[1]
     J = H // P
-    xT = nl.ndarray((P, J * T), dtype=x.dtype, buffer=nl.sbuf, name=f"{tag}_xTc")
-    for q in range(T // P):
-        xs = nl.ndarray((P, H), dtype=x.dtype, buffer=nl.sbuf, name=f"{tag}_xc{q}")
-        nisa.dma_copy(dst=xs, src=x[q * P:(q + 1) * P, 0:H])  # dma-lint: allowed (T / 128 loads of 512 KB)
-        for j in range(J):
-            tp = nl.ndarray((P, P), dtype=x.dtype, buffer=nl.psum)
-            nisa.nc_transpose(dst=tp, data=xs.ap(pattern=[[H, P], [J, P]], offset=j))
-            nisa.tensor_copy(dst=xT[0:P, j * T + q * P:j * T + (q + 1) * P], src=tp)
-    return xT
-
-
-def _block_xT(xT_all, tok_f, n: int, ones_f, ident_f, T: int, J: int, tag):
-    """Block n's x^T [P, J * P] gathered from the chunk's x^T in SBUF (GpSimd, no DMA, no transposes):
-    column j * P + r = xT_all column j * T + tok[r]. tok[r] is row r of block n (pads clamped to a
-    valid token: their affinity is 0 and their store is skipped). The token ids reach every partition
-    by one fp32 matmul: ones^T @ diag(tok) (exact for ids < 2^24)."""
-    dg = nl.ndarray((P, P), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_dg")
-    nisa.tensor_scalar(dg, ident_f, op0=nl.multiply, operand0=tok_f[0:P, n:n + 1])
-    tb = nl.ndarray((P, P), dtype=nl.float32, buffer=nl.psum)
-    nisa.nc_matmul(dst=tb, stationary=ones_f, moving=dg)
-    gi = nl.ndarray((P, J * P), dtype=nl.uint32, buffer=nl.sbuf, name=f"{tag}_gi")
+    xT = nl.ndarray((P, J * P), dtype=xg.dtype, buffer=nl.sbuf, name=f"{tag}_xT")
     for j in range(J):
-        nisa.tensor_scalar(gi[0:P, j * P:(j + 1) * P], tb, op0=nl.add, operand0=float(j * T))
-    xT = nl.ndarray((P, J * P), dtype=xT_all.dtype, buffer=nl.sbuf, name=f"{tag}_xT")
-    nisa.nc_n_gather(dst=xT, data=xT_all, indices=gi)
+        tp = nl.ndarray((P, P), dtype=xg.dtype, buffer=nl.psum)
+        nisa.nc_transpose(dst=tp, data=xg.ap(pattern=[[H, P], [J, P]], offset=j))
+        nisa.tensor_copy(dst=xT[0:P, j * P:(j + 1) * P], src=tp)
     return xT
 
 
-def _expert_tile(xT, wgu, wd, scale, I: int, H: int, tag, xs: int = P, xo: int = 0):
+def _expert_tile(xT, wgu, wd, scale, I: int, H: int, tag):
     """One expert on P tokens: (scale * silu(x @ g) * (x @ u)) @ d.
     xT [P, J * P] (``_xT``); wgu [P, J * 2I] SBUF (partition p: rows h = p * J + j, each [gate I | up I]);
     wd [I, H] SBUF; scale [P, 1] f32 per token. x^T is the stationary operand and the weights move, so
@@ -231,7 +212,7 @@ def _expert_tile(xT, wgu, wd, scale, I: int, H: int, tag, xs: int = P, xo: int =
     J = H // P
     gu = nl.ndarray((P, 2 * I), dtype=nl.float32, buffer=nl.psum)
     for j in range(J):
-        nisa.nc_matmul(dst=gu, stationary=xT[0:P, j * xs + xo:j * xs + xo + P], moving=wgu[0:P, j * 2 * I:(j + 1) * 2 * I],
+        nisa.nc_matmul(dst=gu, stationary=xT[0:P, j * P:(j + 1) * P], moving=wgu[0:P, j * 2 * I:(j + 1) * 2 * I],
                        accumulate=j > 0)
     gs = nl.ndarray((P, I), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_gs")
     nisa.activation(gs, op=nl.silu, data=gu[0:P, 0:I])
@@ -268,17 +249,6 @@ def moe_prefill_experts(x, idx, aff_k, w_gu, w_d, w_sgu, w_sd, w_sgate, tag: str
     # Per block: the expert's weights (the floor bytes; 4 KB / partition), its tokens' rows (4 KB each,
     # pads skipped) and the store of its rows (4 KB each). Four large DMAs per block are inherent to a
     # blockwise MoE; everything per-block that is small comes from the SBUF tables.
-    # x^T for the whole chunk once (SBUF), token ids as clamped fp32, and the broadcast-matmul constants
-    xT_all = _xT_chunk(x, T, H, tag)
-    tok_f = nl.ndarray((P, N), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_tokf")
-    nisa.tensor_copy(dst=tok_f, src=tok_T)
-    nisa.tensor_scalar(tok_f, tok_f, op0=nl.minimum, operand0=float(T - 1))
-    ones_f = nl.ndarray((P, P), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_onef")
-    nisa.memset(dst=ones_f, value=1.0)
-    d_f = _iota_f((P, P), [[1, P]], 0, -1, f"{tag}_idf")  # c - p
-    ident_f = nl.ndarray((P, P), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_idn")
-    nisa.tensor_scalar(ident_f, d_f, op0=nl.equal, operand0=0.0)
-
     for n in range(N):
         t = f"{tag}_b{n}"
         e_sb = b2e[0:1, n:n + 1]
@@ -288,8 +258,10 @@ def moe_prefill_experts(x, idx, aff_k, w_gu, w_d, w_sgu, w_sd, w_sgate, tag: str
         wd = nl.ndarray((I, H), dtype=w_d.dtype, buffer=nl.sbuf, name=f"{t}_wd")
         nisa.dma_copy(dst=wd, src=w_d.ap(pattern=[[H, I], [1, H]], offset=0, scalar_offset=e_sb),  # dma-lint: allowed
                       oob_mode=skip)
-        xTb = _block_xT(xT_all, tok_f, n, ones_f, ident_f, T, J, t)
-        o = _expert_tile(xTb, wgu, wd, aff_T[0:P, n:n + 1], I, H, t)
+        xg = nl.ndarray((P, H), dtype=x.dtype, buffer=nl.sbuf, name=f"{t}_x")
+        nisa.dma_copy(dst=xg, src=x.ap(pattern=[[H, P], [1, H]], offset=0, vector_offset=tok_T[0:P, n:n + 1],  # dma-lint: allowed
+                                       indirect_dim=0), oob_mode=skip)
+        o = _expert_tile(_xT(xg, t), wgu, wd, aff_T[0:P, n:n + 1], I, H, t)
         nisa.dma_copy(dst=routed.ap(pattern=[[H, P], [1, H]], offset=0, vector_offset=slot_T[0:P, n:n + 1],  # dma-lint: allowed
                                     indirect_dim=0), src=o, oob_mode=skip)
 
@@ -310,7 +282,7 @@ def moe_prefill_experts(x, idx, aff_k, w_gu, w_d, w_sgu, w_sd, w_sgate, tag: str
         sg = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"{t}_sg")
         nisa.tensor_reduce(dst=sg, op=nl.add, data=xf, axis=1)
         nisa.activation(sg, op=nl.sigmoid, data=sg)
-        sh = _expert_tile(xT_all, wsgu, wsd, sg, I, H, t, xs=T, xo=q * P)
+        sh = _expert_tile(_xT(xs, t), wsgu, wsd, sg, I, H, t)
         rr = nl.ndarray((P, K * H), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{t}_rr")
         nisa.dma_copy(dst=rr, src=routed.reshape((T, K * H))[q * P:(q + 1) * P, 0:K * H])  # dma-lint: allowed
         acc = nl.ndarray((P, H), dtype=nl.float32, buffer=nl.sbuf, name=f"{t}_acc")
