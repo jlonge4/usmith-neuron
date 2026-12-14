@@ -5,6 +5,7 @@ at real TP8 per-rank shapes. Attention and MoE mixed layers follow the same
 pattern; see STATUS for what remains.
 """
 import warnings
+from typing import Any
 
 import numpy as np
 import pytest
@@ -13,13 +14,19 @@ nki = pytest.importorskip("nki", reason="needs NKI")
 pytest.importorskip("nkilib", reason="needs nkilib")
 torch = pytest.importorskip("torch")
 
-import ml_dtypes  # noqa: E402
+import ml_dtypes
+from nkilib.experimental.gdn.gdn_cte_utils import build_mask_pack
 
-from engines.qwen38_27b.mixed_gdn_ref import (  # noqa: E402
-    QWEN36_35B_A3B, GdnRankWeights, _conv_seq, _delta_step, _project, _split_heads, zero_states,
+from engines.qwen3_6_35b_a3b.kernels.mixed_gdn import gdn_mixed_mixer
+from engines.qwen38_27b.mixed_gdn_ref import (
+    QWEN36_35B_A3B,
+    GdnRankWeights,
+    _conv_seq,
+    _delta_step,
+    _project,
+    _split_heads,
+    zero_states,
 )
-from engines.qwen3_6_35b_a3b.kernels.mixed_gdn import gdn_mixed_mixer  # noqa: E402
-from nkilib.experimental.gdn.gdn_cte_utils import build_mask_pack  # noqa: E402
 
 warnings.filterwarnings("ignore")
 TP = 8
@@ -87,8 +94,8 @@ def test_fused_gdn_mixed_layer(bsz):
         build_mask_pack().astype(np.float32), np.array([[chunk]], np.int32), chunk, bsz, HK, HV, DIMS.dk, DV)
     got = [x.float().numpy() if hasattr(x, "float") else np.asarray(x, dtype=np.float32) for x in out]
     yc, yd, cn_c, rn_c, cn_d, rn_d = got
-    wide = dict(rtol=5e-2, atol=5e-2)   # outputs have a scale of ~5; bf16 ULP ~0.03
-    state = dict(rtol=5e-2, atol=2e-3)
+    wide: dict[str, Any] = {"rtol": 5e-2, "atol": 5e-2}   # outputs have a scale of ~5; bf16 ULP ~0.03
+    state: dict[str, Any] = {"rtol": 5e-2, "atol": 2e-3}
     np.testing.assert_allclose(yc, y_c.numpy(), **wide)
     np.testing.assert_allclose(yd, y_d.numpy(), **wide)
     np.testing.assert_allclose(cn_c, cc.numpy(), **wide)
@@ -162,7 +169,7 @@ def test_fused_attention_mixed_layer():
 
     got = [np.asarray(x, dtype=np.float32) for x in out]
     yc, yd, kc, vc_, kd, vd = got
-    wide = dict(rtol=5e-2, atol=5e-2)   # bf16: k rows are RMS-normalized to ~1, outputs ~0.3
+    wide: dict[str, Any] = {"rtol": 5e-2, "atol": 5e-2}   # bf16: k rows are RMS-normalized to ~1, outputs ~0.3
     ref_c, ref_d = y_c[:, :hq * hd].numpy(), y_d[:, :hq * hd].numpy()
     np.testing.assert_allclose(yc, ref_c, **wide)
     np.testing.assert_allclose(yd, ref_d, **wide)
@@ -183,7 +190,7 @@ def test_fused_moe_mixed_layer():
     from engines.qwen3_6_35b_a3b.kernels.mixed_moe import moe_mixed_mixer
 
     torch.manual_seed(6)
-    hq_dummy, hd, hid = 2, 256, D            # hid = 2048, experts sliced to 64 columns per rank
+    _hq_dummy, _hd, hid = 2, 256, D            # hid = 2048, experts sliced to 64 columns per rank
     e, k, il = 256, 8, 64
     chunk, bsz = 8, 2
     x_c = torch.randn(chunk, hid)            # unit-scale activations, like the real model
@@ -212,7 +219,7 @@ def test_fused_moe_mixed_layer():
         bf(w_gu), bf(w_d), chunk, bsz, hid, e, k)
     yc, yd = np.asarray(yc, np.float32), np.asarray(yd, np.float32)
     # bf16: the partial output is ~0.1 in scale, so its ULP covers most of atol.
-    tol = dict(rtol=5e-2, atol=1e-3)
+    tol: dict[str, Any] = {"rtol": 5e-2, "atol": 1e-3}
     np.testing.assert_allclose(yc, ref_c.numpy(), **tol)
     np.testing.assert_allclose(yd, ref_d.numpy(), **tol)
     for name, got_, ref_ in (("chunk", yc, ref_c.numpy()), ("decode", yd, ref_d.numpy())):

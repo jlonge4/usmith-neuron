@@ -29,7 +29,7 @@ def _private_ranges(tree: ast.AST) -> list[tuple[int, int]]:
             fn = getattr(call, "func", call)
             name = getattr(fn, "id", None) or getattr(fn, "attr", None)
             if name in PRIVATE_CONTEXT:
-                spans.append((node.lineno, node.end_lineno))
+                spans.append((node.lineno, node.end_lineno or node.lineno))
     return spans
 
 

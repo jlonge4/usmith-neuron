@@ -9,11 +9,19 @@ CPU phase: random weights, TP8 per-rank shapes, NKI simulator + CPU compile.
 from __future__ import annotations
 
 from usmith.kernels import (
+    qwen36 as qwen36_ref,  # noqa: F401  registers the Qwen3.6 kernels
+)
+from usmith.kernels import (
     reference,  # noqa: F401  registers the reference kernels
     registry,
 )
-from usmith.kernels import qwen36 as qwen36_ref  # noqa: F401  registers the Qwen3.6 kernels
-from usmith.models.qwen36_moe import QWEN36_35B_A3B, Qwen36Config, build_decode, build_mixed, build_prefill
+from usmith.models.qwen36_moe import (
+    QWEN36_35B_A3B,
+    Qwen36Config,
+    build_decode,
+    build_mixed,
+    build_prefill,
+)
 
 # kernel name -> "module:function" of its NKI implementation (destination-passing,
 # see usmith/graph/lower_nki.py).

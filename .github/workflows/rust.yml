@@ -1,0 +1,39 @@
+name: Rust CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "rust/**"
+      - ".github/workflows/rust.yml"
+  pull_request:
+    paths:
+      - "rust/**"
+      - ".github/workflows/rust.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust (fmt, test, advisory clippy)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust/usmith-serve
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/usmith-serve
+      - name: Format check
+        run: cargo fmt --check
+      - name: Unit & server tests
+        run: cargo test
+      - name: Clippy (advisory)
+        continue-on-error: true
+        run: cargo clippy --lib --bins --tests -- -D warnings

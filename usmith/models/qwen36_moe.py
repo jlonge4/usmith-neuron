@@ -23,7 +23,7 @@ test is ``models/qwen3_5_moe/modeling_qwen3_5_moe.py``.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 from ..graph.ir import Program
@@ -117,8 +117,8 @@ class Qwen36Config:
         else:
             e_local, expert_inter = self.experts, self.moe_intermediate // tp
         mid = self.shared_intermediate // tp
-        return dict(hq=hq, hkv=hkv, hk=hk, hv=hv, conv_c=conv_c, e_local=e_local,
-                    expert_inter=expert_inter, shared_inter=mid, vocab=self.vocab // tp)
+        return {"hq": hq, "hkv": hkv, "hk": hk, "hv": hv, "conv_c": conv_c, "e_local": e_local,
+                    "expert_inter": expert_inter, "shared_inter": mid, "vocab": self.vocab // tp}
 
 
 QWEN36_35B_A3B = Qwen36Config()

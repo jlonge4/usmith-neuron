@@ -85,7 +85,10 @@ impl StateSlots {
         self.free.pop_front()
     }
     pub fn release(&mut self, slot: i32) {
-        debug_assert!(slot > 0 && !self.free.contains(&slot), "double free of state slot {slot}");
+        debug_assert!(
+            slot > 0 && !self.free.contains(&slot),
+            "double free of state slot {slot}"
+        );
         self.free.push_back(slot);
     }
     pub fn free_count(&self) -> usize {
@@ -311,7 +314,10 @@ impl Engine {
     fn pick_prefill_bucket(&self, remaining: usize, start: usize) -> Option<usize> {
         let fits = |b: usize| start == 0 || self.prefill_prior.get(&b).is_some_and(|&p| p >= start);
         let ok: Vec<usize> = self.prefill_buckets.iter().copied().filter(|&b| fits(b)).collect();
-        ok.iter().copied().find(|&b| b >= remaining).or_else(|| ok.last().copied())
+        ok.iter()
+            .copied()
+            .find(|&b| b >= remaining)
+            .or_else(|| ok.last().copied())
     }
 
     pub fn with_mixed(mut self, chunk: Option<usize>) -> Self {
@@ -433,13 +439,19 @@ impl Engine {
     /// device, so a new prompt never sees an earlier request's state. Returns the slot (0 for models
     /// without state), or None when no slot is free (the request waits).
     fn admit_state(&mut self) -> Result<Option<i32>> {
-        let Some(states) = self.states.as_mut() else { return Ok(Some(0)) };
+        let Some(states) = self.states.as_mut() else {
+            return Ok(Some(0));
+        };
         let r = self.waiting.front_mut().unwrap();
         if let Some(s) = r.state_slot {
             return Ok(Some(s));
         }
         if r.prefilled > 0 {
-            bail!("request {} has prefilled {} tokens but no state slot", r.rid, r.prefilled);
+            bail!(
+                "request {} has prefilled {} tokens but no state slot",
+                r.rid,
+                r.prefilled
+            );
         }
         let Some(slot) = states.alloc() else { return Ok(None) };
         if let Err(e) = self.ex.reset_state(&[slot]) {
@@ -512,7 +524,9 @@ impl Engine {
         if !Self::ensure_pages(&mut self.pages, ps, r, r.prefilled + n + 1) {
             return Ok(None); // wait for pages to free up
         }
-        let Some(sslot) = self.admit_state()? else { return Ok(None) };
+        let Some(sslot) = self.admit_state()? else {
+            return Ok(None);
+        };
         let r = self.waiting.front_mut().unwrap();
         let start = r.prefilled;
         // Front padding (prefix-0 programs read the last row): real rows at [pad, bucket), pad rows carry
@@ -664,7 +678,10 @@ impl Engine {
         let ps = self.lay.page_size;
         let mpp = self.lay.max_pages_per_seq;
         let bmax = *self.decode_buckets.last().unwrap();
-        if self.mixed_prior.is_some_and(|p| self.waiting.front().unwrap().prefilled > p) {
+        if self
+            .mixed_prior
+            .is_some_and(|p| self.waiting.front().unwrap().prefilled > p)
+        {
             return Ok(None); // the mixed program cannot attend to this chunk's prefix: prefill_step takes it
         }
         let mut batch: Vec<usize> = Vec::with_capacity(self.running.len());
@@ -680,7 +697,9 @@ impl Engine {
         if batch.is_empty() || batch.len() > bmax || !Self::ensure_pages(&mut self.pages, ps, r, start + n + 1) {
             return Ok(None);
         }
-        let Some(sslot) = self.admit_state()? else { return Ok(None) };
+        let Some(sslot) = self.admit_state()? else {
+            return Ok(None);
+        };
         let r = self.waiting.front().unwrap();
         let rows = c + bmax;
         let last_pos = (self.lay.max_model_len() - 1) as i32;
@@ -951,11 +970,17 @@ mod tests {
     fn prefill_bucket_follows_the_chunk_start() {
         // bucket 16 holds only a 12-token prefix: a chunk starting at 16 must not take it
         let (e, log) = engine(vec![1], vec![4, 8, 16]);
-        let mut e = e.with_back_pad(true).with_prefill_prior(HashMap::from([(4, 28), (8, 20), (16, 12)]));
+        let mut e = e
+            .with_back_pad(true)
+            .with_prefill_prior(HashMap::from([(4, 28), (8, 20), (16, 12)]));
         e.submit((1..=30).collect(), 1, true, None).unwrap();
         e.run_until_idle(100).unwrap();
         let l = log.lock().unwrap();
-        let pre: Vec<(usize, i32)> = l.iter().filter(|c| c.0 == Phase::Prefill).map(|c| (c.1, c.3[0])).collect();
+        let pre: Vec<(usize, i32)> = l
+            .iter()
+            .filter(|c| c.0 == Phase::Prefill)
+            .map(|c| (c.1, c.3[0]))
+            .collect();
         assert_eq!(pre, vec![(16, 0), (8, 16), (4, 24), (4, 28)]);
         assert_eq!(e.completed.len(), 1);
     }
@@ -1186,8 +1211,12 @@ mod tests {
     fn state_slots_are_allocated_zeroed_on_admission_and_reused() {
         // 3 state slots = scratch + 2: at most 2 requests run at once although the decode bucket is 4
         let (mut e, resets, calls) = state_engine(vec![1, 2, 4], vec![4, 8], 3, true);
-        let reqs: Vec<(Vec<i32>, usize)> =
-            vec![((1..=5).collect(), 4), (vec![7, 8], 6), ((3..=13).collect(), 2), (vec![9], 3)];
+        let reqs: Vec<(Vec<i32>, usize)> = vec![
+            ((1..=5).collect(), 4),
+            (vec![7, 8], 6),
+            ((3..=13).collect(), 2),
+            (vec![9], 3),
+        ];
         for (p, m) in &reqs {
             e.submit(p.clone(), *m, true, None).unwrap();
         }
@@ -1224,8 +1253,12 @@ mod tests {
     fn concurrent_requests_keep_separate_states_in_mixed_and_decode_steps() {
         let (e, _, calls) = state_engine(vec![1, 2, 4], vec![4, 8], 5, true);
         let mut e = e.with_mixed(Some(4));
-        let reqs: Vec<(Vec<i32>, usize)> =
-            vec![(vec![1, 2], 9), ((1..=10).collect(), 5), ((20..=26).collect(), 4), (vec![5, 6, 7], 3)];
+        let reqs: Vec<(Vec<i32>, usize)> = vec![
+            (vec![1, 2], 9),
+            ((1..=10).collect(), 5),
+            ((20..=26).collect(), 4),
+            (vec![5, 6, 7], 3),
+        ];
         for (p, m) in &reqs {
             e.submit(p.clone(), *m, true, None).unwrap();
         }

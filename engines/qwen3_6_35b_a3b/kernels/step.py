@@ -420,6 +420,8 @@ def load_step(kinds, bsz, prior_max, out_dir, skip_moe=False):
     src = Path(out_dir) / f"q36_step_{tag}{'_nomoe' if skip_moe else ''}_b{bsz}_p{prior_max}.py"
     src.write_text(step_source(kinds, bsz, prior_max, skip_moe))
     spec = importlib.util.spec_from_file_location(src.stem, src)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {src}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod.decode_step

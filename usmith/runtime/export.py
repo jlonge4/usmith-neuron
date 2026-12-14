@@ -121,10 +121,6 @@ def export(campaign, programs: dict, weights_by_rank: list, out_dir, neff_dir=No
     return manifest
 
 
-def _write_resident(out: Path, weights: dict, dtypes: dict, state: dict) -> list:
-    return _write_resident_tp(out, [weights], dtypes, state, tp=1)
-
-
 def _write_resident_tp(out: Path, weights_by_rank: list, dtypes: dict, state: dict, tp: int) -> list:
     """Write per-rank weight files and return the resident tensor list for the manifest."""
     resident = []

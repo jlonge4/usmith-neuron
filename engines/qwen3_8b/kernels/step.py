@@ -52,42 +52,6 @@ def _private_shared_hbm():
         nl.shared_hbm = shared
 
 
-@contextmanager
-def _tp4_qk_subscope():
-    """Monkeypatch _process_head_group so Q and K norm calls use unique sub-scopes.
-
-    Within one GA.attention_block_tkg call, _QKV_processing calls _process_head_group
-    twice (Q and K).  Both issue 'norm_hidden_load' and 'norm_gamma_load' under the
-    active DMA scope, causing duplicate-name errors at TP4.
-
-    The fix: wrap each call in a sub-scope (qn_ for Q, kn_ for K) so the resulting
-    full names differ (e.g. L0_qn_norm_hidden_load vs L0_kn_norm_hidden_load).
-    After each sub-call, restore _scope and _issued directly (without calling
-    set_dma_name_scope, which would clear _issued and forget previously issued names).
-    """
-    _orig = _ga_mod._process_head_group
-    _counter = [0]
-
-    def _wrapped(*args, **kwargs):
-        outer_scope = _dm._scope
-        outer_issued = set(_dm._issued)
-        sub = "qn_" if _counter[0] % 2 == 0 else "kn_"
-        _counter[0] += 1
-        # set_dma_name_scope clears _issued; that is fine for the sub-scope
-        set_dma_name_scope(f"{outer_scope}{sub}" if outer_scope else sub)
-        try:
-            return _orig(*args, **kwargs)
-        finally:
-            # Restore outer scope directly, without clearing _issued via set_dma_name_scope
-            _dm._scope = outer_scope
-            _dm._issued = outer_issued
-
-    _ga_mod._process_head_group = _wrapped
-    try:
-        yield
-    finally:
-        _ga_mod._process_head_group = _orig
-
 from engines.qwen3_8b.device import (
     EPS,
     HKV,

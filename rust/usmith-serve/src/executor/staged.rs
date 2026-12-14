@@ -54,7 +54,9 @@ pub fn input_key(name: &str, has: impl Fn(&str) -> bool) -> &str {
 pub fn state_slot_count<'a>(shapes: impl IntoIterator<Item = (&'a str, &'a [usize])>) -> Result<Option<usize>> {
     let mut n: Option<(usize, &str)> = None;
     for (name, shape) in shapes {
-        let lead = *shape.first().with_context(|| format!("seq_state {name} has no slot axis"))?;
+        let lead = *shape
+            .first()
+            .with_context(|| format!("seq_state {name} has no slot axis"))?;
         match n {
             None => n = Some((lead, name)),
             Some((m, other)) if m != lead => {
@@ -117,8 +119,7 @@ impl PagedKv {
     /// decode rows sit at positions up to `max_decode_pos`.
     pub fn fits(&self, start: i32, max_decode_pos: i32) -> bool {
         // prior 0: no cached prefix, so only a chunk that starts at position 0 fits
-        self.prior >= start.max(0) as usize
-            && (self.ctx == 0 || self.ctx > max_decode_pos.max(0) as usize)
+        self.prior >= start.max(0) as usize && (self.ctx == 0 || self.ctx > max_decode_pos.max(0) as usize)
     }
 }
 
@@ -374,9 +375,19 @@ mod tests {
         assert_eq!(input_key("block_table", has), "block_tables");
         assert_eq!(input_key("state_slot", |_| true), "state_slot");
         assert_eq!(input_key("tokens", has), "tokens");
-        let c = CallSpec { neff: "x".into(), bind: HashMap::new(), ranks: 0 };
-        assert_eq!(resolve(&c, "state_slots", |_| false, false), Target::Input("state_slots".into()));
-        assert_eq!(resolve(&c, "state_slot", |_| false, true), Target::Input("state_slot".into()));
+        let c = CallSpec {
+            neff: "x".into(),
+            bind: HashMap::new(),
+            ranks: 0,
+        };
+        assert_eq!(
+            resolve(&c, "state_slots", |_| false, false),
+            Target::Input("state_slots".into())
+        );
+        assert_eq!(
+            resolve(&c, "state_slot", |_| false, true),
+            Target::Input("state_slot".into())
+        );
         let (a, b) = ([9usize, 1024, 3], [9usize, 4, 128, 128]);
         assert_eq!(state_slot_count([("c", &a[..]), ("r", &b[..])]).unwrap(), Some(9));
         assert_eq!(state_slot_count(std::iter::empty()).unwrap(), None);
@@ -395,10 +406,13 @@ mod tests {
                 "mixed:8": {"calls": [{"neff": "mixed_8", "bind": {"output_0": "next_tokens"}}],
                              "paged_kv": {"heads": 1, "page_size": 32, "prior": 4096, "chunk": 1024}}}"#,
         );
-        let neffs: HashMap<String, String> = [("decode_8", "neff/step_decode_8.neff"), ("mixed_8", "neff/step_mixed_8.neff")]
-            .iter()
-            .map(|(a, b)| (a.to_string(), b.to_string()))
-            .collect();
+        let neffs: HashMap<String, String> = [
+            ("decode_8", "neff/step_decode_8.neff"),
+            ("mixed_8", "neff/step_mixed_8.neff"),
+        ]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
         let (plans, index, _) = plans(&p, &neffs).unwrap();
         let m = &plans[index[&(Phase::Mixed, 8)][0]];
         assert_eq!(m.paged_kv.as_ref().map(|k| (k.prior, k.chunk)), Some((4096, 1024)));
@@ -414,7 +428,13 @@ mod tests {
 
     #[test]
     fn zero_prior_fits_only_a_chunk_at_position_zero() {
-        let kv = PagedKv { heads: 1, page_size: 16, prior: 0, chunk: 0, ctx: 0 };
+        let kv = PagedKv {
+            heads: 1,
+            page_size: 16,
+            prior: 0,
+            chunk: 0,
+            ctx: 0,
+        };
         assert!(kv.fits(0, 0));
         assert!(!kv.fits(1, 0));
     }

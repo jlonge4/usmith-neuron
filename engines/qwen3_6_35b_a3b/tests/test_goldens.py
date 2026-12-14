@@ -10,23 +10,34 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("transformers.models.qwen3_5_moe", reason="needs transformers with Qwen3.5 MoE (>= 5.2)")
 
-from types import SimpleNamespace  # noqa: E402
+from types import SimpleNamespace
 
-from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig  # noqa: E402
-from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (  # noqa: E402
+from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import (
+    Qwen3_5MoeTextConfig,
+)
+from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
     Qwen3_5MoeAttention,
     Qwen3_5MoeForCausalLM,
     Qwen3_5MoeSparseMoeBlock,
     Qwen3_5MoeTextRotaryEmbedding,
 )
 
-from engines.qwen38_27b.mixed_gdn_ref import GdnDims, mixed_step, shard_hf_layer, zero_states  # noqa: E402
-from engines.qwen3_6_35b_a3b.ref_attention import causal_step, mixed_step as attn_mixed_step, shard_hf_attention  # noqa: E402
-from engines.qwen3_6_35b_a3b.ref_common import rmsnorm_1p  # noqa: E402
-from engines.qwen3_6_35b_a3b.ref_moe import moe_forward, shard_hf_moe  # noqa: E402
+from engines.qwen3_6_35b_a3b.ref_attention import (
+    causal_step,
+    shard_hf_attention,
+)
+from engines.qwen3_6_35b_a3b.ref_attention import mixed_step as attn_mixed_step
+from engines.qwen3_6_35b_a3b.ref_common import rmsnorm_1p
+from engines.qwen3_6_35b_a3b.ref_moe import moe_forward, shard_hf_moe
+from engines.qwen38_27b.mixed_gdn_ref import (
+    GdnDims,
+    mixed_step,
+    shard_hf_layer,
+    zero_states,
+)
 
 TP = 8
-TOL = dict(rtol=3e-4, atol=2e-5)
+TOL = {"rtol": 3e-4, "atol": 2e-5}
 
 
 def randomize(model):
@@ -45,10 +56,10 @@ def randomize(model):
 
 
 def attn_config(**over):
-    d = dict(hidden_size=64, num_attention_heads=16, num_key_value_heads=2, head_dim=32,
-             rms_norm_eps=1e-6, attention_bias=False, num_hidden_layers=4,
-             layer_types=["linear_attention"] * 3 + ["full_attention"],
-             rope_parameters={"rope_type": "default", "rope_theta": 1e7, "partial_rotary_factor": 0.25})
+    d = {"hidden_size": 64, "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 32,
+             "rms_norm_eps": 1e-6, "attention_bias": False, "num_hidden_layers": 4,
+             "layer_types": ["linear_attention"] * 3 + ["full_attention"],
+             "rope_parameters": {"rope_type": "default", "rope_theta": 1e7, "partial_rotary_factor": 0.25}}
     d.update(over)
     return Qwen3_5MoeTextConfig(**d)
 
@@ -159,11 +170,11 @@ def test_attention_batched_decode_rows():
 
 # ------------------------------------------------------------------ MoE
 def moe_config(**over):
-    d = dict(hidden_size=64, num_hidden_layers=1, num_attention_heads=16, num_key_value_heads=2,
-             head_dim=32, moe_intermediate_size=16, shared_expert_intermediate_size=16,
-             num_experts=8, num_experts_per_tok=2, rms_norm_eps=1e-6,
-             layer_types=["full_attention"],
-             rope_parameters={"rope_type": "default", "rope_theta": 1e7, "partial_rotary_factor": 0.25})
+    d = {"hidden_size": 64, "num_hidden_layers": 1, "num_attention_heads": 16, "num_key_value_heads": 2,
+             "head_dim": 32, "moe_intermediate_size": 16, "shared_expert_intermediate_size": 16,
+             "num_experts": 8, "num_experts_per_tok": 2, "rms_norm_eps": 1e-6,
+             "layer_types": ["full_attention"],
+             "rope_parameters": {"rope_type": "default", "rope_theta": 1e7, "partial_rotary_factor": 0.25}}
     d.update(over)
     return Qwen3_5MoeTextConfig(**d)
 
@@ -188,14 +199,14 @@ def test_moe_block_matches_transformers(layout):
 
 # ------------------------------------------------------------------ whole model
 def model_config(layers=4, **over):
-    d = dict(hidden_size=64, num_hidden_layers=layers, num_attention_heads=8, num_key_value_heads=2,
-             head_dim=32, linear_num_key_heads=8, linear_num_value_heads=16,
-             linear_key_head_dim=16, linear_value_head_dim=16, linear_conv_kernel_dim=4,
-             moe_intermediate_size=16, shared_expert_intermediate_size=16,
-             num_experts=8, num_experts_per_tok=2, vocab_size=128, rms_norm_eps=1e-6,
-             max_position_embeddings=512,
-             layer_types=["linear_attention"] * (layers - 1) + ["full_attention"],
-             rope_parameters={"rope_type": "default", "rope_theta": 1e7, "partial_rotary_factor": 0.25})
+    d = {"hidden_size": 64, "num_hidden_layers": layers, "num_attention_heads": 8, "num_key_value_heads": 2,
+             "head_dim": 32, "linear_num_key_heads": 8, "linear_num_value_heads": 16,
+             "linear_key_head_dim": 16, "linear_value_head_dim": 16, "linear_conv_kernel_dim": 4,
+             "moe_intermediate_size": 16, "shared_expert_intermediate_size": 16,
+             "num_experts": 8, "num_experts_per_tok": 2, "vocab_size": 128, "rms_norm_eps": 1e-6,
+             "max_position_embeddings": 512,
+             "layer_types": ["linear_attention"] * (layers - 1) + ["full_attention"],
+             "rope_parameters": {"rope_type": "default", "rope_theta": 1e7, "partial_rotary_factor": 0.25}}
     d.update(over)
     return Qwen3_5MoeTextConfig(**d)
 

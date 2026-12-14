@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
-import json
 import subprocess
 import sys
 import time
@@ -27,36 +26,67 @@ from pathlib import Path
 
 import yaml
 
+from ..schemas import GateConfig, GateReceipt, GateResult
+
 
 def load(campaign: Path) -> dict:
     return yaml.safe_load((campaign / "campaign.yaml").read_text())
+
+
+def _git_info(cwd: str | Path) -> tuple[str, bool | None]:
+    p = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=cwd, capture_output=True, text=True, check=False)
+    if p.returncode != 0:
+        return "", None
+    head = p.stdout.strip()
+    d = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"],
+                       cwd=cwd, capture_output=True, text=True, check=False)
+    return head, bool(d.stdout.strip()) if d.returncode == 0 else None
+
+
+def latest_receipt(campaign: str | Path) -> tuple[Path, GateReceipt] | None:
+    gdir = Path(campaign) / "gates"
+    if not gdir.exists():
+        return None
+    files = sorted(gdir.glob("*.json"))
+    if not files:
+        return None
+    return files[-1], GateReceipt.from_json(files[-1])
 
 
 def run(campaign: str | Path, milestone: bool = False, only: list | None = None, cwd: str | Path = ".",
         review_passed: bool | None = None, review_notes: str = "") -> dict:
     camp = Path(campaign)
     cfg = load(camp)
-    results = []
-    for g in cfg.get("gates", []):
-        if only and g["name"] not in only:
+    results: list[GateResult] = []
+    for raw_g in cfg.get("gates", []):
+        g = GateConfig.model_validate(raw_g)
+        if only and g.name not in only:
             continue
-        if g.get("milestone") and not milestone:
+        if g.milestone and not milestone:
             continue
         t0 = time.time()
         try:
-            p = subprocess.run(g["cmd"], shell=True, cwd=cwd, capture_output=True, text=True, check=False,
-                               timeout=g.get("timeout", 1800))
+            p = subprocess.run(g.cmd, shell=True, cwd=cwd, capture_output=True, text=True, check=False,
+                               timeout=g.timeout)
             ok, tail = p.returncode == 0, (p.stdout + p.stderr)[-4000:]
         except subprocess.TimeoutExpired:
             ok, tail = False, "TIMEOUT"
-        results.append({"name": g["name"], "ok": ok, "seconds": round(time.time() - t0, 1), "tail": tail})
+        results.append(GateResult(name=g.name, ok=ok, seconds=round(time.time() - t0, 1), tail=tail))
     if review_passed is not None:
-        results.append({"name": "fresh-subagent-review", "ok": review_passed, "seconds": 0, "tail": review_notes})
-    out = {"time": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"), "milestone": milestone,
-           "passed": all(r["ok"] for r in results) and bool(results), "results": results}
+        results.append(GateResult(name="fresh-subagent-review", ok=review_passed, seconds=0.0, tail=review_notes))
+    head, dirty = _git_info(cwd)
+    receipt = GateReceipt(
+        time=_dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+        milestone=milestone,
+        passed=all(r.ok for r in results) and bool(results),
+        git_head=head,
+        git_dirty=dirty,
+        results=results,
+    )
+    out = receipt.model_dump()
     gdir = camp / "gates"
     gdir.mkdir(exist_ok=True)
-    (gdir / f"{out['time'].replace(':', '')}.json").write_text(json.dumps(out, indent=2))
+    (gdir / f"{receipt.time.replace(':', '')}.json").write_text(receipt.model_dump_json(indent=2))
     return out
 
 

@@ -8,11 +8,19 @@ import pytest
 nki = pytest.importorskip("nki", reason="needs NKI")
 pytest.importorskip("nkilib", reason="needs nkilib")
 
-import nki.isa as nisa  # noqa: E402
-import nki.language as nl  # noqa: E402
+import nki.isa as nisa
+import nki.language as nl
 
-from engines.qwen3_6_35b_a3b.kernels.moe_decode import moe_decode_experts  # noqa: E402
-from engines.qwen3_6_35b_a3b.tests.test_moe_prefill import BF, H, K, _golden, _idx, _rel, _weights  # noqa: E402
+from engines.qwen3_6_35b_a3b.kernels.moe_decode import moe_decode_experts
+from engines.qwen3_6_35b_a3b.tests.test_moe_prefill import (
+    BF,
+    H,
+    K,
+    _golden,
+    _idx,
+    _rel,
+    _weights,
+)
 
 
 @pytest.mark.parametrize("bsz", [1, 8])

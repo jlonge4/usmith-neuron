@@ -18,29 +18,66 @@ import datetime as _dt
 import json
 from pathlib import Path
 
+from ..schemas import GateReceipt, TacticEntry
+
 CATEGORIES = ("kernel", "between", "deployment", "serving")
 OUTCOMES = ("kept", "dropped", "reverted", "inconclusive")
+GAP_WARN = 2.0  # predicted / floor above this prints a warning: name the Q term that the floor does not see
+
+
+def _verify_gate_receipt(gate_file: str | Path) -> str:
+    p = Path(gate_file)
+    if not p.exists():
+        raise ValueError(f"gate receipt not found: {p}")
+    receipt = GateReceipt.from_json(p)
+    if not receipt.passed:
+        failed = [r.name for r in receipt.results if not r.ok]
+        raise ValueError(f"gate receipt {p} did not pass (failed: {failed})")
+    return str(gate_file)
+
+
+def prediction_warning(predicted_ms: float | None, floor_ms: float | None) -> str | None:
+    if predicted_ms is None or not floor_ms:
+        return None
+    r = predicted_ms / floor_ms
+    if r <= GAP_WARN:
+        return None
+    return (f"PREDICTION GAP: predicted {predicted_ms:g} ms is {r:.1f}x the floor {floor_ms:g} ms. Name the Q term "
+            "the floor does not see (re-read weights, tiling, calls per step, short DMA rows) in the lesson, and "
+            "check whether another kernel or layout removes it before building on this one.")
 
 
 def add(campaign: str | Path, *, direction: str, category: str, outcome: str, metric: str = "",
         before: float | None = None, after: float | None = None, entitlement: str = "", lesson: str = "",
-        evidence: list | None = None, commit: str = "") -> dict:
-    if category not in CATEGORIES:
-        raise ValueError(f"category must be one of {CATEGORIES}")
-    if outcome not in OUTCOMES:
-        raise ValueError(f"outcome must be one of {OUTCOMES}")
-    if outcome == "kept" and (before is None or after is None):
-        raise ValueError("a kept change needs a measured before and after")
+        evidence: list | None = None, commit: str = "", predicted_ms: float | None = None,
+        floor_ms: float | None = None, basis: str = "", correctness_only: str = "",
+        gate_file: str = "") -> dict:
+    if gate_file:
+        gate_file = _verify_gate_receipt(gate_file)
     camp = Path(campaign)
     rows = list(read(camp))
-    entry = {
+    model = TacticEntry.model_validate({
         "id": len(rows) + 1,
         "time": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
-        "direction": direction, "category": category, "outcome": outcome, "metric": metric,
-        "before": before, "after": after,
+        "direction": direction,
+        "category": category,
+        "outcome": outcome,
+        "metric": metric,
+        "before": before,
+        "after": after,
         "delta_pct": (100.0 * (after - before) / before) if (before and after is not None) else None,
-        "entitlement": entitlement, "lesson": lesson, "evidence": evidence or [], "commit": commit,
-    }
+        "entitlement": entitlement,
+        "lesson": lesson,
+        "evidence": list(evidence or []),
+        "commit": commit,
+        "gate_file": gate_file,
+        "predicted_ms": predicted_ms,
+        "floor_ms": floor_ms,
+        "basis": basis,
+        "correctness_only": correctness_only,
+        "predicted_over_floor": (predicted_ms / floor_ms) if (predicted_ms and floor_ms) else None,
+    })
+    entry = model.model_dump()
     with (camp / "tactics.jsonl").open("a") as f:
         f.write(json.dumps(entry) + "\n")
     md = camp / "TACTICS.md"
@@ -55,6 +92,13 @@ def add(campaign: str | Path, *, direction: str, category: str, outcome: str, me
         lines.append(f"- {metric}: {before} -> {after}{delta}")
     if entitlement:
         lines.append(f"- entitlement: {entitlement}")
+    if predicted_ms is not None or floor_ms is not None:
+        ratio = f" ({entry['predicted_over_floor']:.2f}x the floor)" if entry["predicted_over_floor"] else ""
+        lines.append(f"- predicted: {predicted_ms} ms vs floor {floor_ms} ms{ratio}" + (f"; basis: {basis}" if basis else ""))
+    if correctness_only:
+        lines.append(f"- correctness only (no step-time change): {correctness_only}")
+    if gate_file:
+        lines.append(f"- gate: `{gate_file}`")
     if lesson:
         lines.append(f"- lesson: {lesson}")
     if evidence:
@@ -121,6 +165,12 @@ def main(argv=None):
     a.add_argument("--lesson", default="")
     a.add_argument("--evidence", nargs="*")
     a.add_argument("--commit", default="")
+    a.add_argument("--gate-file", default="", help="path to passing gates/<ts>.json receipt")
+    a.add_argument("--predicted-ms", type=float, help="predicted step (or kernel) time from W/Q, before measuring")
+    a.add_argument("--floor-ms", type=float, help="the entitlement floor the prediction is compared with")
+    a.add_argument("--basis", default="", help="how the code as called moves bytes/FLOPs: tiles, calls, re-reads")
+    a.add_argument("--correctness-only", default="", metavar="REASON",
+                   help="for a kept kernel/between/deployment change that does not alter step time")
     s = sub.add_parser("search")
     s.add_argument("campaign")
     s.add_argument("term", nargs="?", default="")
@@ -130,8 +180,13 @@ def main(argv=None):
     if args.cmd == "add":
         e = add(args.campaign, direction=args.direction, category=args.category, outcome=args.outcome,
                 metric=args.metric, before=args.before, after=args.after, entitlement=args.entitlement,
-                lesson=args.lesson, evidence=args.evidence, commit=args.commit)
+                lesson=args.lesson, evidence=args.evidence, commit=args.commit, predicted_ms=args.predicted_ms,
+                floor_ms=args.floor_ms, basis=args.basis, correctness_only=args.correctness_only,
+                gate_file=args.gate_file)
         print(json.dumps(e))
+        warn = prediction_warning(args.predicted_ms, args.floor_ms)
+        if warn:
+            print(warn)
         msg = stop_message(args.campaign)
         if msg:
             print(msg)

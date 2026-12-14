@@ -462,7 +462,7 @@ register("moe_experts_tp", infer=_experts_tp_infer, ref=_experts_tp_ref, cost=_e
 
 
 def _combine_infer(a, routed_y, token, weight):
-    (R, D), dt = routed_y
+    (_R, D), dt = routed_y
     return [((a["tokens"], D), dt)]
 
 

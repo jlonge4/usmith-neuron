@@ -10,6 +10,7 @@ Chunk S=128 (the CTE kernel requires a multiple of 128). BF16 inputs, fp32
 recurrent state, bf16 tolerances.
 """
 import warnings
+from typing import Any
 
 import numpy as np
 import pytest
@@ -18,24 +19,33 @@ nki = pytest.importorskip("nki", reason="needs NKI (the Neuron SDK, or the NKI C
 pytest.importorskip("nkilib", reason="needs nkilib (shipped with the Neuron SDK)")
 torch = pytest.importorskip("torch")
 
-import ml_dtypes  # noqa: E402
-import nki.collectives as ncc  # noqa: E402
-import nki.language as nl  # noqa: E402
+import ml_dtypes
+import nki.collectives as ncc
+import nki.language as nl
+from nkilib.experimental.gdn import (
+    gdn_conv1d_decode,
+    gdn_conv1d_prefill,
+    gdn_cte,
+    gdn_tkg,
+)
+from nkilib.experimental.gdn.gdn_cte_utils import build_mask_pack
 
-from engines.qwen38_27b.mixed_gdn_ref import (  # noqa: E402
-    QWEN36_35B_A3B, GdnRankWeights, _delta_step, _project, _split_heads, _conv_seq, zero_states,
+from engines.qwen38_27b.mixed_gdn_ref import (
+    QWEN36_35B_A3B,
+    GdnRankWeights,
+    _conv_seq,
+    _delta_step,
+    _project,
+    _split_heads,
+    zero_states,
 )
-from nkilib.experimental.gdn import (  # noqa: E402
-    gdn_conv1d_decode, gdn_conv1d_prefill, gdn_cte, gdn_tkg,
-)
-from nkilib.experimental.gdn.gdn_cte_utils import build_mask_pack  # noqa: E402
 
 warnings.filterwarnings("ignore", category=FutureWarning)
 TP = 8
 DIMS = QWEN36_35B_A3B
 HK, HV, C = DIMS.per_rank(TP)
 D = DIMS.hidden
-TOL = dict(rtol=3e-2, atol=2e-3)
+TOL: dict[str, Any] = {"rtol": 3e-2, "atol": 2e-3}
 
 
 def bf(t):
@@ -284,10 +294,10 @@ def _qkn_inputs(tokens, dtype, seed=9):
     inv = 1.0 / (1e7 ** (np.arange(0, rot, 2) / rot))
     f = pos[:, None] * inv[None, :]
     c, s = np.cos(f).astype(np.float32), np.sin(f).astype(np.float32)
-    attrs = dict(hq=hq, hkv=hkv, d=D, rotary_dim=rot, rope_theta=1e7, eps=1e-6)
+    attrs = {"hq": hq, "hkv": hkv, "d": D, "rotary_dim": rot, "rope_theta": 1e7, "eps": 1e-6}
     rq, rk, rg = _qkn_gated_ref(attrs, (qgate, k, q_w, k_w, pos), None)
-    args = dict(qgate=qgate.astype(dtype), k=k.astype(dtype), q_w=q_w.astype(dtype),
-                k_w=k_w.astype(dtype), cos=c, sin=s, eps=1e-6)
+    args = {"qgate": qgate.astype(dtype), "k": k.astype(dtype), "q_w": q_w.astype(dtype),
+                "k_w": k_w.astype(dtype), "cos": c, "sin": s, "eps": 1e-6}
     return args, (rq.reshape(tokens, hq * D), rk.reshape(tokens, hkv * D), rg)
 
 

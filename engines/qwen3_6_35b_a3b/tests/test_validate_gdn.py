@@ -22,13 +22,21 @@ nki = pytest.importorskip("nki", reason="needs NKI")
 pytest.importorskip("nkilib", reason="needs nkilib")
 torch = pytest.importorskip("torch")
 
-import ml_dtypes  # noqa: E402
+import ml_dtypes
+from nkilib.experimental.gdn.gdn_cte_utils import build_mask_pack
 
-from engines.qwen38_27b.mixed_gdn_ref import (  # noqa: E402
-    QWEN36_35B_A3B, GdnRankWeights, _conv_seq, _delta_step, _project, _split_heads,
+from engines.qwen3_6_35b_a3b.kernels.mixed_gdn import (
+    gdn_decode_mixer,
+    gdn_mixed_mixer,
 )
-from engines.qwen3_6_35b_a3b.kernels.mixed_gdn import gdn_decode_mixer, gdn_mixed_mixer  # noqa: E402
-from nkilib.experimental.gdn.gdn_cte_utils import build_mask_pack  # noqa: E402
+from engines.qwen38_27b.mixed_gdn_ref import (
+    QWEN36_35B_A3B,
+    GdnRankWeights,
+    _conv_seq,
+    _delta_step,
+    _project,
+    _split_heads,
+)
 
 warnings.filterwarnings("ignore")
 TP = 8
@@ -192,7 +200,7 @@ def test_mixed_chunk_continues_warm_state(chunk, bsz):
     chunk_in = proj(w, torch.randn(chunk, D))
     dec_in = proj(w, torch.randn(bsz, D))
     y_ref, c_ref, r_ref = run_golden(w, *chunk_in, conv_c, rec_c, chunk_precision=True)
-    yc, yd, cn_c, rn_c, cn_d, rn_d = mixed_call(w, chunk_in, dec_in, conv_c, rec_c, conv_d, rec_d, chunk)
+    yc, yd, cn_c, rn_c, _cn_d, rn_d = mixed_call(w, chunk_in, dec_in, conv_c, rec_c, conv_d, rec_d, chunk)
     report(f"chunk {chunk} y", rel_l2(yc, y_ref), OUT_TOL)
     report(f"chunk {chunk} y last 128", rel_l2(f32(yc)[-128:], y_ref[-128:]), OUT_TOL)
     report(f"chunk {chunk} rec", rel_l2(f32(rn_c).reshape(HV, DK, DV), r_ref), STATE_TOL)
@@ -216,7 +224,7 @@ def test_mixed_kernel_does_not_change_its_inputs():
     rec_in = rec_c.numpy().astype(np.float32)  # passed without a copy
     qc, zc, bc, ac = chunk_in
     qd, zd, bd, ad = dec_in
-    out = nki.simulate(gdn_mixed_mixer)(
+    nki.simulate(gdn_mixed_mixer)(
         bf(qc), bf(zc), f32(bc), f32(ac), bf(qd), bf(zd), f32(bd), f32(ad), bf(w.conv_w), f32(w.dt_bias),
         f32(w.a_log), bf(w.norm_w), bf(conv_c), rec_in, bf(torch.zeros(1, C, 3)),
         f32(torch.zeros(1, HV, DK, DV)), build_mask_pack().astype(np.float32), np.array([[128]], np.int32), 128, 1, HK, HV, DK, DV)

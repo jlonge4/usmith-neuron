@@ -243,7 +243,7 @@ def gdn_mixed_mixer(qkv_c, z_c, b_c, a_c, qkv_d, z_d, b_d, a_d, conv_w, dt_bias,
         xt = nl.ndarray((128, chunk), dtype=qkv_c.dtype, buffer=nl.sbuf)
         nisa.dma_copy(dst=xt, src=qkv_flat.ap(pattern=[[1, 128], [cc, chunk]], offset=ct * 128))
         nisa.dma_copy(dst=ext[0, ct * 128:(ct + 1) * 128, 3:3 + chunk], src=xt)
-    conv_c, new4_c = _conv_prefill(ext, conv_w)
+    conv_c, _new4_c = _conv_prefill(ext, conv_w)
 
     q = nl.ndarray((1, hk, chunk, dk), dtype=qkv_c.dtype, buffer=nl.hbm, name="c_q")
     k = nl.ndarray((1, hk, chunk, dk), dtype=qkv_c.dtype, buffer=nl.hbm, name="c_k")

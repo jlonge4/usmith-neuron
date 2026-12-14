@@ -180,3 +180,31 @@ def test_chunked_prefill_drops_a_context_long_bucket():
     m = dv.add_prefill_tp4({"neffs": {}, "programs": {}}, (256, 1024, dv.CTX_TP4), chunked=True)
     assert dv.CTX_TP4 not in m["prefill_buckets"] and {256, 1024} <= set(m["prefill_buckets"])
     assert all(p["paged_kv"]["prior"] > 0 for k, p in m["programs"].items() if k.startswith("prefill:"))
+
+
+def test_attribute_prefill_compute_bound_roofline():
+    from usmith.campaign import load
+    from usmith.entitle import attribute, entitle
+    from usmith.profile.neuron import by_source_file, group_rows
+
+    camp = load(Path(__file__).resolve().parents[1] / "campaigns" / "qwen3-8b-latency", hardware="trn2-lnc1", tp=4)
+    e = entitle(camp.programs()[("prefill", 1024)], camp.hw, {"prefix": 0})
+    node = next(n for n in e.nodes if n.node == "l0.gate_up")
+    assert node.bound == "compute"
+    span_s = node.t_best * 1.25  # 80% MFU
+    rows = [{
+        "start_ts": 0.0,
+        "end_ts": span_s * 1e9,
+        "nki_source_location": "mlp_cte.py:10",
+        "hbm_read_bytes": node.cost.q_bytes() * 0.7,
+        "hbm_write_bytes": node.cost.q_bytes() * 0.25,
+    }]
+    g = group_rows(rows, by_source_file({"mlp_cte.py": "l0.gate_up"}))
+    out = attribute(e, g, camp.hw, span_s)
+    r = out["nodes"][0]
+    assert r["bound"] == "compute"
+    assert r["I"] > r["ridge"]
+    assert r["mfu_pct"] == pytest.approx(80.0, rel=1e-3)
+    assert r["pct_of_roof"] == pytest.approx(80.0, rel=1e-3)
+    assert r["hbm_write_MB"] > 0
+    assert "compute-bound" in r["diagnosis"]

@@ -9,11 +9,11 @@ import pytest
 nki = pytest.importorskip("nki", reason="needs NKI")
 pytest.importorskip("nkilib", reason="needs nkilib")
 
-import ml_dtypes  # noqa: E402
-import nki.isa as nisa  # noqa: E402
-import nki.language as nl  # noqa: E402
+import ml_dtypes
+import nki.isa as nisa
+import nki.language as nl
 
-from engines.qwen3_6_35b_a3b.kernels.moe_prefill import (  # noqa: E402
+from engines.qwen3_6_35b_a3b.kernels.moe_prefill import (
     moe_prefill_experts,
     moe_prefill_kernel,
     routing_metadata,
@@ -82,7 +82,7 @@ def _silu(v):
 
 
 def _golden(x, idx, aff, wgu, wd, wsgu, wsd, wsg):
-    f = lambda v: np.asarray(v, dtype=np.float32)  # noqa: E731
+    f = lambda v: np.asarray(v, dtype=np.float32)
     xf = f(x)
     T, E = x.shape[0], wgu.shape[0]
 

@@ -58,11 +58,12 @@ def _slots(block_table: torch.Tensor, positions: torch.Tensor, page_size: int) -
 def _attend(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float,
             qpos: torch.Tensor | None = None, kpos: torch.Tensor | None = None) -> torch.Tensor:
     """q [n, hq, d], k/v [m, 1, d]; causal by absolute position when qpos/kpos are given."""
-    n, hq, d = q.shape
+    n, _hq, _d = q.shape
     scores = torch.einsum("qhd,mgd->hqm", q, k) * scale  # m keys, g replicated kv-head axis
     if qpos is None:
         mask = torch.arange(k.shape[0])[None, :] <= torch.arange(n)[:, None]
     else:
+        assert kpos is not None, "kpos is required when qpos is given"
         mask = kpos[None, :] <= qpos[:, None]
     scores = scores.masked_fill(~mask[None], float("-inf"))
     probs = torch.softmax(scores.float(), dim=-1)

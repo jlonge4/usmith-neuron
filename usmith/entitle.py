@@ -171,30 +171,58 @@ def gap(ent: Entitlement, measured_step: float, node_times: dict | None = None) 
     return out
 
 
+def _diagnose_node(span_s: float, floor_s: float, bound: str) -> str:
+    if floor_s <= 0 or span_s <= 0:
+        return "no floor"
+    if span_s < floor_s * 0.98:
+        return "measured beats floor: fix roof or Q table"
+    if span_s > 2.0 * floor_s:
+        return ">2x under roof: look for TE/DMA idle, slower engine, fixed cost, extra bytes, or small tiles"
+    if bound == "compute":
+        return "compute-bound: fix execution (TE utilization, tile shapes, overlap)"
+    return "memory-bound: fix Q (fusion, residency, fewer bytes) or DMA efficiency"
+
+
 def attribute(ent: Entitlement, groups: dict, hw, measured_step: float,
               total_hbm_read_bytes: float | None = None) -> dict:
-    """Compare a profile grouped by node (``profile.neuron.group_rows``) with each node's floor.
+    """Compare a profile grouped by node (``profile.neuron.group_rows``) with each node's roofline.
 
-    Per node: measured span, floor, HBM bytes read vs the node's Q, achieved GB/s and % of the BW
-    roof. Bytes read above Q is the "extra bytes" cause; a span over 2x the floor means time is lost
-    to something other than missing overlap (ENTITLEMENT.md checklist). Spans overlap when kernels
-    run concurrently, so they do not sum to the step: the check that must hold is that every byte
-    the step reads is attributed (``unattributed_hbm_read_MB`` near 0, given the profile's total)."""
+    Per node: measured span, floor, binding roof (``compute`` vs ``memory``), arithmetic intensity ``I``
+    vs hardware ``ridge``, HBM read + write bytes vs Q, achieved GB/s & TFLOP/s (``mfu_pct``),
+    ``pct_of_roof`` (against the binding roof for compute-bound ops, HBM BW for memory-bound ops),
+    and a first-cut roofline diagnosis. Spans overlap when kernels run concurrently, so check
+    ``unattributed_hbm_read_MB`` near 0 to verify attribution completeness."""
     by_node = {n.node: n for n in ent.nodes}
     rows, attributed = [], 0.0
     for g, d in groups.items():
         n = by_node.get(g)
         if n is None:
             raise KeyError(f"profile group {g!r} is not a node of {ent.program}")
-        q = n.cost.q_bytes()
-        attributed += d["hbm_read_bytes"]
+        q = n.cost.q_bytes(hw.lnc)
+        span_s = d["span_s"]
+        hbm_r = d.get("hbm_read_bytes", 0.0)
+        hbm_w = d.get("hbm_write_bytes", 0.0)
+        hbm_tot = hbm_r + hbm_w
+        attributed += hbm_r
+        gbps = hbm_tot / span_s / 1e9 if span_s else None
+        bw_pct = 100 * hbm_tot / span_s / hw.hbm_bw.value if span_s else None
+        has_te = n.cost.engine == "te" and n.cost.flops > 0 and n.cost.dtype in hw.te_peak
+        tflops = n.cost.flops / span_s / 1e12 if (span_s and has_te) else None
+        mfu_pct = 100 * n.cost.flops / span_s / hw.peak(n.cost.dtype) if (span_s and has_te) else None
+        ridge = hw.ridge(n.cost.dtype) if n.cost.dtype in hw.te_peak else None
+        intensity = n.cost.intensity(hw.lnc)
+        binding_pct = mfu_pct if n.bound == "compute" else bw_pct
         rows.append({
-            "node": g, "kernel": n.kernel, "span_us": d["span_s"] * 1e6, "floor_us": n.t_best * 1e6,
-            "hbm_read_MB": d["hbm_read_bytes"] / 1e6, "Q_MB": q / 1e6,
-            "extra_bytes": d["hbm_read_bytes"] > 1.02 * q,
-            "GBps": d["hbm_read_bytes"] / d["span_s"] / 1e9 if d["span_s"] else None,
-            "pct_of_roof": 100 * d["hbm_read_bytes"] / d["span_s"] / hw.hbm_bw.value if d["span_s"] else None,
-            "over_2x": d["span_s"] > 2 * n.t_best if n.t_best else None,
+            "node": g, "kernel": n.kernel, "bound": n.bound,
+            "span_us": span_s * 1e6, "floor_us": n.t_best * 1e6,
+            "I": None if intensity == float("inf") else intensity,
+            "ridge": ridge,
+            "hbm_read_MB": hbm_r / 1e6, "hbm_write_MB": hbm_w / 1e6, "Q_MB": q / 1e6,
+            "extra_bytes": hbm_tot > 1.02 * q if q > 0 else False,
+            "GBps": gbps, "TFLOPs": tflops, "mfu_pct": mfu_pct, "bw_pct": bw_pct,
+            "pct_of_roof": binding_pct,
+            "over_2x": span_s > 2 * n.t_best if n.t_best else None,
+            "diagnosis": _diagnose_node(span_s, n.t_best, n.bound),
         })
     rows.sort(key=lambda r: -(r["span_us"] - r["floor_us"]))
     out = {"measured_us": measured_step * 1e6, "nodes": rows, "attributed_hbm_read_MB": attributed / 1e6}

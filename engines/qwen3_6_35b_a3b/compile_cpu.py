@@ -56,18 +56,17 @@ def _attention():
     from nkilib.core.attention.attention_cte import attention_cte
     rng = np.random.default_rng(0)
     h, s, d, prior = 2, 128, 256, 128
-    return attention_cte, (), dict(
-        q=_bf(rng.standard_normal((h, s, d)) * 0.1),
-        k=_bf(rng.standard_normal((1, s, d)) * 0.1), v=_bf(rng.standard_normal((1, s, d)) * 0.1),
-        scale=d ** -0.5, causal_mask=True, tp_k=True,
-        k_prior=_bf(rng.standard_normal((1, prior, d)) * 0.1),
-        v_prior=_bf(rng.standard_normal((1, prior, d)) * 0.1),
-        prior_used_len=np.array([prior], np.int32))
+    return attention_cte, (), {
+        "q": _bf(rng.standard_normal((h, s, d)) * 0.1),
+        "k": _bf(rng.standard_normal((1, s, d)) * 0.1), "v": _bf(rng.standard_normal((1, s, d)) * 0.1),
+        "scale": d ** -0.5, "causal_mask": True, "tp_k": True,
+        "k_prior": _bf(rng.standard_normal((1, prior, d)) * 0.1),
+        "v_prior": _bf(rng.standard_normal((1, prior, d)) * 0.1),
+        "prior_used_len": np.array([prior], np.int32)}
 
 
 def _moe():
     from nkilib.core.moe.moe_tkg.moe_tkg import moe_tkg
-    from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode
     rng = np.random.default_rng(0)
     t, h, i, e, k = 8, 2048, 64, 256, 8
     idx = np.stack([rng.choice(e, size=k, replace=False) for _ in range(t)]).astype(np.int32)
@@ -81,10 +80,11 @@ def _moe():
 
 
 def _gdn_mixed():
-    from engines.qwen3_6_35b_a3b.kernels.mixed_gdn import gdn_mixed_mixer
     from nkilib.experimental.gdn.gdn_cte_utils import build_mask_pack
+
+    from engines.qwen3_6_35b_a3b.kernels.mixed_gdn import gdn_mixed_mixer
     rng = np.random.default_rng(0)
-    d, hk, hv, dk, dv, bsz, chunk = 2048, 2, 4, 128, 128, 1, 128
+    _d, hk, hv, dk, dv, bsz, chunk = 2048, 2, 4, 128, 128, 1, 128
     cc = 2 * hk * dk + hv * dv
     f32 = lambda *shape: rng.standard_normal(shape).astype(np.float32) * 0.02
     return gdn_mixed_mixer, (
@@ -174,7 +174,7 @@ def main():
         nki.execute(kernel, *args, **kwargs)
     except ImportError as e:  # expected: libnrt is absent on the CPU box
         result = f"ImportError: {str(e)[:120]}"
-    except Exception as e:  # a real compile failure must be visible
+    except Exception as e:  # noqa: BLE001  a real compile failure must be visible
         result = f"{type(e).__name__}: {str(e)[:400]}"
     rec = {
         "kernel": a.kernel,

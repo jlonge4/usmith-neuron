@@ -1,7 +1,7 @@
 """The LNC1 HBM-pair lint: shared_hbm writes must be private or explicitly excused."""
 from pathlib import Path
 
-from usmith.graph.hbm_lint import check_file, check_tree, violations
+from usmith.graph.hbm_lint import check_tree, violations
 
 ROOT = Path(__file__).resolve().parents[1]
 

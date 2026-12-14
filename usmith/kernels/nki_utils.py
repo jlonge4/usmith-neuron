@@ -35,7 +35,9 @@ def sbuf_name_scope(prefix: str, manager_cls=None):
     ``manager_cls`` defaults to ``nkilib.core.utils.allocator.SbufManager``.
     """
     if manager_cls is None:
-        from nkilib.core.utils.allocator import SbufManager as manager_cls  # ty: ignore[unresolved-import]
+        from nkilib.core.utils.allocator import (
+            SbufManager as manager_cls,  # ty: ignore[unresolved-import]
+        )
     orig_init, orig_set = manager_cls.__init__, manager_cls.set_name_prefix
 
     def init(self, *a, **k):
