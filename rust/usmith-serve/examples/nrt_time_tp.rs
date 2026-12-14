@@ -3,7 +3,9 @@
 //! Loads a NEFF once per rank with `nrt_load_collectives`, fills every
 //! rank's inputs with zeros, executes all ranks concurrently k times, and
 //! reports median/min wall-clock time.  Pass `n_ops` (number of in-kernel
-//! operations the NEFF runs) to get per-operation latency.
+//! operations the NEFF runs) to get per-operation latency. `NRT_TIME_FILL=name=v,...` fills the
+//! named int32 inputs with v after zeroing (e.g. `chunk_len=1024`: a prefill's real rows, which a
+//! zero input turns into an out-of-range last-row read).
 //!
 //!   NEURON_RT_ROOT_COMM_ID=127.0.0.1:62182 NEURON_RT_VISIBLE_CORES=0-3 \
 //!   cargo run --release --features neuron --example nrt_time_tp \
@@ -56,6 +58,26 @@ fn run(neff: &[u8], tp: usize, k: usize, n_ops: usize, start: i32) -> Result<()>
             if let Some(d) = ln.owned.get(&t.name) {
                 d.zero(d.size())?;
             }
+        }
+    }
+    let fill = std::env::var("NRT_TIME_FILL").unwrap_or_default();
+    for kv in fill.split(',').filter(|s| !s.is_empty()) {
+        let (name, v) = kv.split_once('=').context("NRT_TIME_FILL entries are name=value")?;
+        let v: i32 = v.parse().context("NRT_TIME_FILL value is an int32")?;
+        let mut hit = false;
+        for ln in &ranks {
+            for (n, d) in ln
+                .owned
+                .iter()
+                .filter(|(n, _)| n.trim_end_matches(".must_alias_input") == name)
+            {
+                let bytes: Vec<u8> = (0..d.size() / 4).flat_map(|_| v.to_le_bytes()).collect();
+                d.write(&bytes, 0).with_context(|| format!("fill {n}"))?;
+                hit = true;
+            }
+        }
+        if !hit {
+            bail!("NRT_TIME_FILL: no input {name}");
         }
     }
 

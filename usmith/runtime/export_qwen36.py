@@ -219,7 +219,7 @@ def shard_layer(ck: Checkpoint, cfg: Qwen36Config, i: int, tp: int, r: int, expe
 
 # Step-kernel layout (engines/qwen3_6_35b_a3b/kernels/step.py): names and the tensors it takes.
 STEP_FP32 = {"ln1", "ln2", "final_norm", "w_sgate", "router_b", "dt_bias", "a_log", "cos_table", "sin_table",
-             "vocab_base"}
+             "vocab_base", "mask_pack"}
 ROPE_THETA, ROTARY = 1e7, 64
 
 
@@ -248,10 +248,16 @@ def step_globals(d: dict, tp: int, r: int, max_pos: int) -> dict:
     inv = 1.0 / (ROPE_THETA ** (np.arange(0, ROTARY, 2, dtype=np.float64) / ROTARY))
     ang = np.arange(max_pos, dtype=np.float64)[:, None] * inv[None]
     vr = np.shape(d["lm_head"])[1]
-    return {"embed": d["embed"], "lm_head": d["lm_head"],
-            "final_norm": (1.0 + np.asarray(_f(d["norm"]), np.float32))[None],
-            "cos_table": np.cos(ang).astype(np.float32), "sin_table": np.sin(ang).astype(np.float32),
-            "vocab_base": np.full((1, 1), r * vr, np.float32)}
+    out = {"embed": d["embed"], "lm_head": d["lm_head"],
+           "final_norm": (1.0 + np.asarray(_f(d["norm"]), np.float32))[None],
+           "cos_table": np.cos(ang).astype(np.float32), "sin_table": np.sin(ang).astype(np.float32),
+           "vocab_base": np.full((1, 1), r * vr, np.float32)}
+    try:  # the DeltaNet chunk kernel's constant masks (prefill and mixed programs); needs nkilib
+        from nkilib.experimental.gdn.gdn_cte_utils import build_mask_pack
+        out["mask_pack"] = build_mask_pack().astype(np.float32)
+    except ImportError:
+        pass
+    return out
 
 
 def fp32_source(i: int | None, name: str) -> str | None:
@@ -309,8 +315,8 @@ def programs(decode_buckets, prefill_buckets, mixed: tuple[int, int] | None, pag
         progs[key] = {"calls": [{"neff": nk, "bind": {neff_output_name(0): "next_tokens"}}],
                       "paged_kv": {"heads": 1, "page_size": page_size, **kv}}
 
-    for b in decode_buckets:
-        add(f"decode:{b}", {})
+    for b in decode_buckets:  # decode rows get their prefix rows as prior_rows (the step kernel's attention input)
+        add(f"decode:{b}", {"prior": max_model_len})
     for c in prefill_buckets:
         add(f"prefill:{c}", {"prior": max_model_len})
     if mixed:
