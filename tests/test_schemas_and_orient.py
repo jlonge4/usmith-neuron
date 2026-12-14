@@ -73,7 +73,8 @@ def test_tactic_gate_file_validation(tmp_path):
 
     entry = tactics.add(
         tmp_path, direction="test gate receipt", category="serving", outcome="kept",
-        before=10.0, after=8.0, gate_file=str(receipt_path), lesson="verified",
+        before=10.0, after=8.0, after_source="measured", evidence=["bench/r.jsonl"],
+        gate_file=str(receipt_path), lesson="verified",
         predicted_ms=8.2, floor_ms=6.18, basis="usmith law C=512 mixed chunk",
     )
     assert entry["gate_file"] == str(receipt_path)
@@ -85,7 +86,8 @@ def test_tactic_gate_file_validation(tmp_path):
                                    "results": [{"name": "logits", "ok": False, "seconds": 1.0, "tail": "fail"}]}))
     with pytest.raises(ValueError, match="did not pass"):
         tactics.add(tmp_path, direction="bad", category="serving", outcome="kept",
-                    before=10.0, after=8.0, gate_file=str(bad_rec),
+                    before=10.0, after=8.0, after_source="measured", evidence=["bench/r.jsonl"],
+                    gate_file=str(bad_rec),
                     predicted_ms=8.2, floor_ms=6.18, basis="usmith law")
 
 

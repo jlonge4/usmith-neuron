@@ -6,15 +6,15 @@ Live snapshot only (<= 100 lines; enforced by `usmith audit`). Chronological his
 Phase 1 (active) — Qwen3-8B BF16 on `trn2.3xlarge`, TP8 at LNC1 (all 8 physical cores), 4096 context, continuous batching (`decode:1/8@c2048`, `prefill:256/1024@p128/p1024`, `mixed:8` at C=512).
 
 ## Current best (`7e20165`, T037)
-Measured roofs (`roofs.json`): 311 GB/s per core all-8-cores active (2.49 TB/s chip). Decode B=1 ideal floor: **6.18 ms** (`usmith entitle --tp 8`).
+Measured roofs (`roofs.json`): 311 GB/s (measured) per core all-8-cores active (2.49 TB/s chip, measured). Decode B=1 ideal floor: **6.18 ms** (floor, `usmith entitle --tp 8`).
 
-| workload (ISL / OSL, c) | decode step p50 | interactivity (tok/s/user) | TTFT p90 | total output tok/s | runs | evidence |
+| workload (ISL / OSL, c) | decode step p50 (measured) | interactivity (tok/s/user, measured) | TTFT p90 (measured) | total output tok/s (measured) | runs | evidence |
 |---|---:|---:|---:|---:|---:|---|
 | 1024 / 512, c=1 | 8.04 ms (1.30x floor) | 124.4 p90 (124.6 p50) | 0.065 s | 123 | 1 | `bench/tp8_sbuf_c1_isl1024_osl512_r1.jsonl` |
 | 1024 / 512, c=8 (mixed C=512) | 10.46 ms (B=8) / 43.4 ms (mixed) | 94.0 p50 (93.5 p90) | 0.130 s | 735 | 2 | `bench/tp8_m512_c8_isl1024_osl512_r{1,2}.jsonl` |
 | 3500 / 512, c=1 (v5) | 9.19 ms | 107.2 p90 | 0.215 s | 108 | 1 | `bench/tp8_arsbuf_lnc1_ctx4096_isl3500_osl512.jsonl` |
 
-Cross-check (`vllm bench serve`, T033 build, 1024/256, 2 runs each): c=1 median TPOT 8.68 ms / TTFT 69 ms; c=8 median TPOT 12.35 ms / ITL 10.26 ms / TTFT 150 ms / 605 tok/s (`bench/vllmbench/tp8_dc_*`).
+Cross-check, measured (`vllm bench serve`, T033 build, 1024/256, 2 runs each): c=1 median TPOT 8.68 ms / TTFT 69 ms; c=8 median TPOT 12.35 ms / ITL 10.26 ms / TTFT 150 ms / 605 tok/s (`bench/vllmbench/tp8_dc_*`).
 
 ## Correctness & gates
 * 1-layer device vs NumPy: TP8 decode, chunked prefill, and mixed step all <= 0.0095 rel across all 8 ranks.
@@ -24,13 +24,13 @@ Cross-check (`vllm bench serve`, T033 build, 1024/256, 2 runs each): c=1 median 
 
 ## Baselines
 * `vllm-neuron` / `sglang-neuron` tuned Phase 0.3 runs on this box: **not yet recorded** in `baselines/`.
-* Reference only (untuned, older SDK): `vllm-neuron 0.24` (TP4 LNC2, 8 physical cores, ISL 3500): TPOT p50 70.9 ms, TTFT p50 242 ms.
-* Reference GPU (vLLM PR #64979, H200 bf16, 1024/256): median TPOT 6.01 ms (c=1) / 6.40 ms (c=8) — both below Trn2's 6.18 ms single-token bf16 floor.
+* Reference only, external (untuned, older SDK): `vllm-neuron 0.24` (TP4 LNC2, 8 physical cores, ISL 3500): TPOT p50 70.9 ms, TTFT p50 242 ms.
+* Reference GPU (vLLM PR #64979, H200 bf16, 1024/256): median TPOT 6.01 ms external (c=1) / 6.40 ms external (c=8) — both below Trn2's 6.18 ms floor (single-token bf16).
 
 ## Ranked open gaps (TP8 LNC1)
-1. **Vendor `nkilib` kernels & specialize weight-load DMA efficiency (~2.0 ms/step at B=1):** vendor image's `c128_giga_kernel` attention, `attention_tkg`, `qkv`, `mlp`, `gather` into `engines/qwen3_8b/kernels/vendor/` (upstream removed `c128_giga_kernel`), replace trace-time monkeypatches with source edits, then fix `wqkv`/`wo` load rates (~203–211 GB/s vs 311 GB/s roof).
-2. **All-reduce contention with next-layer weight prefetch (~0.7 ms/step, ~20 us/layer):** 73 collectives slow from 8–11 us to 21–33 us when concurrent weight DMAs share queues.
-3. **B=16 decode bucket & mixed-step batching:** `usmith law` / `usmith sweep` predicts B=16 cuts c=16 TTFT p50 ~3.6 s -> ~0.15 s and lifts output ~586 -> ~852 tok/s.
+1. **Vendor `nkilib` kernels & specialize weight-load DMA efficiency (~2.0 ms/step projected at B=1):** vendor image's `c128_giga_kernel` attention, `attention_tkg`, `qkv`, `mlp`, `gather` into `engines/qwen3_8b/kernels/vendor/` (upstream removed `c128_giga_kernel`), replace trace-time monkeypatches with source edits, then fix `wqkv`/`wo` load rates (~203–211 GB/s measured vs 311 GB/s measured roof).
+2. **All-reduce contention with next-layer weight prefetch (~0.7 ms/step projected, ~20 us/layer projected):** 73 collectives slow from 8–11 us measured to 21–33 us measured when concurrent weight DMAs share queues.
+3. **B=16 decode bucket & mixed-step batching:** `usmith law` / `usmith sweep` predicts B=16 cuts c=16 TTFT p50 ~3.6 s predicted -> ~0.15 s predicted and lifts output ~586 -> ~852 tok/s predicted.
 4. **Baselines & milestone gates:** run tuned `vllm-neuron` / `sglang-neuron` baselines and GSM8K milestone gate; 3-repeat confirmation at c=1 and c=8.
 5. **Async launch (`USMITH_NRTA`):** retry T034 with threaded first-execution CCOM bootstrap, then device-side token feedback.
 
@@ -40,4 +40,4 @@ Build B=8 (`USMITH_TP=8 USMITH_DECODE_B=8 USMITH_KV_SEQS=8 USMITH_TP4_CONTEXT=40
 ## Questions for the human
 * **Core budget (`GOAL.md`):** GOAL specifies 4 NeuronCores, while TP8 LNC1 uses 8 physical cores (same silicon as TP4 LNC2). Approve updating `GOAL.md` & `campaign.yaml` to 8 physical cores (`tp: 8`)?
 * **Logit gate (`campaign.yaml`):** Update default `logits` gate command to `--forced --ref hf --tokens 512 --min-top1 0.99` (or bf16 reference) so `usmith gates` passes cleanly?
-* **Sub-6 ms TPOT:** Single-token bf16 cannot beat the 6.18 ms floor on Trn2. Next track after single-step tuning: speculative decoding (greedy-verified) or FP8 weights?
+* **Sub-6 ms target TPOT:** Single-token bf16 cannot beat the 6.18 ms floor on Trn2. Next track after single-step tuning: speculative decoding (greedy-verified) or FP8 weights?

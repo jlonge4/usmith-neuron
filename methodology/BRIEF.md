@@ -16,7 +16,7 @@ usmith brief <c> --direction "..." --class kernel --nodes ... --base <sha> \
 4. **Compile & measure** on device with the exact same measurement as step 2.
 5. **Attribute** before and after (`usmith attribute` / `usmith timeline`) and explain any prediction miss via Q, overlap, or bandwidth.
 6. **Gates & checks:** `pytest -q tests`, kernel tests, `usmith gates <c>` (plus `ruff check .` on laptop).
-7. **Log & commit:** `usmith tactic add` (kept or dropped, with `--predicted-ms`, `--floor-ms`, `--basis` or `--correctness-only`, and `--gate-file` when kept). Commit in your worktree; do not push.
+7. **Log & commit:** `usmith tactic add` (kept or dropped, with `--predicted-ms`, `--floor-ms`, `--basis` or `--correctness-only`, `--measured` or `--projected BASIS` for any `--after`, and `--gate-file` when kept). Commit in your worktree; do not push.
 
 ## Report (under 300 words)
 Baseline vs result (median, spread, raw output path), prediction vs actual, attribution before/after, gate receipt, TACTICS ID, commit SHA, and next step. Every number names its file.

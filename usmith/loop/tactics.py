@@ -51,7 +51,10 @@ def add(campaign: str | Path, *, direction: str, category: str, outcome: str, me
         before: float | None = None, after: float | None = None, entitlement: str = "", lesson: str = "",
         evidence: list | None = None, commit: str = "", predicted_ms: float | None = None,
         floor_ms: float | None = None, basis: str = "", correctness_only: str = "",
-        gate_file: str = "") -> dict:
+        gate_file: str = "", after_source: str | None = None, projection_basis: str = "") -> dict:
+    if after is not None and after_source is None:
+        raise ValueError("--after needs its provenance: --measured (with --evidence naming the run) "
+                         "or --projected BASIS")
     if gate_file:
         gate_file = _verify_gate_receipt(gate_file)
     camp = Path(campaign)
@@ -76,6 +79,8 @@ def add(campaign: str | Path, *, direction: str, category: str, outcome: str, me
         "basis": basis,
         "correctness_only": correctness_only,
         "predicted_over_floor": (predicted_ms / floor_ms) if (predicted_ms and floor_ms) else None,
+        "after_source": after_source,
+        "projection_basis": projection_basis,
     })
     entry = model.model_dump()
     with (camp / "tactics.jsonl").open("a") as f:
@@ -89,7 +94,12 @@ def add(campaign: str | Path, *, direction: str, category: str, outcome: str, me
         f"- when: {entry['time']}" + (f", commit `{commit}`" if commit else ""),
     ]
     if metric:
-        lines.append(f"- {metric}: {before} -> {after}{delta}")
+        src = ""
+        if after_source == "measured":
+            src = " (measured)"
+        elif after_source == "projected":
+            src = f" (projected: {projection_basis})"
+        lines.append(f"- {metric}: {before} -> {after}{src}{delta}")
     if entitlement:
         lines.append(f"- entitlement: {entitlement}")
     if predicted_ms is not None or floor_ms is not None:
@@ -161,6 +171,11 @@ def main(argv=None):
     a.add_argument("--metric", default="")
     a.add_argument("--before", type=float)
     a.add_argument("--after", type=float)
+    src = a.add_mutually_exclusive_group()
+    src.add_argument("--measured", action="store_true",
+                     help="--after was measured on the target; name the run with --evidence")
+    src.add_argument("--projected", default="", metavar="BASIS",
+                     help="--after is projected, not measured; say from what (e.g. '2-layer build x 40 layers')")
     a.add_argument("--entitlement", default="")
     a.add_argument("--lesson", default="")
     a.add_argument("--evidence", nargs="*")
@@ -182,7 +197,9 @@ def main(argv=None):
                 metric=args.metric, before=args.before, after=args.after, entitlement=args.entitlement,
                 lesson=args.lesson, evidence=args.evidence, commit=args.commit, predicted_ms=args.predicted_ms,
                 floor_ms=args.floor_ms, basis=args.basis, correctness_only=args.correctness_only,
-                gate_file=args.gate_file)
+                gate_file=args.gate_file,
+                after_source="measured" if args.measured else ("projected" if args.projected else None),
+                projection_basis=args.projected)
         print(json.dumps(e))
         warn = prediction_warning(args.predicted_ms, args.floor_ms)
         if warn:

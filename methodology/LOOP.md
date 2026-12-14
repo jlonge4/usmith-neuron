@@ -29,11 +29,12 @@
 
 ## 6. Decide, log & audit
 * **Keep** only if the goal metric improves beyond spread AND all gates pass; otherwise revert/drop.
-* Log every direction (kept or dropped) via `usmith tactic add` with `--predicted-ms`, `--floor-ms`, `--basis` (or `--correctness-only`) and `--gate-file` when kept.
+* Log every direction (kept or dropped) via `usmith tactic add` with `--predicted-ms`, `--floor-ms`, `--basis` (or `--correctness-only`) and `--gate-file` when kept. Every `--after` states its provenance: `--measured` (with `--evidence` naming the run) or `--projected BASIS`. A kept change needs a measured `--after`.
 * Commit kept changes with the tactic ID and verify `usmith audit <c>` passes cleanly.
 
 ## 7. Update `STATUS.md`
 * Keep `STATUS.md` a concise live snapshot (`<= 100` lines, enforced by `usmith audit`): phase, current best table, gates, ranked open gaps, rebuild recipe, human questions. Move history to `CHANGELOG.md`.
+* Every timing or rate in `STATUS.md` says where it came from: `measured` (on the target, with its run in the evidence), `projected` / `predicted` (from what), `floor`, `target`, or `external` (another system or publication). Tag it after the number, in its table column header, or at the start of a line that uses only that one tag. Never compare a projected or external number to a measured one without both tags in view. `usmith audit` fails untagged numbers.
 
 ## Operating rules
 * **Stop rule:** after 3 non-kept directions in a row, stop proposing; re-profile, re-rank gaps, update `STATUS.md`.

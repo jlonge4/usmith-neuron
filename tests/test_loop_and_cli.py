@@ -46,12 +46,14 @@ def test_tactics_log(tmp_path):
     with pytest.raises(ValueError):
         tactics.add(tmp_path, direction="x", category="kernel", outcome="kept")  # kept needs numbers
     tactics.add(tmp_path, direction="fuse add+rmsnorm", category="between", outcome="kept",
-                metric="decode step us", before=7000, after=6900, entitlement="pred -15us, got -100us",
+                metric="decode step us", before=7000, after=6900, after_source="measured",
+                evidence=["bench/fuse.jsonl"], entitlement="pred -15us, got -100us",
                 lesson="boundary cost dominated, not bytes", predicted_ms=6.985, floor_ms=6.18,
                 basis="one fewer kernel boundary per layer, same bytes")
     tactics.add(tmp_path, direction="fp32 rope tables", category="kernel", outcome="dropped", lesson="no gain")
     md = (tmp_path / "TACTICS.md").read_text()
     assert "T001 [between] fuse add+rmsnorm -- **kept**" in md and "-1.4%" in md
+    assert "- decode step us: 7000 -> 6900 (measured)" in md
     assert [e["id"] for e in tactics.search(tmp_path, "rmsnorm")] == [1]
     assert [e["id"] for e in tactics.search(tmp_path, outcome="dropped")] == [2]
     assert "- predicted: 6.985 ms vs floor 6.18 ms (1.13x the floor); basis: one fewer kernel boundary" in md
@@ -62,7 +64,7 @@ def test_kept_change_needs_prediction_or_correctness_reason(tmp_path):
                  basis: str = "", correctness_only: str = ""):
         return tactics.add(
             tmp_path, direction="fused moe", category=category, outcome="kept", before=1.0, after=1.0,
-            predicted_ms=predicted_ms, floor_ms=floor_ms, basis=basis, correctness_only=correctness_only,
+            after_source="measured", evidence=["bench/moe.jsonl"], predicted_ms=predicted_ms, floor_ms=floor_ms, basis=basis, correctness_only=correctness_only,
         )
 
     with pytest.raises(ValueError, match="--predicted-ms, --floor-ms, --basis"):
@@ -96,7 +98,8 @@ def test_prediction_gap_warning():
 
 def test_tactic_cli_prints_gap_warning(tmp_path, capsys):
     tactics.main(["add", str(tmp_path), "--direction", "tiled moe_tkg prefill", "--category", "kernel",
-                  "--outcome", "kept", "--before", "1", "--after", "1", "--predicted-ms", "648",
+                  "--outcome", "kept", "--before", "1", "--after", "1", "--measured", "--evidence", "bench/t.jsonl",
+                  "--predicted-ms", "648",
                   "--floor-ms", "37.5", "--basis", "24 tiles of 128 tokens, each streams ~all experts"])
     out = capsys.readouterr().out
     assert "PREDICTION GAP" in out and "17.3x" in out

@@ -9,6 +9,10 @@ Reports:
 * Floors: every "<n> ms" or "<n> us" next to the word "floor" in the docs matches a
   factory floor (``entitle`` at the campaign config or a ``--config hardware:tp``) within 1%.
 * STATUS.md length: must stay a concise snapshot (<= ``--max-status-lines``, default 100).
+* STATUS.md provenance: every timing or rate (s, ms, us, ns, tok/s, GB/s, TB/s) is tagged
+  measured, projected, predicted, floor, target or external: after the number, in its table
+  column header, or leading a line that uses only that one tag. The audit checks the tag word
+  only; it cannot check that a "measured" number was.
 * Unmerged work: commits on other local branches and dirty worktrees that HEAD does not
   contain (fails); unmerged remote origin/* branches (warning).
 * Stop rule & project-init references (warnings).
@@ -66,6 +70,61 @@ def check_status_length(campaign: str | Path, max_lines: int = MAX_STATUS_LINES)
     return []
 
 
+PROVENANCE_TAGS = ("measured", "projected", "predicted", "floor", "target", "external")
+_TAG = re.compile(r"\b(" + "|".join(PROVENANCE_TAGS) + r")\b", re.IGNORECASE)
+_QUANTITY = re.compile(r"(?<![\w.])\d+(?:\.\d+)?\s*(?:tok/s|tokens/s|GB/s|TB/s|ms|µs|us|ns|s)(?!\w)")
+_TABLE_SEP = re.compile(r"^\s*\|?\s*:?-{3,}")
+
+
+def _cells(line: str) -> list[str]:
+    return line.strip().strip("|").split("|")
+
+
+def status_provenance_errors(text: str, name: str = "STATUS.md") -> list[str]:
+    """Timings and rates without a provenance tag. A number is tagged when a tag word follows it
+    before the next number, when its table column header carries a tag, or when the line (or cell)
+    leads with a tag word and uses no other kind of tag (e.g. "Measured on device: 406 us, 800 us")."""
+    errs: list[str] = []
+    lines = text.splitlines()
+    in_code = False
+    header_tags: list[bool] | None = None
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code:
+            continue
+        is_row = line.lstrip().startswith("|")
+        if is_row and i + 1 < len(lines) and _TABLE_SEP.match(lines[i + 1]):
+            header_tags = [bool(_TAG.search(c)) for c in _cells(line)]
+            continue
+        if not is_row:
+            header_tags = None
+        if is_row and _TABLE_SEP.match(line):
+            continue
+        segments = _cells(line) if is_row else [line]
+        for col, seg in enumerate(segments):
+            if is_row and header_tags is not None and col < len(header_tags) and header_tags[col]:
+                continue
+            nums = list(_QUANTITY.finditer(seg))
+            if not nums:
+                continue
+            tags = list(_TAG.finditer(seg))
+            if tags and tags[0].start() < nums[0].start() and len({t.group(1).lower() for t in tags}) == 1:
+                continue  # one kind of tag, leading the line: it covers every number on it
+            for k, m in enumerate(nums):
+                end = nums[k + 1].start() if k + 1 < len(nums) else len(seg)
+                if not _TAG.search(seg[m.end():end]):
+                    errs.append(f"{name}:{i + 1}: '{m.group(0).strip()}' has no provenance tag "
+                                f"({'/'.join(PROVENANCE_TAGS)} after it, or in its table column header)")
+    return errs
+
+
+def check_status_provenance(campaign: str | Path) -> list[str]:
+    st = Path(campaign) / "STATUS.md"
+    return status_provenance_errors(st.read_text(), str(st)) if st.exists() else []
+
+
 def check_tactics(campaign) -> list[str]:
     ids = [e["id"] for e in tactics.read(campaign)]
     errs = []
@@ -87,6 +146,10 @@ def tactics_warnings(campaign) -> list[str]:
         warns.append(f"kept tactics missing evidence: {', '.join(no_ev)}")
     if no_commit:
         warns.append(f"kept tactics missing commit: {', '.join(no_commit)}")
+    legacy = [f"T{r['id']:03d}" for r in rows if r.get("after") is not None and r.get("after_source") is None]
+    if legacy:
+        warns.append(f"tactics with an --after of unknown provenance (logged before --measured/--projected): "
+                     f"{', '.join(legacy)}")
     return warns
 
 
@@ -206,7 +269,8 @@ def main(argv=None):
     floors = factory_floors_ms(a.campaign, configs) if not errs else {}
     if floors:
         errs += check_floors(docs, floors)
-    errs += check_tactics(a.campaign) + check_status_length(a.campaign, a.max_status_lines)
+    errs += (check_tactics(a.campaign) + check_status_length(a.campaign, a.max_status_lines)
+             + check_status_provenance(a.campaign))
     pending = unmerged(a.repo)
     for k, v in floors.items():
         disp = f"{v:.2f} ms" if v >= 0.1 else f"{v * 1e3:.2f} us"

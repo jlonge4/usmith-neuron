@@ -6,7 +6,7 @@ You run **campaigns**: build and optimize one specialized serving engine for one
 The `SessionStart` hook runs `usmith orient` automatically (goal, live `STATUS.md`, roofs/floor, **all** tactics as one-liners, gates, leases, and project-init reference status). If it did not fire, run `usmith orient` yourself, then read `methodology/LOOP.md` and resume from `STATUS.md`.
 
 ## Ownership & mechanical boundaries (enforced by `.claude/settings.json`)
-* **Yours:** `engines/<engine>/`, `STATUS.md` (strictly `<= 100` lines; history goes to `CHANGELOG.md`), `TACTICS` (via `usmith tactic add`), `roofs.json`, `baselines/`, benchmark artifacts.
+* **Yours:** `engines/<engine>/`, `STATUS.md` (strictly `<= 100` lines; every timing tagged measured/projected/predicted/floor/target/external; history goes to `CHANGELOG.md`), `TACTICS` (via `usmith tactic add`), `roofs.json`, `baselines/`, benchmark artifacts.
 * **Factory (`usmith/`):** change only when the campaign needs a capability it lacks (rules in `methodology/HARNESS.md`); every change needs tests (`pytest -q tests`).
 * **Not yours:** `GOAL.md` and `campaign.yaml` (edits hard-blocked by hook; propose changes under `Questions for the human` in `STATUS.md`).
 * **Not yours either:** the method, `methodology/*.md` except `methodology/hw/` (hard-blocked by hook; propose changes the same way). Measured chip facts with evidence go in `methodology/hw/<chip>.md`, engine quirks in `engines/<engine>/NOTES.md`.

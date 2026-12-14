@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 Category = Literal["kernel", "between", "deployment", "serving"]
 Outcome = Literal["kept", "dropped", "reverted", "inconclusive"]
 DType = Literal["bf16", "fp16", "fp32", "fp8"]
+Source = Literal["measured", "projected"]
 
 PREDICTION_REQUIRED_CATEGORIES = ("kernel", "between", "deployment", "serving")
 
@@ -186,11 +187,25 @@ class TacticEntry(StrictModel):
     basis: str = ""
     correctness_only: str = ""
     predicted_over_floor: float | None = None
+    # Provenance of ``after``: measured on the target (run evidence in ``evidence``) or projected
+    # (``projection_basis`` says from what). None only on entries written before the field existed.
+    after_source: Source | None = None
+    projection_basis: str = ""
 
     @model_validator(mode="after")
     def _validate_kept_rules(self) -> TacticEntry:
         if self.outcome == "kept" and (self.before is None or self.after is None):
             raise ValueError("a kept change needs a measured before and after")
+        if self.after_source is not None and self.after is None:
+            raise ValueError("--measured/--projected describe --after; give --after too")
+        if self.after_source == "measured" and not self.evidence:
+            raise ValueError("a measured --after needs --evidence naming the run (log, bench JSON, profile)")
+        if self.after_source == "projected" and not self.projection_basis.strip():
+            raise ValueError("a projected --after needs --projected BASIS (what it is projected from)")
+        if self.projection_basis.strip() and self.after_source != "projected":
+            raise ValueError("projection_basis is only for a projected --after")
+        if self.outcome == "kept" and self.after_source == "projected":
+            raise ValueError("a kept change needs a measured --after; measure it, or log it as inconclusive")
         has_pred = (self.predicted_ms is not None or self.floor_ms is not None or bool(self.basis.strip()))
         has_corr = bool(self.correctness_only.strip())
         if has_pred and has_corr:
