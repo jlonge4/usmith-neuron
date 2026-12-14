@@ -215,3 +215,9 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - predicted: 28.8 ms vs floor 9.4 ms (3.06x the floor); basis: c=8 per-token time is the decode:8 NEFF (28.8 ms) plus mixed steps for joins; decode:8 floor 9.40 ms
 - lesson: c=1 106.8 tok/s (was 104.3), c=4 33.8 (runs the 8-row NEFF), c=8 32.4 (was 31.2), 253 tok/s total; 8/8 coherence prompts identical seq vs concurrent
 - evidence: `campaigns/qwen3.6-35b-a3b/bench/tp8_c1_isl1024_osl512_r3.jsonl`, `campaigns/qwen3.6-35b-a3b/bench/tp8_c4_isl1024_osl512_r3.jsonl`, `campaigns/qwen3.6-35b-a3b/bench/tp8_c8_isl1024_osl512_r3.jsonl`
+
+## T033 [kernel] decode attention: one nkilib attention_tkg call for all B rows over the paged KV caches (block table from prior rows, in-kernel length mask, active K/V appended) instead of per-row page gather + attention_cte -- **kept**
+- when: 2026-12-14T23:02:28+00:00, commit `b757813`
+- decode:8 NEFF ms (nrt_time_tp median, 40 layers): 28.99 -> 20.4 (-29.6%)
+- predicted: 24.0 ms vs floor 9.4 ms (2.55x the floor); basis: per layer: 8 rows x 4096 prior x (K+V) bf16 = 32 MB at 311 GB/s = 0.108 ms (entitle attn_decode 1.08 ms / 10 layers) plus ~0.1 ms fixed (qk-norm, KV write, PE transposes of K for d=256); predicted 0.2 ms/layer vs ~0.7 ms, x10 layers: 29.1 -> ~24 ms
+- lesson: measured beat the prediction: the attention layer cost ~0.85 ms (4-layer slice 3.66 -> 2.81 ms), not 0.7; decode:1 9.46 -> 8.59 ms. Cost does not depend on prior length (all 128 blocks read; scratch page past the prefix), so zero-filled nrt_time_tp is representative. nkilib attention_tkg names some ops with fixed strings: a 10-layer program needs the names prefixed per call. Simulator: B=1/B=8 rows with priors 0..4095 rel L2 < 1e-2; 256-step rollout output rel err 3.6e-3 flat. Device correctness of the full step not yet gated (serve test pending)
