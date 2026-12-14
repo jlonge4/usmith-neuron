@@ -324,6 +324,10 @@ PRESETS = {
                               mixed=29.937, delta=_QWEN3_8B_DELTA),
     "qwen3-8b-b8": ServingLaw(name="T021 batching, no mixing", t1=1000 / 59.08, t_ref=16.938,
                               mixed=None, prefill_ref_ms=64.631, delta=_QWEN3_8B_DELTA),
+    # Best config (decode:1/8@c2048, mixed:8 C=512 + @p1024, prefill:1024@p128/3584): measured 2026-12-14,
+    # c=1 TPOT p50 8.1 ms, c=8 ITL p50 9.8 ms, usmith-serve /stats mixed exec p50 51.0 ms.
+    "qwen3-8b-best": ServingLaw(name="best config: mixed C=512 + capped-prior variants", t1=8.1, t_ref=9.8,
+                                mixed=51.0, chunk=512, delta=_QWEN3_8B_DELTA),
 }
 
 
