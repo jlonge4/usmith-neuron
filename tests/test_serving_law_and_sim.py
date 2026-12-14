@@ -1,6 +1,7 @@
 """Tests for Level-3 serving entitlement law (dense & MoE) and CPU scheduler simulator."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -175,3 +176,24 @@ def test_serving_law_cli_campaign_auto_picks_declared_buckets(capsys):
     moe_fit = json.loads(capsys.readouterr().out)
     assert moe_fit["chunk_fixed_ms"] == 0.0
     assert moe_fit["gamma_ms_per_tok"] == pytest.approx(g0, abs=1e-5)
+
+
+def test_best_preset_matches_measured_bench_and_sweep_defaults_to_fixed_lengths(capsys):
+    # Measured 2026-12-14 (bench/vllm_compare/usmith8bbest_i1024_c*.json): c -> (TTFT p50, TPOT p50, tok/s)
+    measured = {1: (81.6, 8.1, 121.0), 4: (153.0, 10.2, 373.0), 8: (204.0, 10.8, 706.0)}
+    best = serving_law.PRESETS["qwen3-8b-best"]
+    for c, (ttft, tpot, toks) in measured.items():
+        reqs = sched_sim.closed_loop(c * 8, 1024, 512, range_ratio=0.0)
+        done, _ = sched_sim.simulate(reqs, chunk=512, max_running=8, concurrency=c,
+                                     cost=sched_sim.SimCost(best, (1, 8), (1024, 3584)))
+        s = sched_sim.summarize(done)
+        assert s["tpot_p50_ms"] == pytest.approx(tpot, rel=0.05)
+        assert s["output_tok_s"] == pytest.approx(toks, rel=0.05)
+        if c == 1:
+            assert s["ttft_p50_ms"] == pytest.approx(ttft, rel=0.10)
+    # Fixed-length prompts by default, like `vllm bench serve`: a +-20% spread pushed prompts past the
+    # 1024 bucket and doubled the simulated c=1 TTFT.
+    sched_sim.main(["--preset", "qwen3-8b-best", "--chunks", "512", "--max-running", "8", "--concurrency", "1",
+                    "--requests", "8", "--osl", "64", "--prefill-buckets", "1024", "3584"])
+    row = json.loads(capsys.readouterr().out)[0]
+    assert row["ttft_p50_ms"] == pytest.approx(measured[1][0], rel=0.10)
