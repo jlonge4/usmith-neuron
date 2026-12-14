@@ -10,7 +10,7 @@ and sparse MoE models in one formula:
   g(c, P, B) = chunk_fixed_ms + moe_expert_ms * (E_active(B + c) - E_active(B))
                + gamma * c + delta * c * P
                                                        extra time a c-token chunk adds to B decode rows
-                                                       (leave chunk_fixed_ms=0 when moe_expert_ms is set)
+                                                       (chunk_fixed_ms MUST be 0 when moe_expert_ms > 0)
   C(I) = sum_{chunks} g(c_i, P_i)                      prefill time one request adds to the batch
 
 At saturation (B slots busy, closed loop, O output tokens):
@@ -26,7 +26,7 @@ import argparse
 import json
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from .schemas import StrictModel
 
@@ -42,8 +42,8 @@ class ServingLaw(StrictModel):
     prefill_ref_ms: float | None = Field(default=None, gt=0)  # prefill-only step when mixed is None
     prefill_ref_tokens: int = Field(default=1024, gt=0)
     chunk: int = Field(default=256, gt=0)
-    # Non-MoE fixed per-chunk overhead (ms). Adds on top of the MoE expert term, so leave at 0.0 when
-    # moe_expert_ms is set (the chunk's expert read is already modeled by E_active(B + c) - E_active(B)).
+    # Non-MoE fixed per-chunk overhead (ms). Must stay 0.0 when moe_expert_ms is set: the expert
+    # stream is already charged through moe_expert_ms * E_active(B + c).
     chunk_fixed_ms: float = Field(default=0.0, ge=0.0)
     gamma_override: float | None = Field(default=None, ge=0.0)
     # Prior-context cost per chunk token per prior token. Default 0.0 (model-dependent: hybrid/GDN models
@@ -55,6 +55,15 @@ class ServingLaw(StrictModel):
     moe_experts: int | None = Field(default=None, gt=0)
     moe_top_k: int | None = Field(default=None, gt=0)
     moe_expert_ms: float = Field(default=0.0, ge=0.0)
+
+    @model_validator(mode="after")
+    def _no_double_chunk_fixed_with_moe(self) -> ServingLaw:
+        if self.chunk_fixed_ms > 0 and self.moe_expert_ms > 0:
+            raise ValueError(
+                "chunk_fixed_ms must be 0 when moe_expert_ms is set: "
+                "the chunk expert stream is already charged through E_active(B + c)"
+            )
+        return self
 
     def expected_active_experts(self, b: float) -> float:
         """Expected distinct experts touched by a batch of ``b`` tokens: E * (1 - (1 - k/E)^b)."""

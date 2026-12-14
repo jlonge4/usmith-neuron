@@ -132,6 +132,13 @@ def test_unified_dense_and_moe_decode_curve_saturation():
     # cost_per_1k_turns decreases as batch concurrency increases
     assert moe.cost_per_1k_turns(8, isl=128, osl=64)[0] < moe.cost_per_1k_turns(1, isl=128, osl=64)[0]
 
+    # chunk_fixed_ms and moe_expert_ms cannot both be > 0 (would double-charge expert stream)
+    with pytest.raises(ValueError, match="chunk_fixed_ms must be 0"):
+        serving_law.ServingLaw(
+            t1=t1, t_ref=t8, b_ref=8, mixed=mixed_b8_c64, chunk=64,
+            chunk_fixed_ms=1.0, moe_experts=E, moe_top_k=k, moe_expert_ms=w_e,
+        )
+
 
 def test_serving_law_cli_campaign_auto_picks_declared_buckets(capsys):
     import json

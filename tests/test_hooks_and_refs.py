@@ -208,3 +208,36 @@ def test_pre_push_audits_every_changed_active_campaign(tmp_path, monkeypatch):
     # Even with no .usmith/active set, pre-push audits z_broken and blocks the push
     code, msg = hooks.check_pre_bash({"tool_input": {"command": "git push origin feat"}}, repo_root=repo)
     assert code == 2 and "z_broken" in msg
+
+
+def test_post_inspect_records_matching_campaign_when_multiple_active(tmp_path, monkeypatch):
+    from usmith.loop import orient
+
+    monkeypatch.delenv("USMITH_CAMPAIGN", raising=False)
+    repo, c1 = _make_mini_repo(tmp_path)  # demo: declares references ["usmith/models/qwen3.py", "nkilib"]
+    c2 = repo / "campaigns" / "z_no_refs"
+    c2.mkdir(parents=True)
+    cfg2 = yaml.safe_load((c1 / "campaign.yaml").read_text())
+    cfg2["name"] = "z_no_refs"
+    cfg2["references"] = []
+    (c2 / "campaign.yaml").write_text(yaml.safe_dump(cfg2))
+    (c2 / "STATUS.md").write_text("# STATUS: z_no_refs\n")
+
+    # Two active campaigns, none set explicitly -> detect_campaign is None
+    assert orient.detect_campaign(repo) is None
+
+    # Engine edit for demo is still blocked until its references are inspected
+    eng = repo / "engines" / "demo" / "model.py"
+    code, msg = hooks.check_pre_edit({"tool_input": {"file_path": str(eng)}}, repo_root=repo)
+    assert code == 2 and "demo" in msg
+
+    # Reading references auto-records into demo even when detect_campaign() is None, leaving z_no_refs untouched
+    hits1 = hooks.handle_post_inspect({"tool_input": {"file_path": "/opt/nkilib/moe.py"}}, repo_root=repo)
+    hits2 = hooks.handle_post_inspect({"tool_input": {"file_path": "usmith/models/qwen3.py"}}, repo_root=repo)
+    assert hits1 == ["demo:nkilib"]
+    assert hits2 == ["demo:usmith/models/qwen3.py"]
+    assert not (c2 / refs.INIT_REFS_FILE).exists()
+
+    # Engine edit is now unblocked
+    code, _ = hooks.check_pre_edit({"tool_input": {"file_path": str(eng)}}, repo_root=repo)
+    assert code == 0

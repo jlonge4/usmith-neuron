@@ -119,11 +119,22 @@ def handle_post_inspect(payload: dict, repo_root: Path | None = None) -> list[st
     target = str(ti.get("file_path") or ti.get("path") or cmd)
     if not target:
         return []
-    camp = orient.detect_campaign(root)
-    if camp is None:
-        return []
-    hits = refs.record_inspection(camp, target)
-    return [f"{camp.name}:{h}" for h in hits]
+    camps: list[Path] = []
+    seen: set[Path] = set()
+    picked = orient.detect_campaign(root)
+    if picked is not None:
+        camps.append(picked)
+        seen.add(picked.resolve())
+    for c in orient.active_campaigns(root):
+        r = c.resolve()
+        if r not in seen:
+            seen.add(r)
+            camps.append(c)
+    recorded: list[str] = []
+    for camp in camps:
+        for h in refs.record_inspection(camp, target):
+            recorded.append(f"{camp.name}:{h}")
+    return recorded
 
 
 def _pushed_changed_files(root: Path) -> list[str]:
