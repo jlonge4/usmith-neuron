@@ -157,3 +157,21 @@ def test_serving_law_cli_campaign_auto_picks_declared_buckets(capsys):
     fit = json.loads(capsys.readouterr().out)
     assert fit["chunk_fixed_ms"] == pytest.approx(28.0, abs=0.05)
     assert fit["gamma_ms_per_tok"] == pytest.approx(0.001, abs=1e-4)
+
+    # Two-chunk CLI fit combined with --moe-* subtracts MoE term and fits gamma only (chunk_fixed_ms == 0)
+    E, k, w_e, a0, b0, g0 = 32, 2, 0.15, 1.0, 0.05, 0.002
+    def _e(n: float) -> float:
+        return E * (1.0 - (1.0 - k / E) ** n)
+    t1 = a0 + b0 * 1 + w_e * _e(1)
+    t8 = a0 + b0 * 8 + w_e * _e(8)
+    m64 = a0 + b0 * 8 + w_e * _e(8 + 64) + g0 * 64
+    m256 = a0 + b0 * 8 + w_e * _e(8 + 256) + g0 * 256
+    assert serving_law.main([
+        "--t1", f"{t1:.6f}", "--t-ref", f"{t8:.6f}", "--b-ref", "8",
+        "--mixed", f"{m64:.6f}", "--chunk", "64",
+        "--mixed-c2", f"{m256:.6f}", "--chunk2", "256",
+        "--moe-experts", str(E), "--moe-top-k", str(k), "--moe-expert-ms", str(w_e),
+    ]) == 0
+    moe_fit = json.loads(capsys.readouterr().out)
+    assert moe_fit["chunk_fixed_ms"] == 0.0
+    assert moe_fit["gamma_ms_per_tok"] == pytest.approx(g0, abs=1e-5)

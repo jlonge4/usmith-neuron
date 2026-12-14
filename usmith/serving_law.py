@@ -232,12 +232,30 @@ class ServingLaw(StrictModel):
 
 
 def fit_chunk_split(mixed_c1_ms: float, c1: int, mixed_c2_ms: float, c2: int, t_decode_ms: float, *,
-                    delta: float = 0.0, prior1: float = 0.0, prior2: float = 0.0) -> tuple[float, float]:
-    """Separate fixed per-chunk cost (e.g. MoE expert stream) from per-token cost using two chunk sizes."""
+                    delta: float = 0.0, prior1: float = 0.0, prior2: float = 0.0,
+                    b_ref: int = 8, moe_experts: int | None = None,
+                    moe_top_k: int | None = None, moe_expert_ms: float = 0.0) -> tuple[float, float]:
+    """Separate fixed per-chunk cost from per-token cost using two chunk sizes.
+
+    When ``moe_expert_ms > 0`` (with ``moe_experts`` and ``moe_top_k``), the chunk's expert
+    stream is already modeled by ``moe_expert_ms * (E_active(b_ref + c) - E_active(b_ref))``,
+    so that term is subtracted at each chunk size and only ``gamma`` is fitted (returning
+    ``fixed = 0.0``).
+    """
     if c1 == c2:
         raise ValueError("c1 and c2 must differ to separate fixed and per-token chunk costs")
     g1 = mixed_c1_ms - t_decode_ms - delta * c1 * prior1
     g2 = mixed_c2_ms - t_decode_ms - delta * c2 * prior2
+    if moe_expert_ms > 0:
+        if moe_experts and moe_top_k:
+            k = min(moe_top_k, moe_experts)
+            def _e(n: float) -> float:
+                return moe_experts * (1.0 - (1.0 - k / moe_experts) ** n)
+            e_b = _e(b_ref)
+            g1 -= moe_expert_ms * (_e(b_ref + c1) - e_b)
+            g2 -= moe_expert_ms * (_e(b_ref + c2) - e_b)
+        gamma = max(0.0, (c1 * g1 + c2 * g2) / (c1 * c1 + c2 * c2))
+        return 0.0, gamma
     gamma = max(0.0, (g2 - g1) / (c2 - c1))
     fixed = max(0.0, g1 - gamma * c1)
     return fixed, gamma
@@ -346,10 +364,14 @@ def main(argv=None):
                            chunk=a.chunk, chunk_fixed_ms=a.chunk_fixed_ms)
     elif a.t1 and a.t_ref:
         c1 = a.chunk or 256
+        b_ref = a.b_ref or 8
         fixed, gamma_ov = a.chunk_fixed_ms, None
         if a.mixed and a.mixed_c2 and a.chunk2:
-            fixed, gamma_ov = fit_chunk_split(a.mixed, c1, a.mixed_c2, a.chunk2, a.t_ref, delta=a.delta)
-        law = ServingLaw(t1=a.t1, t_ref=a.t_ref, b_ref=a.b_ref or 8, mixed=a.mixed,
+            fixed, gamma_ov = fit_chunk_split(
+                a.mixed, c1, a.mixed_c2, a.chunk2, a.t_ref, delta=a.delta, b_ref=b_ref,
+                moe_experts=a.moe_experts, moe_top_k=a.moe_top_k, moe_expert_ms=a.moe_expert_ms,
+            )
+        law = ServingLaw(t1=a.t1, t_ref=a.t_ref, b_ref=b_ref, mixed=a.mixed,
                          chunk=c1, chunk_fixed_ms=fixed, gamma_override=gamma_ov, delta=a.delta,
                          moe_experts=a.moe_experts, moe_top_k=a.moe_top_k, moe_expert_ms=a.moe_expert_ms)
     else:
