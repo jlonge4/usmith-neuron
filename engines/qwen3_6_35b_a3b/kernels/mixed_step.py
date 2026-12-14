@@ -97,6 +97,8 @@ def attn_layer_mixed(i, hc, hd, T, B, group, cos_c, sin_c, cos_d, sin_d, slots_c
     (qgc, kc, vc), (qgd, kd, vd) = gemm_multi([(xc, T), (xd, B)], w_qkv, f"{s}_qkv", ATT_COLS)
     yc = nl.ndarray((T, HQ * HD), dtype=nl.bfloat16, buffer=nl.hbm, name=f"{s}_yc")
     yd = nl.ndarray((B, HQ * HD), dtype=nl.bfloat16, buffer=nl.hbm, name=f"{s}_yd")
+    if len(k_cache.shape) == 3:  # the engine's KV cache is [rows, 1 head, HD]; the bodies take [rows, HD]
+        k_cache, v_cache = k_cache.reshape((k_cache.shape[0], HD)), v_cache.reshape((v_cache.shape[0], HD))
     with private_shared_hbm():
         attention_chunk_body(qgc, kc, vc, slots_c, prior_idx_c, prior_len_c, q_norm, k_norm, cos_c, sin_c,
                              k_cache, v_cache, yc, T, HQ, HD, prior_max_c, f"L{i}c")
@@ -144,8 +146,9 @@ def head_rows(hc, hd, chunk_len, B):
 
 
 # ------------------------------------------------------------------ entry kernel source
-MIXED_IN = ("tokens_c", "positions_c", "chunk_len", "slots_c", "prior_idx_c", "prior_len_c", "state_slot",
-            "mask_pack", "tokens_d", "positions_d", "slots_d", "prior_idx_d", "prior_len_d", "state_slots",
+# Entry names are the engine's (rust/usmith-serve/src/executor/staged.rs derives the split chunk/decode rows).
+MIXED_IN = ("tokens_c", "positions_c", "chunk_len", "slots_c", "prior_rows", "prior_used", "state_slot",
+            "mask_pack", "tokens_d", "positions_d", "slots_d", "prior_rows_d", "prior_used_d", "state_slots",
             "embed", "cos_table", "sin_table")
 
 
@@ -166,7 +169,7 @@ def mixed_source(kinds, chunk, bsz, prior_max_c, prior_max_d, tp=TP):
                         f"mask_pack, {', '.join(mixer)}, {', '.join(s)})")
         else:
             body.append(f"    hc, hd = attn_layer_mixed({i}, hc, hd, T, B, group, cos_c, sin_c, cos_d, sin_d, slots_c, "
-                        f"prior_idx_c, prior_len_c, slots_d, prior_idx_d, prior_len_d, {prior_max_c}, "
+                        f"prior_rows, prior_used, slots_d, prior_rows_d, prior_used_d, {prior_max_c}, "
                         f"{prior_max_d}, {', '.join(mixer)}, {', '.join(s)})")
         body.append(f"    hc, hd = moe_layer_mixed({i}, hc, hd, T, B, group, {', '.join(moe)})")
     sig = ", ".join((*MIXED_IN, *PREFILL_HEAD, *weights, *states))

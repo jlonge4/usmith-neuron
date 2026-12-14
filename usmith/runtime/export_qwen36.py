@@ -315,8 +315,8 @@ def programs(decode_buckets, prefill_buckets, mixed: tuple[int, int] | None, pag
         progs[key] = {"calls": [{"neff": nk, "bind": {neff_output_name(0): "next_tokens"}}],
                       "paged_kv": {"heads": 1, "page_size": page_size, **kv}}
 
-    for b in decode_buckets:  # decode:1 gets the prefix rows as prior_rows (the step kernel's attention input)
-        add(f"decode:{b}", {"prior": max_model_len} if b == 1 else {})
+    for b in decode_buckets:  # decode rows get their prefix rows as prior_rows (the step kernel's attention input)
+        add(f"decode:{b}", {"prior": max_model_len})
     for c in prefill_buckets:
         add(f"prefill:{c}", {"prior": max_model_len})
     if mixed:

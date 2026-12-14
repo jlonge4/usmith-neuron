@@ -88,8 +88,12 @@ pub fn state_slot_count<'a>(shapes: impl IntoIterator<Item = (&'a str, &'a [usiz
 /// * `prior_len` `[1]` f32: the chunk start (positions already in the cache);
 /// * `last_row` `[1]`: index of the chunk's last real row (its logits give the next token);
 /// * `prior_used` `[1]` int32: the chunk start (as `prior_len`, for kernels that take it as int32);
-/// * `chunk_len` `[1]` int32: the chunk's real rows (`last_row + 1`).
-pub const DERIVED_INPUTS: [&str; 8] = [
+/// * `chunk_len` `[1]` int32: the chunk's real rows (`last_row + 1`);
+/// * decode programs with `prior`: `prior_rows` `[B, heads * P]` (each row's own prefix) and
+///   `prior_used` `[B]` (each row's position);
+/// * mixed programs: `tokens_c` / `positions_c` / `slots_c` (the chunk rows), `tokens_d` /
+///   `positions_d` / `slots_d` (the decode rows), `prior_rows_d` `[B, heads * P]`, `prior_used_d` `[B]`.
+pub const DERIVED_INPUTS: [&str; 16] = [
     "positions_f32",
     "block_tables_hm",
     "kv_rows",
@@ -98,6 +102,14 @@ pub const DERIVED_INPUTS: [&str; 8] = [
     "last_row",
     "prior_used",
     "chunk_len",
+    "tokens_c",
+    "positions_c",
+    "slots_c",
+    "tokens_d",
+    "positions_d",
+    "slots_d",
+    "prior_rows_d",
+    "prior_used_d",
 ];
 
 pub const NEXT_TOKENS: &str = "next_tokens";
@@ -330,7 +342,43 @@ pub fn step_input_bytes(
         .collect();
     out.push(("kv_rows", i32_bytes(&rows)));
     if kv.prior > 0 {
-        let (table, chunk_rows) = if kv.chunk > 0 {
+        // the prefix rows of one sequence: cache row of every position p < start for head g, else the
+        // scratch page's row (masked on device by the prefix length)
+        let prefix = |tbl: &[i32], start: i32, pr: &mut Vec<i32>| {
+            for g in 0..h {
+                for p in 0..kv.prior as i32 {
+                    pr.push(if p < start {
+                        let page = tbl[(p / ps) as usize];
+                        (page * h + g) * ps + p % ps
+                    } else {
+                        g * ps // scratch page 0
+                    });
+                }
+            }
+        };
+        if kv.chunk == 0 && seqs == bucket && get("block_table").is_none() {
+            // decode: each row attends to its own prefix [0, position)
+            let mut pr = Vec::with_capacity(bucket * kv.heads * kv.prior);
+            for b in 0..bucket {
+                if pos[b] as usize > kv.prior {
+                    bail!(
+                        "paged_kv.prior: decode row {b} at position {} past {} prior",
+                        pos[b],
+                        kv.prior
+                    );
+                }
+                prefix(&table[b * mpp..(b + 1) * mpp], pos[b], &mut pr);
+            }
+            out.push(("prior_rows", i32_bytes(&pr)));
+            out.push(("prior_used", i32_bytes(&pos[..bucket])));
+            if bucket == 1 {
+                out.push(("prior_len", (pos[0] as f32).to_le_bytes().to_vec()));
+                out.push(("last_row", i32_bytes(&[0])));
+                out.push(("chunk_len", i32_bytes(&[1])));
+            }
+            return Ok(out);
+        }
+        let (ctable, chunk_rows) = if kv.chunk > 0 {
             (
                 get("block_table").context("mixed paged_kv needs the chunk's block_table")?,
                 kv.chunk,
@@ -338,7 +386,7 @@ pub fn step_input_bytes(
         } else if seqs == 1 {
             (table, bucket)
         } else {
-            bail!("paged_kv.prior is for prefill or mixed programs");
+            bail!("paged_kv.prior is for decode, prefill or mixed programs");
         };
         let start = pos[0];
         let end = get("seq_lens")
@@ -351,21 +399,34 @@ pub fn step_input_bytes(
             );
         }
         let mut pr = Vec::with_capacity(kv.heads * kv.prior);
-        for g in 0..h {
-            for p in 0..kv.prior as i32 {
-                pr.push(if p < start {
-                    let page = table[(p / ps) as usize];
-                    (page * h + g) * ps + p % ps
-                } else {
-                    g * ps // scratch page 0
-                });
-            }
-        }
+        prefix(ctable, start, &mut pr);
         out.push(("prior_rows", i32_bytes(&pr)));
         out.push(("prior_len", (start as f32).to_le_bytes().to_vec()));
         out.push(("last_row", i32_bytes(&[end - start - 1])));
         out.push(("prior_used", i32_bytes(&[start])));
         out.push(("chunk_len", i32_bytes(&[end - start])));
+        if kv.chunk > 0 {
+            // mixed: the chunk rows and the decode rows as separate inputs, and each decode row's prefix
+            let c = kv.chunk;
+            let mut prd = Vec::with_capacity(bucket * kv.heads * kv.prior);
+            for b in 0..bucket {
+                let p = pos[c + b];
+                if p as usize > kv.prior {
+                    bail!("paged_kv.prior: decode row {b} at position {p} past {} prior", kv.prior);
+                }
+                prefix(&table[b * mpp..(b + 1) * mpp], p, &mut prd);
+            }
+            if let Some(t) = get("tokens") {
+                out.push(("tokens_c", i32_bytes(&t[..c])));
+                out.push(("tokens_d", i32_bytes(&t[c..])));
+            }
+            out.push(("positions_c", i32_bytes(&pos[..c])));
+            out.push(("positions_d", i32_bytes(&pos[c..])));
+            out.push(("slots_c", i32_bytes(&slots[..c])));
+            out.push(("slots_d", i32_bytes(&slots[c..])));
+            out.push(("prior_rows_d", i32_bytes(&prd)));
+            out.push(("prior_used_d", i32_bytes(&pos[c..])));
+        }
     }
     Ok(out)
 }
@@ -570,6 +631,61 @@ mod tests {
         let decode: Vec<(&'static str, &[i32])> =
             vec![("positions", &pos), ("slots", &slots), ("block_tables", &table)];
         assert!(step_input_bytes(&decode, 6, Some(&kv)).is_err());
+    }
+
+    #[test]
+    fn decode_and_mixed_rows_get_their_own_prefix() {
+        let ints = |b: &Vec<u8>| {
+            b.chunks(4)
+                .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let kv = PagedKv {
+            heads: 1,
+            page_size: 4,
+            prior: 6,
+            chunk: 0,
+            ctx: 0,
+        };
+        // two decode rows: row 0 at position 5 on pages [2, 3], row 1 at position 2 on pages [1, 0]
+        let (pos, slots, table, lens) = (vec![5, 2], vec![13, 6], vec![2, 3, 1, 0], vec![6, 3]);
+        let named: Vec<(&'static str, &[i32])> = vec![
+            ("positions", &pos),
+            ("slots", &slots),
+            ("block_tables", &table),
+            ("seq_lens", &lens),
+        ];
+        let out = step_input_bytes(&named, 2, Some(&kv)).unwrap();
+        let get = |n: &str| out.iter().find(|(k, _)| *k == n).unwrap().1.clone();
+        assert_eq!(ints(&get("prior_rows")), vec![8, 9, 10, 11, 12, 0, 4, 5, 0, 0, 0, 0]);
+        assert_eq!(ints(&get("prior_used")), vec![5, 2]);
+        // mixed: a 2-row chunk at [0, 2) on page [4], then the same two decode rows
+        let kv = PagedKv { chunk: 2, ..kv };
+        let (tok, pos, slots, ctab, lens) = (
+            vec![7, 8, 1, 2],
+            vec![0, 1, 5, 2],
+            vec![16, 17, 13, 6],
+            vec![4],
+            vec![2],
+        );
+        let named: Vec<(&'static str, &[i32])> = vec![
+            ("tokens", &tok),
+            ("positions", &pos),
+            ("slots", &slots),
+            ("block_tables", &table),
+            ("block_table", &ctab),
+            ("seq_lens", &lens),
+        ];
+        let out = step_input_bytes(&named, 2, Some(&kv)).unwrap();
+        let get = |n: &str| out.iter().find(|(k, _)| *k == n).unwrap().1.clone();
+        assert_eq!(ints(&get("tokens_c")), vec![7, 8]);
+        assert_eq!(ints(&get("tokens_d")), vec![1, 2]);
+        assert_eq!(ints(&get("positions_d")), vec![5, 2]);
+        assert_eq!(ints(&get("slots_c")), vec![16, 17]);
+        assert_eq!(ints(&get("prior_used")), vec![0]);
+        assert_eq!(ints(&get("chunk_len")), vec![2]);
+        assert_eq!(ints(&get("prior_rows_d")), vec![8, 9, 10, 11, 12, 0, 4, 5, 0, 0, 0, 0]);
+        assert_eq!(ints(&get("prior_used_d")), vec![5, 2]);
     }
 
     #[test]
