@@ -21,6 +21,7 @@ torch = pytest.importorskip("torch")
 
 import ml_dtypes
 import nki.collectives as ncc
+import nki.isa as nisa
 import nki.language as nl
 from nkilib.experimental.gdn import (
     gdn_conv1d_decode,
@@ -180,8 +181,11 @@ def test_gdn_chunk_matches_golden():
 
 @nki.jit
 def _all_reduce(x):
+    # At LNC1 a collective's src must be private (a kernel argument is shared_hbm): copy it first
+    src = nl.ndarray(x.shape, dtype=x.dtype, buffer=nl.hbm)
+    nisa.dma_copy(dst=src, src=x)
     out = nl.ndarray(x.shape, dtype=x.dtype, buffer=nl.shared_hbm)
-    ncc.all_reduce(srcs=[x], dsts=[out], replica_group=ncc.ReplicaGroup([list(range(TP))]), op=nl.add)
+    ncc.all_reduce(srcs=[src], dsts=[out], replica_group=ncc.ReplicaGroup([list(range(TP))]), op=nl.add)
     return out
 
 
@@ -339,8 +343,10 @@ def test_paged_cache_gather():
 def _all_gather(x):
     # HBM all-gather supports collective_dim=0 only, so the engine stores the
     # lm_head shard as [vocab/tp, tokens] and transposes the gathered result.
+    src = nl.ndarray(x.shape, dtype=x.dtype, buffer=nl.hbm)
+    nisa.dma_copy(dst=src, src=x)
     out = nl.ndarray((x.shape[0] * TP, x.shape[1]), dtype=x.dtype, buffer=nl.shared_hbm)
-    ncc.all_gather(srcs=[x], dsts=[out], replica_group=ncc.ReplicaGroup([list(range(TP))]),
+    ncc.all_gather(srcs=[src], dsts=[out], replica_group=ncc.ReplicaGroup([list(range(TP))]),
                    collective_dim=0)
     return out
 
