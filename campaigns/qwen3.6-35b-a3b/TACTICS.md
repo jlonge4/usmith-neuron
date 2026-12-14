@@ -136,3 +136,9 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - predicted: 11.4 ms vs floor 3.25 ms (3.51x the floor); basis: decode B=1 40 layers: T018's 12.9 ms - 30 DeltaNet layers x 50 fewer small DMAs x ~1 us effective (fixed ~2 us each, ~half overlapped across queues) = -1.5 ms; at B=8 ~470 fewer per layer
 - lesson: remaining gap to 3.25 ms: ~800 us fixed per step + gdn_tkg/attention compute and small-DMA tails; needs a device profile (usmith attribute) before the next direction
 - evidence: `engines/qwen3_6_35b_a3b/tests/test_validate_gdn.py`, `campaigns/qwen3.6-35b-a3b/compile/gdn_tkg.json`, `campaigns/qwen3.6-35b-a3b/compile/step_g_gather_b8.json`
+
+## T021 [kernel] Mixed step: prefill chunk + B decode rows in one NEFF; shared weight reads (gemm_multi), decode rows folded into the chunk's blockwise MoE, one head pass -- **kept**
+- when: 2026-12-14T04:45:19+00:00, commit `ab7fef8`
+- weight reads per mixed step vs separate decode + prefill programs (MoE + dense): 2.0 -> 1.0 (-50.0%)
+- predicted: 55.0 ms vs floor 38.66 ms (1.42x the floor); basis: B=8 + C=1024, 40 layers per rank: T019's 52 ms prefill + decode rows' mixer work (gdn_tkg / attention decode ~0.05 ms/layer = 2 ms) + one extra 128-row MoE/GEMM tile (~1 ms); decode MoE and dense weights cost no extra bytes
+- evidence: `engines/qwen3_6_35b_a3b/tests/test_mixed_step.py`, `campaigns/qwen3.6-35b-a3b/compile/mixed_g.json`, `campaigns/qwen3.6-35b-a3b/compile/mixed_a.json`, `campaigns/qwen3.6-35b-a3b/compile/mixed_ga.json`
