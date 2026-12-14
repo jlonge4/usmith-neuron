@@ -246,12 +246,6 @@ def moe_prefill_experts(x, idx, aff_k, w_gu, w_d, w_sgu, w_sd, w_sgate, tag: str
     routed = nl.ndarray((T * K, H), dtype=nl.bfloat16, buffer=nl.hbm, name=f"{tag}_routed")
     skip = nisa.oob_mode.skip
 
-    def hw(i):
-        """Expert weights on hardware DGE (Sync / Scalar queues): with the default every block's weights
-        (768 KB) and token gather (512 KB) shared the one software-DGE queue at ~133 GB/s, which bound the
-        block loop (profile 2026-12-14). The gather and the routed store stay on software DGE."""
-        return {"dge_mode": nisa.dge_mode.hwdge, "engine": nisa.engine.sync if i % 2 == 0 else nisa.engine.scalar}
-
     # Per block: the expert's weights (the floor bytes; 4 KB / partition), its tokens' rows (4 KB each,
     # pads skipped) and the store of its rows (4 KB each). Four large DMAs per block are inherent to a
     # blockwise MoE; everything per-block that is small comes from the SBUF tables.
@@ -260,10 +254,10 @@ def moe_prefill_experts(x, idx, aff_k, w_gu, w_d, w_sgu, w_sd, w_sgate, tag: str
         e_sb = b2e[0:1, n:n + 1]
         wgu = nl.ndarray((P, J * 2 * I), dtype=w_gu.dtype, buffer=nl.sbuf, name=f"{t}_wgu")
         nisa.dma_copy(dst=wgu, src=w_gu.ap(pattern=[[J * 2 * I, P], [1, J * 2 * I]], offset=0,  # dma-lint: allowed
-                                           scalar_offset=e_sb), oob_mode=skip, **hw(n))
+                                           scalar_offset=e_sb), oob_mode=skip)
         wd = nl.ndarray((I, H), dtype=w_d.dtype, buffer=nl.sbuf, name=f"{t}_wd")
         nisa.dma_copy(dst=wd, src=w_d.ap(pattern=[[H, I], [1, H]], offset=0, scalar_offset=e_sb),  # dma-lint: allowed
-                      oob_mode=skip, **hw(n + 1))
+                      oob_mode=skip)
         xg = nl.ndarray((P, H), dtype=x.dtype, buffer=nl.sbuf, name=f"{t}_x")
         nisa.dma_copy(dst=xg, src=x.ap(pattern=[[H, P], [1, H]], offset=0, vector_offset=tok_T[0:P, n:n + 1],  # dma-lint: allowed
                                        indirect_dim=0), oob_mode=skip)
