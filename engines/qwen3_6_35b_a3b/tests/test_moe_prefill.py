@@ -24,6 +24,14 @@ H, I, K, B = 2048, 64, 8, 128
 
 
 def _copy_out(src, rows, cols, dtype, name):
+    """SBUF [rows <= 128, cols] tile -> shared-HBM NEFF output."""
+    o = nl.ndarray((rows, cols), dtype=dtype, buffer=nl.shared_hbm, name=name)  # hbm-lint: allowed (NEFF entry argument)
+    nisa.dma_copy(dst=o, src=src)
+    return o
+
+
+def _copy_rows(src, rows, cols, dtype, name):
+    """HBM [rows, cols] -> shared-HBM NEFF output, through SBUF in 128-row tiles."""
     o = nl.ndarray((rows, cols), dtype=dtype, buffer=nl.shared_hbm, name=name)  # hbm-lint: allowed (NEFF entry argument)
     for r0 in range(0, rows, 128):
         n = min(128, rows - r0)
@@ -33,22 +41,24 @@ def _copy_out(src, rows, cols, dtype, name):
     return o
 
 
-def _metadata_golden(idx, E):
+def _metadata_golden(idx, aff, E):
+    """Block-transposed tables [B, N] (column n = block n) and the block -> expert row."""
     T = idx.shape[0]
     N = T * K // B + E
     cnt = np.bincount(idx.reshape(-1), minlength=E)
     nb = -(-cnt // B)
     fill = np.concatenate([[0], np.cumsum(nb)[:-1]]) * B
-    slot = np.full(N * B, T * K)
-    tok = np.full(N * B, T)
+    slot = np.full((B, N), T * K)
+    af = np.zeros((B, N), np.float32)
     for t in range(T):
         for j in range(K):
             e = idx[t, j]
-            slot[fill[e]], tok[fill[e]] = t * K + j, t
+            n, p = divmod(int(fill[e]), B)
+            slot[p, n], af[p, n] = t * K + j, aff[t, j]
             fill[e] += 1
     b2e = np.full(N, E)
     b2e[: nb.sum()] = np.repeat(np.arange(E), nb)
-    return slot, tok, b2e, int(nb.sum())
+    return slot, slot // K, af, b2e, int(nb.sum())
 
 
 def _idx(rng, T, E, skew):
@@ -63,18 +73,21 @@ def test_routing_metadata_exact(T, E, skew):
     N = T * K // B + E
 
     @nki.jit
-    def k(idx):
-        s, t, b = routing_metadata(idx, T, K, E, B)
-        return (_copy_out(s, N * B, 1, nl.int32, "os"), _copy_out(t, N * B, 1, nl.int32, "ot"),
-                _copy_out(b, N, 1, nl.int32, "ob"))
+    def k(idx, aff):
+        s, t, a, b = routing_metadata(idx, aff, T, K, E)
+        return (_copy_out(s, B, N, nl.int32, "os"), _copy_out(t, B, N, nl.int32, "ot"),
+                _copy_out(a, B, N, nl.float32, "oa"), _copy_out(b, 1, N, nl.int32, "ob"))
 
-    idx = _idx(np.random.default_rng(1), T, E, skew)
-    s, t, b = [np.asarray(a).reshape(-1) for a in nki.simulate(k)(idx)]
-    gs, gt, gb, used = _metadata_golden(idx, E)
+    rng = np.random.default_rng(1)
+    idx = _idx(rng, T, E, skew)
+    aff = rng.random((T, K)).astype(np.float32)
+    s, t, a, b = [np.asarray(v) for v in nki.simulate(k)(idx, aff)]
+    gs, gt, ga, gb, used = _metadata_golden(idx, aff, E)
     assert used <= N
-    np.testing.assert_array_equal(b, gb)
+    np.testing.assert_array_equal(b.reshape(-1), gb)
     np.testing.assert_array_equal(s, gs)
     np.testing.assert_array_equal(t, gt)
+    np.testing.assert_array_equal(a, ga)
 
 
 def _silu(v):
@@ -116,7 +129,7 @@ def test_moe_prefill_experts(skew):
     @nki.jit
     def k(x, idx, aff, wgu, wd, wsgu, wsd, wsg):
         y = moe_prefill_experts(x, idx, aff, wgu, wd, wsgu, wsd, wsg)
-        return _copy_out(y, T, H, nl.bfloat16, "y")
+        return _copy_rows(y, T, H, nl.bfloat16, "y")
 
     rng = np.random.default_rng(2)
     x = rng.standard_normal((T, H)).astype(BF)
