@@ -230,13 +230,25 @@ def gdn_mixed_mixer(qkv_c, z_c, b_c, a_c, qkv_d, z_d, b_d, a_d, conv_w, dt_bias,
     ``chunk_len`` [1, 1] int32: the chunk's real length (<= chunk, the bucket). Pad rows leave both
     states alone (T010): their gates are zeroed and the conv state is the last 3 real raw inputs.
     Pad-row outputs are not meaningful."""
-    cc = 2 * hk * dk + hv * dv
     y_d, conv_d_new, rec_d_new = gdn_decode_mixer(
         qkv_d, z_d, b_d, a_d, conv_w, dt_bias, a_log, norm_w, conv_state_d, rec_state_d,
         bsz, hk, hv, dk, dv)
 
+    y_c, conv_c_new, rec_c_out = gdn_chunk_body(qkv_c, z_c, b_c, a_c, conv_w, dt_bias, a_log, norm_w,
+                                                conv_state_c, rec_state_c, mask_pack, chunk_len,
+                                                chunk, hk, hv, dk, dv, "c")
+    return y_c, y_d, conv_c_new, rec_c_out, conv_d_new, rec_d_new
+
+
+def gdn_chunk_body(qkv_c, z_c, b_c, a_c, conv_w, dt_bias, a_log, norm_w, conv_state_c, rec_state_c,
+                   mask_pack, chunk_len, chunk: int, hk: int, hv: int, dk: int, dv: int, tag: str):
+    """The chunk path as a traced body: conv prefill (continuing from the 3-token state) -> L2-norm q/k
+    -> gates (zeroed past ``chunk_len``, T010) -> gdn_cte -> gated norm. Returns (y [chunk, Hv*Dv],
+    conv_state [cc, 3], rec_state [1, Hv, Dk, Dv]). ``tag`` prefixes its buffer names; called from a step
+    kernel inside ``private_shared_hbm`` its outputs are private HBM."""
+    cc = 2 * hk * dk + hv * dv
     # raw conv input: the chunk continues from the 3-token state
-    ext = nl.ndarray((1, cc, 3 + chunk), dtype=qkv_c.dtype, buffer=nl.hbm, name="c_ext")
+    ext = nl.ndarray((1, cc, 3 + chunk), dtype=qkv_c.dtype, buffer=nl.hbm, name=f"{tag}_ext")
     nisa.dma_copy(dst=ext[0, 0:cc, 0:3], src=conv_state_c)
     qkv_flat = qkv_c.reshape((chunk, cc))
     for ct in nl.affine_range(cc // 128):
@@ -245,15 +257,15 @@ def gdn_mixed_mixer(qkv_c, z_c, b_c, a_c, qkv_d, z_d, b_d, a_d, conv_w, dt_bias,
         nisa.dma_copy(dst=ext[0, ct * 128:(ct + 1) * 128, 3:3 + chunk], src=xt)
     conv_c, _new4_c = _conv_prefill(ext, conv_w)
 
-    q = nl.ndarray((1, hk, chunk, dk), dtype=qkv_c.dtype, buffer=nl.hbm, name="c_q")
-    k = nl.ndarray((1, hk, chunk, dk), dtype=qkv_c.dtype, buffer=nl.hbm, name="c_k")
-    v = nl.ndarray((1, hv, chunk, dv), dtype=qkv_c.dtype, buffer=nl.hbm, name="c_v")
+    q = nl.ndarray((1, hk, chunk, dk), dtype=qkv_c.dtype, buffer=nl.hbm, name=f"{tag}_q")
+    k = nl.ndarray((1, hk, chunk, dk), dtype=qkv_c.dtype, buffer=nl.hbm, name=f"{tag}_k")
+    v = nl.ndarray((1, hv, chunk, dv), dtype=qkv_c.dtype, buffer=nl.hbm, name=f"{tag}_v")
     _norm_heads(conv_c, 0, hk, 3 + chunk, chunk, dk, q, 1e-6, 128, "q")
     _norm_heads(conv_c, hk * dk, hk, 3 + chunk, chunk, dk, k, 1e-6, 128, "k")
     _copy_heads(conv_c, 2 * hk * dk, hv, chunk, dv, v, 128)
 
-    g = nl.ndarray((1, hv, chunk), dtype=nl.float32, buffer=nl.hbm, name="c_g")
-    beta = nl.ndarray((1, hv, chunk), dtype=nl.float32, buffer=nl.hbm, name="c_beta")
+    g = nl.ndarray((1, hv, chunk), dtype=nl.float32, buffer=nl.hbm, name=f"{tag}_g")
+    beta = nl.ndarray((1, hv, chunk), dtype=nl.float32, buffer=nl.hbm, name=f"{tag}_beta")
     _gates(b_c, a_c, dt_bias, a_log, hv, chunk, g, beta, 128, chunk_len)
     o_c, rec_c_new = _gdn_cte(q, k, v, g, beta, scale=dk ** -0.5, mask_pack=mask_pack,
                               recurrent_state=rec_state_c.reshape((1, hv, dk, dv)))
@@ -263,20 +275,20 @@ def gdn_mixed_mixer(qkv_c, z_c, b_c, a_c, qkv_d, z_d, b_d, a_d, conv_w, dt_bias,
     conv_c_new = nl.ndarray((cc, 3), dtype=qkv_c.dtype, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
     # conv state = raw inputs of the last 3 real tokens: rows [len, len + 3) of the token-major
     # [old state (3 rows) | chunk] staging buffer (covers len < 3, where old state rows remain)
-    seq = nl.ndarray((3 + chunk, cc), dtype=qkv_c.dtype, buffer=nl.hbm, name="c_seq")
-    old = nl.ndarray((3, cc), dtype=qkv_c.dtype, buffer=nl.sbuf, name="c_old")
+    seq = nl.ndarray((3 + chunk, cc), dtype=qkv_c.dtype, buffer=nl.hbm, name=f"{tag}_seq")
+    old = nl.ndarray((3, cc), dtype=qkv_c.dtype, buffer=nl.sbuf, name=f"{tag}_old")
     nisa.dma_copy(dst=old, src=conv_state_c.ap(pattern=[[1, 3], [3, cc]], offset=0))
     nisa.dma_copy(dst=seq[0:3, 0:cc], src=old)
     for s0 in range(0, chunk, 128):
         tl = min(128, chunk - s0)
-        rows = nl.ndarray((tl, cc), dtype=qkv_c.dtype, buffer=nl.sbuf, name=f"c_rows{s0}")
+        rows = nl.ndarray((tl, cc), dtype=qkv_c.dtype, buffer=nl.sbuf, name=f"{tag}_rows{s0}")
         nisa.dma_copy(dst=rows, src=qkv_flat[s0:s0 + tl, 0:cc])
         nisa.dma_copy(dst=seq[3 + s0:3 + s0 + tl, 0:cc], src=rows)
-    li = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf, name="c_len")
+    li = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf, name=f"{tag}_len")
     nisa.dma_copy(dst=li, src=chunk_len)
-    last = nl.ndarray((3, cc), dtype=qkv_c.dtype, buffer=nl.sbuf, name="c_last")
+    last = nl.ndarray((3, cc), dtype=qkv_c.dtype, buffer=nl.sbuf, name=f"{tag}_last")
     nisa.dma_copy(dst=last, src=seq.ap(pattern=[[cc, 3], [1, cc]], offset=0, scalar_offset=li))
     nisa.dma_copy(dst=conv_c_new.ap(pattern=[[1, 3], [3, cc]], offset=0), src=last)
     rec_c_out = nl.ndarray((1, hv, dk, dv), dtype=nl.float32, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
     nisa.dma_copy(dst=rec_c_out, src=rec_c_new)
-    return y_c, y_d, conv_c_new, rec_c_out, conv_d_new, rec_d_new
+    return y_c, conv_c_new, rec_c_out

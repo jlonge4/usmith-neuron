@@ -81,26 +81,11 @@ def attention_mixed_mixer(qgate_c, k_c, v_c, slots_c, prior_idx_c, prior_len_c,
 
     Positions enter only through the precomputed ``cos_*``/``sin_*`` tables.
     """
-    scale = d ** -0.5
     dt = qgate_c.dtype
     y_c = nl.ndarray((chunk, hq * d), dtype=dt, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
     y_d = nl.ndarray((bsz, hq * d), dtype=dt, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
-    q_cte_c = nl.ndarray((hq, chunk, d), dtype=dt, buffer=nl.hbm, name="qc")
-    stage_c = nl.ndarray((hq, chunk, d), dtype=dt, buffer=nl.hbm, name="sc")
-    flat_c = nl.ndarray((chunk, hq * d), dtype=dt, buffer=nl.hbm, name="fc")
-    tile_c = nl.ndarray((128, hq * d), dtype=nl.float32, buffer=nl.sbuf, name="tc")
-    gtile_c = nl.ndarray((128, hq * d), dtype=nl.float32, buffer=nl.sbuf, name="tcg")
-
-    # chunk: qk prep, cache write, prefix gather, attention, gated epilogue
-    q_c, kq_c, gate_c = _qk(qgate_c, k_c, q_w, k_w, cos_c, sin_c, 1e-6, "c")
-    _kv(kq_c, v_c, slots_c, k_cache_c, v_cache_c)
-    for h in nl.affine_range(hq):
-        nisa.dma_copy(dst=q_cte_c[h, 0:chunk, 0:d], src=q_c[0:chunk, h * d:(h + 1) * d])
-    pk_c = _gather(k_cache_c, prior_idx_c).reshape((1, prior_c, d))
-    pv_c = _gather(v_cache_c, prior_idx_c).reshape((1, prior_c, d))
-    o_c = _attn(q_cte_c, kq_c.reshape((1, chunk, d)), v_c.reshape((1, chunk, d)),
-                pk_c, pv_c, prior_len_c.reshape((1,)), scale, chunk)
-    _epilogue(o_c, gate_c, y_c, stage_c, flat_c, tile_c, gtile_c, chunk, hq, d)
+    attention_chunk_body(qgate_c, k_c, v_c, slots_c, prior_idx_c, prior_len_c, q_w, k_w, cos_c, sin_c,
+                         k_cache_c, v_cache_c, y_c, chunk, hq, d, prior_c, "c")
 
     # decode rows: one attention call per row (different prior lengths)
     attention_decode_body(qgate_d, k_d, v_d, slots_d, prior_idx_d, prior_len_d, q_w, k_w, cos_d, sin_d,
@@ -131,3 +116,29 @@ def attention_decode_body(qgate_d, k_d, v_d, slots_d, prior_idx_d, prior_len_d, 
         _epilogue(o_r, gate_d[r:r + 1, 0:hq * d], y_d[r:r + 1, 0:hq * d],
                   stage_r, flat_r, tile_r, gtile_r, 1, hq, d)
     return y_d
+
+
+def attention_chunk_body(qgate_c, k_c, v_c, slots_c, prior_idx_c, prior_len_c, q_w, k_w, cos_c, sin_c,
+                         k_cache, v_cache, y_c, chunk: int, hq: int, d: int, prior_c: int, tag: str):
+    """The chunk path as a traced body: qk norm/rope -> paged KV write -> prefix gather ->
+    attention_cte (prefix + causal chunk) -> gated epilogue into y_c [chunk, hq*d] (pre-o_proj).
+    ``tag`` prefixes its buffer names (one call per layer in a step program). Pad rows past the real
+    length are causal-after every real row, so they cannot change a real row; their K/V go to the
+    slots the caller gives them (a scratch slot)."""
+    dt = qgate_c.dtype
+    scale = d ** -0.5
+    q_cte = nl.ndarray((hq, chunk, d), dtype=dt, buffer=nl.hbm, name=f"{tag}_qc")
+    stage = nl.ndarray((hq, chunk, d), dtype=dt, buffer=nl.hbm, name=f"{tag}_sc")
+    flat = nl.ndarray((chunk, hq * d), dtype=dt, buffer=nl.hbm, name=f"{tag}_fc")
+    tile = nl.ndarray((128, hq * d), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_tc")
+    gtile = nl.ndarray((128, hq * d), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_tcg")
+    q, kq, gate = _qk(qgate_c, k_c, q_w, k_w, cos_c, sin_c, 1e-6, tag)
+    _kv(kq, v_c, slots_c, k_cache, v_cache)
+    for h in nl.affine_range(hq):
+        nisa.dma_copy(dst=q_cte[h, 0:chunk, 0:d], src=q[0:chunk, h * d:(h + 1) * d])
+    pk = _gather(k_cache, prior_idx_c).reshape((1, prior_c, d))
+    pv = _gather(v_cache, prior_idx_c).reshape((1, prior_c, d))
+    o = _attn(q_cte, kq.reshape((1, chunk, d)), v_c.reshape((1, chunk, d)), pk, pv,
+              prior_len_c.reshape((1,)), scale, chunk)
+    _epilogue(o, gate, y_c, stage, flat, tile, gtile, chunk, hq, d)
+    return y_c

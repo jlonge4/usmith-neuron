@@ -320,7 +320,7 @@ def prep_body(tokens, positions, embed, cos_table, sin_table):
         return gather(embed, 0, tokens), gather(cos_table, 0, positions), gather(sin_table, 0, positions)
 
 
-def head_body(h, B, group, norm1p, lm_head, vocab_base):
+def head_body(h, B, group, norm1p, lm_head, vocab_base, tp: int = TP):
     """Final norm, this rank's vocab columns (fp32 logits), local max, all-gather of (max, global index),
     global argmax. Ties across ranks pick the lowest index. vocab_base [1, 1] fp32 = rank * V/TP."""
     from nkilib.core.max.cascaded_max import cascaded_max
@@ -339,16 +339,16 @@ def head_body(h, B, group, norm1p, lm_head, vocab_base):
     nisa.dma_copy(dst=vb, src=vocab_base.ap(pattern=[[0, B], [1, 1]], offset=0))
     gi = nl.ndarray((B, 1), dtype=nl.float32, buffer=nl.sbuf, name="head_gi")
     nisa.tensor_tensor(gi, ix, vb, nl.add)
-    gv = nl.ndarray((B, TP), dtype=nl.float32, buffer=nl.sbuf, name="head_gv")
-    gx = nl.ndarray((B, TP), dtype=nl.float32, buffer=nl.sbuf, name="head_gx")
+    gv = nl.ndarray((B, tp), dtype=nl.float32, buffer=nl.sbuf, name="head_gv")
+    gx = nl.ndarray((B, tp), dtype=nl.float32, buffer=nl.sbuf, name="head_gx")
     ncc.all_gather(srcs=[v], dsts=[gv], replica_group=group, collective_dim=1)
     ncc.all_gather(srcs=[gi], dsts=[gx], replica_group=group, collective_dim=1)
     mx = nl.max(gv, axis=1, keepdims=True)
-    eq = nl.ndarray((B, TP), dtype=nl.float32, buffer=nl.sbuf, name="head_eq")
+    eq = nl.ndarray((B, tp), dtype=nl.float32, buffer=nl.sbuf, name="head_eq")
     nisa.tensor_scalar(dst=eq, data=gv, op0=nl.equal, operand0=mx)
-    d = nl.ndarray((B, TP), dtype=nl.float32, buffer=nl.sbuf, name="head_d")
+    d = nl.ndarray((B, tp), dtype=nl.float32, buffer=nl.sbuf, name="head_d")
     nisa.tensor_scalar(dst=d, data=gx, op0=nl.subtract, operand0=HEAD_BIG)
-    c = nl.ndarray((B, TP), dtype=nl.float32, buffer=nl.sbuf, name="head_c")
+    c = nl.ndarray((B, tp), dtype=nl.float32, buffer=nl.sbuf, name="head_c")
     nisa.tensor_tensor(dst=c, data1=d, data2=eq, op=nl.multiply)
     nisa.tensor_scalar(dst=c, data=c, op0=nl.add, operand0=HEAD_BIG)
     best = nl.min(c, axis=1, keepdims=True)

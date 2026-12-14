@@ -5,7 +5,7 @@ Splits the per-head [q | gate] layout of ``q_proj``, applies the Qwen3.5 RMSNorm
 head, and returns ``q``, ``k`` and the output gate. The attention core
 (``attention_cte``) consumes the normalized/rotated q and k.
 
-Shapes: T <= 128 tokens (a chunk or the decode rows), head_dim 256, rotary dim
+Shapes: T tokens in 128-row tiles (a chunk or the decode rows), head_dim 256, rotary dim
 64 (rotate_half inside those 64), q heads 2, kv heads 1 per rank.
 """
 from __future__ import annotations
@@ -73,17 +73,20 @@ def qk_norm_rope_gated(qgate, k, q_w, k_w, cos, sin, eps: float = 1e-6, tag: str
     gate_out = nl.ndarray((T, hq * D), dtype=qgate.dtype, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
     k_out = nl.ndarray((T, hkv * D), dtype=k.dtype, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
 
-    for h in nl.affine_range(hq):
-        base = h * 2 * D
-        y = _norm_rope_tile(qgate.slice(dim=1, start=base, end=base + D), q_w, cos, sin, eps, T, D, rot, f"{tag}q{h}")
-        nisa.dma_copy(dst=q_out.slice(dim=1, start=h * D, end=(h + 1) * D), src=y)
-        # the gate bypasses the norm and rotary
-        g = nl.ndarray((T, D), dtype=qgate.dtype, buffer=nl.sbuf, name=f"{tag}g{h}")
-        nisa.dma_copy(dst=g, src=qgate.slice(dim=1, start=base + D, end=base + 2 * D))
-        nisa.dma_copy(dst=gate_out.slice(dim=1, start=h * D, end=(h + 1) * D), src=g)
-
-    for h in nl.affine_range(hkv):
-        y = _norm_rope_tile(k.slice(dim=1, start=h * D, end=(h + 1) * D), k_w, cos, sin, eps, T, D, rot, f"{tag}k{h}")
-        nisa.dma_copy(dst=k_out.slice(dim=1, start=h * D, end=(h + 1) * D), src=y)
+    for r0 in range(0, T, 128):  # SBUF tiles hold at most 128 token rows
+        tt = min(128, T - r0)
+        rt = f"{tag}r{r0}" if T > 128 else tag
+        cs, sn = cos[r0:r0 + tt, 0:rot // 2], sin[r0:r0 + tt, 0:rot // 2]
+        for h in nl.affine_range(hq):
+            base = h * 2 * D
+            y = _norm_rope_tile(qgate[r0:r0 + tt, base:base + D], q_w, cs, sn, eps, tt, D, rot, f"{rt}q{h}")
+            nisa.dma_copy(dst=q_out[r0:r0 + tt, h * D:(h + 1) * D], src=y)
+            # the gate bypasses the norm and rotary
+            g = nl.ndarray((tt, D), dtype=qgate.dtype, buffer=nl.sbuf, name=f"{rt}g{h}")
+            nisa.dma_copy(dst=g, src=qgate[r0:r0 + tt, base + D:base + 2 * D])
+            nisa.dma_copy(dst=gate_out[r0:r0 + tt, h * D:(h + 1) * D], src=g)
+        for h in nl.affine_range(hkv):
+            y = _norm_rope_tile(k[r0:r0 + tt, h * D:(h + 1) * D], k_w, cs, sn, eps, tt, D, rot, f"{rt}k{h}")
+            nisa.dma_copy(dst=k_out[r0:r0 + tt, h * D:(h + 1) * D], src=y)
 
     return q_out, k_out, gate_out

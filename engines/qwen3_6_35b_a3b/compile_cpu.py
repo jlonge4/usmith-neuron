@@ -150,10 +150,42 @@ def _moe_prefill(T=1024):
     ), {"top_k": k}
 
 
+def _prefill(kinds, T=1024, prior=128):
+    """Prefill step program at real TP8 per-rank shapes, except a 4096-row vocab (the head code is the
+    same; a 248320-row embedding does not fit this box). Weight values are zeros: compile only."""
+    import ml_dtypes
+    from nkilib.experimental.gdn.gdn_cte_utils import build_mask_pack
+
+    from engines.qwen3_6_35b_a3b.kernels.prefill import load_prefill
+    bf = ml_dtypes.bfloat16
+    D, CONV, HV, DK, DV, HQ, HD, E, IE, V, S, SLOTS = 2048, 1024, 4, 128, 128, 2, 256, 256, 64, 4096, 4, 4096
+    z = lambda shape, dt=bf: np.zeros(shape, dt)  # noqa: E731
+    args = [np.arange(T, dtype=np.int32), np.arange(prior, prior + T, dtype=np.int32), np.array([[T]], np.int32),
+            z((V, D)), z((4096, 32), np.float32), z((4096, 32), np.float32), np.arange(prior, prior + T, dtype=np.int32),
+            np.arange(prior, dtype=np.int32), np.array([prior], np.int32), np.array([1], np.int32),
+            build_mask_pack().astype(np.float32), z((1, D), np.float32), z((D, V // 8)), z((1, 1), np.float32)]
+    weights, states = [], []
+    for kind in kinds:
+        if kind == "g":
+            weights += [z((1, D), np.float32), z((D, 1544)), z((CONV, 4)), z((HV,), np.float32), z((HV,), np.float32),
+                        z((DV,)), z((HV * DV, D))]
+            states += [z((S, CONV, 3)), z((S, HV, DK, DV), np.float32)]
+        else:
+            weights += [z((1, D), np.float32), z((D, HQ * 2 * HD + 2 * HD)), z((HD,)), z((HD,)), z((HQ * HD, D))]
+            states += [z((SLOTS, HD)), z((SLOTS, HD))]
+        weights += [z((1, D), np.float32), z((D, E)), z((1, E), np.float32), z((E, D, 2, IE)), z((E, IE, D)),
+                    z((D, 2 * IE)), z((IE, D)), z((1, D), np.float32)]
+    out = os.path.join("build", "compile", "src")
+    os.makedirs(out, exist_ok=True)
+    return load_prefill(list(kinds), T, prior, out), tuple(args + weights + states), {}
+
+
 CASES = {"qk_norm_rope": _qk_norm_rope, "gdn_tkg": _gdn, "attention_cte": _attention,
          "moe_tkg": _moe, "gdn_mixed": _gdn_mixed, "attention_mixed": _attention_mixed,
          "moe_mixed": _moe_mixed, "moe_prefill": _moe_prefill,
-         "moe_prefill_t256": lambda: _moe_prefill(256)}
+         "moe_prefill_t256": lambda: _moe_prefill(256),
+         "prefill_g": lambda: _prefill("g"), "prefill_a": lambda: _prefill("a"),
+         "prefill_ga": lambda: _prefill("ga")}
 
 
 def main():
