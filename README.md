@@ -51,25 +51,14 @@ dropped or reverted); hooks and `usmith audit` enforce the rules in `methodology
 
 ## Enablement time
 
-Agent time to bring up each engine, from commit, tactic and bench timestamps grouped into sessions
-(a gap of more than 90 minutes starts a new session). These are lower bounds: time before a session's
-first commit is not recorded. The CPU agent runs on a small AWS Lightsail instance (about 1 GB of RAM,
-no accelerator): NKI simulator, `neuronx-cc` on CPU, HF goldens. The device agent works on the
+Agent time to bring up each engine, from commit and bench timestamps (lower bounds). The CPU agent runs
+on a small CPU-only instance (NKI simulator, `neuronx-cc` on CPU, HF goldens); the device agent on a
 trn2.3xlarge.
 
-| model | CPU agent | device agent | calendar | first end-to-end serving | same-box comparison |
-|---|---|---|---|---|---|
-| Qwen3-8B | none (started on device) | ~13.7 h over 8 sessions | 2026-12-09 to 2026-12-12 | by 2026-12-10 13:36 (earlier history is not in this repo) | 2026-12-14 (rerun with a better vllm-neuron config pending) |
-| Qwen3.6-35B-A3B | ~5.4 h over 3 sessions | ~6.8 h over 3 sessions | 2026-12-12 to 2026-12-14 | 2026-12-14 08:06, ~7.4 h of agent time after the first CPU session started | 2026-12-14 14:31 |
-
-Qwen3.6-35B-A3B sessions (US Eastern):
-- CPU 2026-12-12, ~3.1 h: onboarding brief to golden references and CPU-compiled kernels (DeepSeek V4.1
-  Flash in Claude Code, $1.35, 56 min of API time).
-- Device 2026-12-12 21:45 to 23:16, ~1.5 h: 16 kernel tests on device, fused TP8 decode step.
-- CPU 2026-12-13 09:41 to 10:25 and 22:11 to 23:45, ~2.3 h: MoE prefill and decode kernels, routing off
-  the weight-load path, DeltaNet DMA collapse, prefill-only and mixed programs (T016 to T021).
-- Device 2026-12-14 07:36 to 11:38 and 13:13 to 14:31, ~5.3 h: 40-layer programs, end-to-end serving,
-  decode B>1 and prefill fixes (T022 to T032), same-box vllm-neuron runs.
+| model | CPU agent | device agent | calendar |
+|---|---|---|---|
+| Qwen3-8B | none (started on device) | ~13.7 h | 2026-12-09 to 2026-12-12 |
+| Qwen3.6-35B-A3B | ~5.4 h | ~6.8 h | 2026-12-12 to 2026-12-14 |
 
 ## How a decode step runs on device (Qwen3-8B)
 
