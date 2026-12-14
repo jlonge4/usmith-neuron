@@ -230,3 +230,25 @@ Next: device check of the gather path + g/gg timing; prefill-only program (C=102
 bench TTFT vs vllm-neuron PR #68 (228.9 ms); DeltaNet per-head DMA collapse (decode proposal 2);
 DMA-count lint (proposal "Harness").
 
+
+## 2026-12-14 Prefill-only program, routing off the decode load path
+
+* `kernels/prefill.py` (T019): one chunk of one sequence per NEFF. Row-tiled RMSNorm, token-tiled
+  GEMM (each 512-column weight block loaded once for all token tiles), 128-row all-reduce, head on the
+  last real row. DeltaNet/attention chunk paths extracted to `gdn_chunk_body` / `attention_chunk_body`.
+  Simulator (TP2, E=128, 200 real of 256 rows, warm prefix/state): DeltaNet layer h rel L2 7.65e-3,
+  rec 4.9e-3, conv 0-1 bf16 ulp of 3072; attention layer h 8.98e-3, K/V rows ~1e-4. Router near-tie
+  rows (8th/9th gap < 0.5%) are excluded from the h check (T011). CPU compile at C=1024, TP8 shapes:
+  g 51 s / 1.16 MB, a 41 s / 1.03 MB, ga 100 s / 2.08 MB, peak <= 605 MB.
+* `qk_norm_rope.py` tiled over 128 rows: a 256-row chunk hit the SBUF partition limit (all earlier
+  tests used 128-token chunks).
+* Issue #6 comment 2026-12-14 00:56 (Modal small-batch MoE notes), item 1 (T018): `moe_decode`
+  issues the shared-expert weights, x^T, x and the gate row before the router; router_topk writes
+  indices and eager affinities to SBUF (LNC1: plain tensor_copy) instead of HBM + reload. B=1 reads
+  them in place; B>1 flattens [B, K] to one partition with B one-hot selector matmuls. Step `gather`
+  path uses it. Simulator: B=1/8 with HBM ids and with the router, all pass.
+* CPU compile of the decode step on the `gather` path (8-rank simulate OOMs here): g B=1 12 s, ga B=1
+  8 s, g B=8 11 s. B=8 first failed: an engine op may write a 1-partition slice only at partition
+  0/32/64/96 (`tensor_copy` into `out[b:b+1]`); the simulator accepts it. Rows b > 0 now go through
+  partition 0 and one 4 KB SBUF DMA.
+* Harness feedback PR #11 (lint budgets, repeated-small-DMA message, lint_dims.json, large_memory).

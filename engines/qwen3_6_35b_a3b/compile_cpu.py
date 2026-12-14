@@ -150,6 +150,27 @@ def _moe_prefill(T=1024):
     ), {"top_k": k}
 
 
+def _layer_zeros(kinds):
+    """Zero weights and state tensors for the layers in ``kinds`` at real TP8 per-rank shapes, in the
+    step/prefill entry order (``step.layer_args``)."""
+    import ml_dtypes
+    bf = ml_dtypes.bfloat16
+    D, CONV, HV, DK, DV, HQ, HD, E, IE, S, SLOTS = 2048, 1024, 4, 128, 128, 2, 256, 256, 64, 9, 4096
+    z = lambda shape, dt=bf: np.zeros(shape, dt)  # noqa: E731
+    weights, states = [], []
+    for kind in kinds:
+        if kind == "g":
+            weights += [z((1, D), np.float32), z((D, 1544)), z((CONV, 4)), z((HV,), np.float32), z((HV,), np.float32),
+                        z((DV,)), z((HV * DV, D))]
+            states += [z((S, CONV, 3)), z((S, HV, DK, DV), np.float32)]
+        else:
+            weights += [z((1, D), np.float32), z((D, HQ * 2 * HD + 2 * HD)), z((HD,)), z((HD,)), z((HQ * HD, D))]
+            states += [z((SLOTS, HD)), z((SLOTS, HD))]
+        weights += [z((1, D), np.float32), z((D, E)), z((1, E), np.float32), z((E, D, 2, IE)), z((E, IE, D)),
+                    z((D, 2 * IE)), z((IE, D)), z((1, D), np.float32)]
+    return weights, states
+
+
 def _prefill(kinds, T=1024, prior=128):
     """Prefill step program at real TP8 per-rank shapes, except a 4096-row vocab (the head code is the
     same; a 248320-row embedding does not fit this box). Weight values are zeros: compile only."""
@@ -164,20 +185,28 @@ def _prefill(kinds, T=1024, prior=128):
             z((V, D)), z((4096, 32), np.float32), z((4096, 32), np.float32), np.arange(prior, prior + T, dtype=np.int32),
             np.arange(prior, dtype=np.int32), np.array([prior], np.int32), np.array([1], np.int32),
             build_mask_pack().astype(np.float32), z((1, D), np.float32), z((D, V // 8)), z((1, 1), np.float32)]
-    weights, states = [], []
-    for kind in kinds:
-        if kind == "g":
-            weights += [z((1, D), np.float32), z((D, 1544)), z((CONV, 4)), z((HV,), np.float32), z((HV,), np.float32),
-                        z((DV,)), z((HV * DV, D))]
-            states += [z((S, CONV, 3)), z((S, HV, DK, DV), np.float32)]
-        else:
-            weights += [z((1, D), np.float32), z((D, HQ * 2 * HD + 2 * HD)), z((HD,)), z((HD,)), z((HQ * HD, D))]
-            states += [z((SLOTS, HD)), z((SLOTS, HD))]
-        weights += [z((1, D), np.float32), z((D, E)), z((1, E), np.float32), z((E, D, 2, IE)), z((E, IE, D)),
-                    z((D, 2 * IE)), z((IE, D)), z((1, D), np.float32)]
+    weights, states = _layer_zeros(kinds)
     out = os.path.join("build", "compile", "src")
     os.makedirs(out, exist_ok=True)
     return load_prefill(list(kinds), T, prior, out), tuple(args + weights + states), {}
+
+
+def _step(kinds, moe="gather", B=1, prior=128):
+    """Decode step at real TP8 per-rank shapes (4096-row vocab as in ``_prefill``), MoE path ``moe``."""
+    import ml_dtypes
+
+    from engines.qwen3_6_35b_a3b.kernels import step
+    step.MOE_IMPL = moe  # read by moe_block at trace time
+    bf = ml_dtypes.bfloat16
+    D, V = 2048, 4096
+    args = [np.zeros(B, np.int32), np.full(B, prior, np.int32), np.zeros((V, D), bf),
+            np.zeros((4096, 32), np.float32), np.zeros((4096, 32), np.float32), np.arange(prior, prior + B, dtype=np.int32),
+            np.tile(np.arange(prior, dtype=np.int32), (B, 1)), np.full(B, prior, np.int32), np.arange(1, B + 1, dtype=np.int32),
+            np.zeros((1, D), np.float32), np.zeros((D, V // 8), bf), np.zeros((1, 1), np.float32)]
+    weights, states = _layer_zeros(kinds)
+    out = os.path.join("build", "compile", "src")
+    os.makedirs(out, exist_ok=True)
+    return step.load_step(list(kinds), B, prior, out), tuple(args + weights + states), {}
 
 
 CASES = {"qk_norm_rope": _qk_norm_rope, "gdn_tkg": _gdn, "attention_cte": _attention,
@@ -185,7 +214,9 @@ CASES = {"qk_norm_rope": _qk_norm_rope, "gdn_tkg": _gdn, "attention_cte": _atten
          "moe_mixed": _moe_mixed, "moe_prefill": _moe_prefill,
          "moe_prefill_t256": lambda: _moe_prefill(256),
          "prefill_g": lambda: _prefill("g"), "prefill_a": lambda: _prefill("a"),
-         "prefill_ga": lambda: _prefill("ga")}
+         "prefill_ga": lambda: _prefill("ga"),
+         "step_g_gather": lambda: _step("g"), "step_ga_gather": lambda: _step("ga"),
+         "step_g_gather_b8": lambda: _step("g", B=8)}
 
 
 def main():
