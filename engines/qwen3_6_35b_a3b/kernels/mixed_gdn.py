@@ -19,10 +19,36 @@ import nki.language as nl
 from usmith.kernels.nki_utils import private_shared_hbm
 
 
-def _conv_decode(*args):
-    from nkilib.experimental.gdn import gdn_conv1d_decode
-    with private_shared_hbm():
-        return gdn_conv1d_decode(*args)
+def _conv_decode_rows(qkv, conv_state, conv_w, bsz: int, cc: int, conv_new, tag: str):
+    """Depthwise causal conv1d decode update + silu for all rows at once, rows on partitions.
+
+    nkilib's gdn_conv1d_decode loops rows x 128-channel tiles with five small DMAs each (64 serial
+    iterations at B = 8, ~620 us; profile 2026-12-14). Here: one DMA each for the state, x and the
+    row-broadcast taps, then the K-tap dot product over [B, C, K] on B partitions.
+    out[b, c] = silu(sum_j w[c, j] * hs[b, c, j]) with hs = [state[b, c, 0:K-1], x[b, c]];
+    the new state is hs[:, :, 1:K]. Writes conv_new [B, C, K-1] and returns out [B, C, 1] (HBM)."""
+    K = conv_w.shape[1]
+    st = nl.ndarray((bsz, cc, K - 1), dtype=conv_state.dtype, buffer=nl.sbuf, name=f"{tag}_cst")
+    nisa.dma_copy(dst=st, src=conv_state)
+    xs = nl.ndarray((bsz, cc, 1), dtype=qkv.dtype, buffer=nl.sbuf, name=f"{tag}_cx")
+    nisa.dma_copy(dst=xs, src=qkv.reshape((bsz, cc, 1)))
+    wb = nl.ndarray((bsz, cc, K), dtype=conv_w.dtype, buffer=nl.sbuf, name=f"{tag}_cw")
+    nisa.dma_copy(dst=wb, src=conv_w.ap(pattern=[[0, bsz], [K, cc], [1, K]], offset=0))  # dma-lint: allowed (B x 8 KB)
+    hs = nl.ndarray((bsz, cc, K), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_chs")
+    nisa.tensor_copy(dst=hs[0:bsz, 0:cc, 0:K - 1], src=st)
+    nisa.tensor_copy(dst=hs[0:bsz, 0:cc, K - 1:K], src=xs)
+    ns = nl.ndarray((bsz, cc, K - 1), dtype=conv_new.dtype, buffer=nl.sbuf, name=f"{tag}_cns")
+    nisa.tensor_copy(dst=ns, src=hs[0:bsz, 0:cc, 1:K])
+    nisa.dma_copy(dst=conv_new, src=ns)
+    prod = nl.ndarray((bsz, cc, K), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_cpr")
+    nisa.tensor_tensor(prod, hs, wb, nl.multiply)
+    acc = nl.ndarray((bsz, cc), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_cac")
+    nisa.tensor_reduce(dst=acc, op=nl.add, data=prod, axis=2)
+    o = nl.ndarray((bsz, cc), dtype=qkv.dtype, buffer=nl.sbuf, name=f"{tag}_co")
+    nisa.activation(o, op=nl.silu, data=acc)
+    out = nl.ndarray((bsz, cc, 1), dtype=qkv.dtype, buffer=nl.hbm, name=f"{tag}_cout")
+    nisa.dma_copy(dst=out.reshape((bsz, cc)), src=o)
+    return out
 
 
 def _gdn_tkg(*args):
@@ -69,14 +95,8 @@ def gdn_decode_body(qkv, z, b, a, conv_w, dt_bias, a_log, norm_w, conv_state, re
     cc = 2 * hk * dk + hv * dv
     rep = hv // hk
 
-    # nkilib's decode convolution window is K=4 with the current token included;
-    # prepend one zero to the golden's K-1=3 state so the window is the same.
-    state4 = nl.ndarray((bsz, cc, 4), dtype=qkv.dtype, buffer=nl.hbm, name=f"{tag}_state4")
-    zero = nl.ndarray((128, cc, 1), dtype=qkv.dtype, buffer=nl.sbuf)
-    nisa.memset(zero, value=0)
-    nisa.dma_copy(dst=state4[0:bsz, 0:cc, 0:1], src=zero[0:bsz, 0:cc, 0:1])
-    nisa.dma_copy(dst=state4[0:bsz, 0:cc, 1:4], src=conv_state)
-    conv_out, new4 = _conv_decode(qkv.reshape((bsz, cc, 1)), state4, conv_w)
+    conv_new = nl.ndarray((bsz, cc, 3), dtype=qkv.dtype, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    conv_out = _conv_decode_rows(qkv, conv_state, conv_w, bsz, cc, conv_new, tag)
 
     q, k, v = _split_and_expand(conv_out, bsz, hk, hv, dk, dv, rep, tag)
 
@@ -91,8 +111,6 @@ def gdn_decode_body(qkv, z, b, a, conv_w, dt_bias, a_log, norm_w, conv_state, re
     nisa.dma_copy(dst=ys, src=out)  # [B*Hv, Dv] is y's [B, Hv*Dv]: one load, one store
     nisa.dma_copy(dst=y.reshape((bsz * hv, dv)), src=ys)
 
-    conv_new = nl.ndarray((bsz, cc, 3), dtype=qkv.dtype, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
-    nisa.dma_copy(dst=conv_new, src=new4[0:bsz, 0:cc, 1:4])
     # The nested kernels run in the private context, so their state outputs are private HBM;
     # NEFF entry arguments must be shared_hbm, so copy them out.
     rec_out = nl.ndarray((bsz * hv, dk, dv), dtype=nl.float32, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
