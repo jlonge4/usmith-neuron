@@ -131,7 +131,12 @@ def per_head_copy(src, dst, batch, heads):
             nisa.dma_copy(dst=dst[b, h], src=t)
             nisa.dma_copy(dst=t, src=src[b, h])
 """
-    assert dma_lint.violations(nested_src, "nested.py") == []
+    rep_unk = dma_lint.analyze(nested_src, "nested.py")
+    assert rep_unk.violations == []
+    assert any("unresolved bound `batch`" in w and "count unknown" in w for w in rep_unk.warnings)
+    assert any("unresolved bound `heads`" in w and "count unknown" in w for w in rep_unk.warnings)
+
     rep = dma_lint.analyze(nested_src, "nested.py", dims={"batch": 8, "heads": 4})
+    assert rep.warnings == []
     assert rep.counts_by_func["per_head_copy"] == 160
     assert any("160 static DMAs" in v for v in rep.violations)

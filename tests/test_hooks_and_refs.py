@@ -169,3 +169,35 @@ def test_detect_campaign_env_active_file_and_mtime(tmp_path, monkeypatch):
     # USMITH_CAMPAIGN env var overrides .usmith/active
     monkeypatch.setenv("USMITH_CAMPAIGN", "z_second")
     assert orient.detect_campaign(repo).name == "z_second"
+
+
+def test_detect_campaign_uses_git_commit_time_when_mtimes_equal(tmp_path, monkeypatch):
+    import os
+    import subprocess
+
+    from usmith.loop import orient
+
+    monkeypatch.delenv("USMITH_CAMPAIGN", raising=False)
+    repo = tmp_path / "gitrepo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@t"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+
+    cfg_base = yaml.safe_load((CAMP / "campaign.yaml").read_text())
+    for name, ts in (("z_older", "1700000100 +0000"), ("a_newer", "1700000900 +0000")):
+        c = repo / "campaigns" / name
+        c.mkdir(parents=True)
+        cfg = {**cfg_base, "name": name}
+        (c / "campaign.yaml").write_text(yaml.safe_dump(cfg))
+        (c / "STATUS.md").write_text(f"# STATUS: {name}\n")
+        subprocess.run(["git", "add", "."], cwd=repo, check=True)
+        env = {**os.environ, "GIT_AUTHOR_DATE": ts, "GIT_COMMITTER_DATE": ts}
+        subprocess.run(["git", "commit", "-q", "-m", name], cwd=repo, env=env, check=True)
+
+    # Simulate git clone/checkout: set identical mtimes on every campaign file
+    for p in (repo / "campaigns").rglob("*"):
+        if p.is_file():
+            os.utime(p, (1_700_005_000, 1_700_005_000))
+    # Even though z_older sorts after a_newer alphabetically, a_newer has the newer commit timestamp
+    assert orient.detect_campaign(repo).name == "a_newer"

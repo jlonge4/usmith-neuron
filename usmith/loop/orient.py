@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import subprocess
 from pathlib import Path
 
 from ..campaign import load
@@ -31,16 +32,39 @@ def _resolve_campaign_ref(repo: Path, ref: str) -> Path | None:
     return None
 
 
-def _campaign_mtime(camp: Path) -> float:
+def _campaign_recency(repo: Path, camp: Path) -> tuple[int, float]:
+    """Recency key for campaign selection:
+    1. If the campaign has dirty/untracked local edits in git, rank by newest file mtime (tier 1).
+    2. Otherwise rank by last git commit timestamp touching ``camp`` (immune to clone/checkout/merge
+       resetting every file's mtime to the same instant).
+    3. Outside git repos, fall back to STATUS.md / tactics.jsonl mtime."""
     mtimes = [p.stat().st_mtime for p in (camp / "STATUS.md", camp / "tactics.jsonl") if p.exists()]
-    return max(mtimes) if mtimes else 0.0
+    mtime = max(mtimes) if mtimes else 0.0
+    if (repo / ".git").exists():
+        try:
+            rel = str(camp.resolve().relative_to(repo.resolve()))
+        except ValueError:
+            rel = str(camp)
+        dirty = subprocess.run(
+            ["git", "-C", str(repo), "status", "--porcelain", "--", rel],
+            capture_output=True, text=True, check=False,
+        )
+        if dirty.returncode == 0 and dirty.stdout.strip():
+            return (1, mtime)
+        log = subprocess.run(
+            ["git", "-C", str(repo), "log", "-1", "--format=%ct", "--", rel],
+            capture_output=True, text=True, check=False,
+        )
+        if log.returncode == 0 and log.stdout.strip().isdigit():
+            return (0, float(int(log.stdout.strip())))
+    return (0, mtime)
 
 
 def detect_campaign(repo: str | Path = ".") -> Path | None:
     """Resolve the active campaign in priority order:
     1. ``USMITH_CAMPAIGN`` environment variable (name or path),
     2. ``<repo>/.usmith/active`` file (name or path),
-    3. Most recently modified non-done, non-waiting campaign under ``campaigns/``."""
+    3. Most recently edited or committed non-done, non-waiting campaign under ``campaigns/``."""
     root = Path(repo)
     env_ref = os.environ.get("USMITH_CAMPAIGN", "")
     if env_ref:
@@ -49,7 +73,8 @@ def detect_campaign(repo: str | Path = ".") -> Path | None:
             return hit
     active_file = root / ".usmith" / "active"
     if active_file.exists():
-        hit = _resolve_campaign_ref(root, active_file.read_text().splitlines()[0] if active_file.read_text().strip() else "")
+        text = active_file.read_text().strip()
+        hit = _resolve_campaign_ref(root, text.splitlines()[0] if text else "")
         if hit is not None:
             return hit
     cdir = root / "campaigns"
@@ -67,7 +92,7 @@ def detect_campaign(repo: str | Path = ".") -> Path | None:
             cands.append(camp)
     if not cands:
         return None
-    return max(cands, key=lambda c: (_campaign_mtime(c), c.name))
+    return max(cands, key=lambda c: (*_campaign_recency(root, c), c.name))
 
 
 def _goal_summary(camp: Path) -> str:

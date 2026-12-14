@@ -29,12 +29,12 @@ class SimCost:
         return self.law.t(b)
 
     def mixed(self, chunk: int, prior: int) -> float:
-        # Decode rows are padded to the largest decode bucket in one mixed program
-        return self.decode(self.decode_buckets[-1]) + self.law.g(chunk, prior)
+        # Decode rows are padded to the largest decode bucket; step pays E_active(B_max + chunk) once
+        return self.law.step_mixed_ms(self.decode_buckets[-1], chunk, prior)
 
     def prefill(self, bucket: int, prior: int) -> float:
-        # Prefill-only step: base decode weights (alpha) + chunk cost
-        return self.law.alpha + self.law.g(bucket, prior)
+        # Prefill-only step (b=0): base dense weights (alpha) + E_active(bucket) + chunk cost
+        return self.law.alpha + self.law.g(bucket, prior, b=0)
 
 
 @dataclass

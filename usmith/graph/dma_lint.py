@@ -57,6 +57,7 @@ class DmaReport:
     sites: list[DmaSite] = field(default_factory=list)
     counts_by_func: dict[str, int] = field(default_factory=dict)
     violations: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
 
 def _eval_int(node: ast.AST | None, env: dict[str, int]) -> int | None:
@@ -111,19 +112,21 @@ def _call_name(call: ast.Call) -> str | None:
     return None
 
 
-def _range_count(iter_node: ast.AST, env: dict[str, int]) -> int:
+def _range_count(iter_node: ast.AST, env: dict[str, int]) -> tuple[int, str | None]:
+    """Return ``(trip_count, unresolved_expr)``. ``unresolved_expr`` is None when statically known."""
     if not isinstance(iter_node, ast.Call) or _call_name(iter_node) not in RANGE_FUNCS:
-        return 1
+        return 1, ast.unparse(iter_node)
     args = iter_node.args
     if len(args) == 1:
         hi = _eval_int(args[0], env)
-        return max(1, hi) if hi is not None else 1
+        return (max(1, hi), None) if hi is not None else (1, ast.unparse(args[0]))
     if len(args) >= 2:
         lo, hi = _eval_int(args[0], env), _eval_int(args[1], env)
         step = _eval_int(args[2], env) if len(args) >= 3 else 1
         if lo is not None and hi is not None and step and step > 0:
-            return max(1, (hi - lo + step - 1) // step)
-    return 1
+            return max(1, (hi - lo + step - 1) // step), None
+        return 1, ast.unparse(iter_node)
+    return 1, ast.unparse(iter_node)
 
 
 def _dtype_bytes(node: ast.AST | None) -> int | None:
@@ -197,16 +200,18 @@ def _walk_func(node: ast.FunctionDef | ast.AsyncFunctionDef, filename: str,
     tile_info = _collect_tile_info(node.body, fn_env)
     fn_total = 0
 
-    def walk_block(stmts: list[ast.stmt], mult: int) -> None:
+    def walk_block(stmts: list[ast.stmt], mult: int, unresolved: tuple[tuple[int, str], ...] = ()) -> None:
         nonlocal fn_total
         for s in stmts:
             if isinstance(s, ast.For):
-                walk_block(s.body, mult * _range_count(s.iter, fn_env))
-                walk_block(s.orelse, mult)
+                n_iter, unk = _range_count(s.iter, fn_env)
+                next_unk = (*unresolved, (s.lineno, unk)) if (unk and s.lineno not in allowed) else unresolved
+                walk_block(s.body, mult * n_iter, next_unk)
+                walk_block(s.orelse, mult, unresolved)
             elif isinstance(s, (ast.If, ast.With)):
-                walk_block(s.body, mult)
+                walk_block(s.body, mult, unresolved)
                 if isinstance(s, ast.If):
-                    walk_block(s.orelse, mult)
+                    walk_block(s.orelse, mult, unresolved)
             else:
                 for sub in ast.walk(s):
                     if not isinstance(sub, ast.Call):
@@ -218,6 +223,13 @@ def _walk_func(node: ast.FunctionDef | ast.AsyncFunctionDef, filename: str,
                     tot_b = (single_tb * mult) if single_tb is not None else None
                     rep.sites.append(DmaSite(node.name, sub.lineno, op, mult, rb, tot_b))
                     fn_total += mult
+                    for loop_line, expr in unresolved:
+                        msg = (
+                            f"{filename}:{loop_line}: {node.name}: DMA inside loop with unresolved bound "
+                            f"`{expr}` (count unknown; bind with `--dim {expr}=<N>` or annotate `# dma-lint: allowed`)"
+                        )
+                        if msg not in rep.warnings:
+                            rep.warnings.append(msg)
                     if rb is not None and rb < min_row_bytes and tot_b is not None and tot_b >= min_bulk_bytes:
                         rep.violations.append(
                             f"{filename}:{sub.lineno}: {node.name}: {op} bulk transfer ({tot_b // 1024} KiB) "
@@ -275,9 +287,11 @@ def check_file(path: str | Path, *, hw: Hardware | None = None, max_dmas: int | 
                       min_bulk_bytes=min_bulk_bytes, dims=dims)
 
 
-def check_paths(paths: list[str | Path], *, hw: Hardware | None = None, max_dmas: int | None = None,
-                min_row_bytes: int | None = None, min_bulk_bytes: int | None = None,
-                dims: dict[str, int] | None = None, check_hbm: bool = True, check_dma: bool = True) -> list[str]:
+def inspect_paths(paths: list[str | Path], *, hw: Hardware | None = None, max_dmas: int | None = None,
+                  min_row_bytes: int | None = None, min_bulk_bytes: int | None = None,
+                  dims: dict[str, int] | None = None, check_hbm: bool = True,
+                  check_dma: bool = True) -> tuple[list[str], list[str]]:
+    """Return ``(violations, warnings)`` across all Python files under ``paths``."""
     files: list[Path] = []
     for raw in paths:
         p = Path(raw)
@@ -285,14 +299,25 @@ def check_paths(paths: list[str | Path], *, hw: Hardware | None = None, max_dmas
             files.extend(sorted(p.rglob("*.py")))
         elif p.exists():
             files.append(p)
-    out: list[str] = []
+    errs: list[str] = []
+    warns: list[str] = []
     for f in files:
         if check_hbm:
-            out.extend(hbm_lint.check_file(f))
+            errs.extend(hbm_lint.check_file(f))
         if check_dma:
-            out.extend(check_file(f, hw=hw, max_dmas=max_dmas, min_row_bytes=min_row_bytes,
-                                  min_bulk_bytes=min_bulk_bytes, dims=dims))
-    return out
+            rep = analyze(f.read_text(), str(f), hw=hw, max_dmas=max_dmas, min_row_bytes=min_row_bytes,
+                          min_bulk_bytes=min_bulk_bytes, dims=dims)
+            errs.extend(rep.violations)
+            warns.extend(rep.warnings)
+    return errs, warns
+
+
+def check_paths(paths: list[str | Path], *, hw: Hardware | None = None, max_dmas: int | None = None,
+                min_row_bytes: int | None = None, min_bulk_bytes: int | None = None,
+                dims: dict[str, int] | None = None, check_hbm: bool = True, check_dma: bool = True) -> list[str]:
+    errs, _ = inspect_paths(paths, hw=hw, max_dmas=max_dmas, min_row_bytes=min_row_bytes,
+                            min_bulk_bytes=min_bulk_bytes, dims=dims, check_hbm=check_hbm, check_dma=check_dma)
+    return errs
 
 
 def main(argv=None):
@@ -323,15 +348,19 @@ def main(argv=None):
         if not sep:
             ap.error(f"--dim expects NAME=INT, got {item!r}")
         dims[k.strip()] = int(v)
-    errs = check_paths(
+    errs, warns = inspect_paths(
         a.paths, hw=hw, max_dmas=a.max_dmas, min_row_bytes=a.min_row_bytes,
         min_bulk_bytes=(a.min_bulk_kb * 1024) if a.min_bulk_kb is not None else None,
         dims=dims or None, check_hbm=not a.no_hbm, check_dma=not a.no_dma,
     )
+    for w in warns:
+        print("WARN", w)
     for e in errs:
         print("FAIL", e)
-    if not errs:
+    if not errs and not warns:
         print("lint: ok")
+    elif not errs:
+        print(f"lint: ok ({len(warns)} unresolved-loop warning(s))")
     sys.exit(1 if errs else 0)
 
 

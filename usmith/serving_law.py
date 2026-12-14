@@ -80,20 +80,34 @@ class ServingLaw(StrictModel):
             return self.gamma_override
         if self.mixed is None:
             return 0.0
-        extra = self.mixed - self.t_ref - self.chunk_fixed_ms - self.delta * self.chunk * self.avg_prior_1024
+        # Incremental expert cost added by the chunk over the b_ref decode rows (no double-counting!)
+        moe_extra = self._moe_decode_ms(self.b_ref + self.chunk) - self._moe_decode_ms(self.b_ref)
+        extra = (self.mixed - self.t_ref - moe_extra - self.chunk_fixed_ms
+                 - self.delta * self.chunk * self.avg_prior_1024)
         return max(0.0, extra / self.chunk)
 
-    def g(self, c: float, prior: float) -> float:
-        return self.chunk_fixed_ms + self.gamma * c + self.delta * c * prior
+    def g(self, c: float, prior: float, b: float = 0.0) -> float:
+        """Extra time a ``c``-token chunk adds to a step that already has ``b`` decode rows.
 
-    def C(self, isl: int, c: int | None = None) -> float:
-        """Total extra prefill time one request adds to the running batch."""
+        Each step pays ``moe_expert_ms * E_active(b + c)`` once across all tokens in the step,
+        so the marginal expert cost of adding ``c`` chunk tokens is
+        ``moe_expert_ms * (E_active(b + c) - E_active(b))``. Dense models have ``moe_expert_ms=0``.
+        """
+        moe_extra = self._moe_decode_ms(b + c) - self._moe_decode_ms(b)
+        return moe_extra + self.chunk_fixed_ms + self.gamma * c + self.delta * c * prior
+
+    def step_mixed_ms(self, b: float, c: float, prior: float) -> float:
+        """Total time of a mixed step with ``b`` decode rows and a ``c``-token chunk at ``prior``."""
+        return self.t(b) + self.g(c, prior, b=b)
+
+    def C(self, isl: int, c: int | None = None, b: float = 0.0) -> float:
+        """Total extra prefill time one request adds to a running batch of ``b`` decode rows."""
         if self.mixed is None:
             if self.prefill_ref_ms is None:
                 raise ValueError("non-mixing law requires prefill_ref_ms")
             return self.prefill_ref_ms * isl / self.prefill_ref_tokens
         c = c or self.chunk
-        return sum(self.g(min(c, isl - p), p) for p in range(0, isl, c))
+        return sum(self.g(min(c, isl - p), p, b=b) for p in range(0, isl, c))
 
     def ttft(self, isl: int, b: int = 8, c: int | None = None) -> float:
         """No queueing: prompt chunks in back-to-back steps plus one step of wait."""
@@ -102,14 +116,14 @@ class ServingLaw(StrictModel):
             if self.prefill_ref_ms is None:
                 raise ValueError("non-mixing law requires prefill_ref_ms")
             return self.prefill_ref_ms * isl / self.prefill_ref_tokens + self.t(b)
-        return sum(self.t(b) + self.g(min(c, isl - p), p) for p in range(0, isl, c)) + self.t(b)
+        return sum(self.step_mixed_ms(b, min(c, isl - p), p) for p in range(0, isl, c)) + self.t(b)
 
     def lane(self, isl: int, b: int = 8, c: int | None = None) -> float:
         return self.ttft(isl, b, c) - self.t(b)
 
     def tpot(self, b: int, isl: int, osl: int, ttft: float | None = None, c: int | None = None) -> float:
         tt = self.ttft(isl, b, c) if ttft is None else ttft
-        C_val, tb = self.C(isl, c), self.t(b)
+        C_val, tb = self.C(isl, c, b=b), self.t(b)
         x = tb
         for _ in range(100):
             denom = 1.0 - b * C_val / (osl * x + tt)
@@ -139,20 +153,21 @@ class ServingLaw(StrictModel):
     def itl_max(self, b: int, isl: int, c: int | None = None) -> float:
         c = c or self.chunk
         prior = min(max(0, isl - c), self.avg_prior_1024 * isl / 1024.0)
-        return self.t(b) + self.g(c, prior)
+        return self.step_mixed_ms(b, c, prior)
 
     def V_K(self, isl: int, osl: int, c: int | None = None) -> tuple[float, float]:
-        s = self.beta + self.C(isl, c) / osl
+        # At large B, E_active(B) -> E, so marginal expert cost of adding a chunk vanishes -> C_sat = C(b=inf)
+        c_sat = self.C(isl, c, b=1e6) if (self.moe_experts and self.moe_expert_ms > 0) else self.C(isl, c)
+        s = self.beta + c_sat / osl
         alpha_sat = self.alpha + (self.moe_expert_ms * self.moe_experts if self.moe_experts else 0.0)
         return 1e3 / s, alpha_sat / s
 
     def b_star(self, tau_ms: float, isl: int, osl: int, c: int | None = None) -> float:
-        prefill_per_tok = self.C(isl, c) / osl
         if not self.moe_experts or not self.moe_top_k or self.moe_expert_ms <= 0:
-            return (tau_ms - self.alpha) / (self.beta + prefill_per_tok)
-        # Solve t(B) + B * C / O = tau_ms by monotone bisection for concave MoE decode curves
+            return (tau_ms - self.alpha) / (self.beta + self.C(isl, c) / osl)
+        # Solve t(B) + B * C(I, c, b=B) / O = tau_ms by monotone bisection
         def f(b: float) -> float:
-            return self.t(b) + b * prefill_per_tok
+            return self.t(b) + b * self.C(isl, c, b=b) / osl
 
         if f(0.0) >= tau_ms:
             return 0.0
@@ -172,7 +187,9 @@ class ServingLaw(StrictModel):
         denom = self.gamma + self.delta * prior
         if denom <= 0:
             return float("inf")
-        return (max_gap_ms - self.t(b) - self.chunk_fixed_ms) / denom
+        # For MoE at typical chunks, E_active(b+c) ~ E; subtract marginal expert cost at saturation
+        moe_sat = (self.moe_expert_ms * self.moe_experts - self._moe_decode_ms(b)) if self.moe_experts else 0.0
+        return (max_gap_ms - self.t(b) - moe_sat - self.chunk_fixed_ms) / denom
 
     def cost_per_1k_turns(self, b: int, isl: int, osl: int,
                           price_per_hour: float = TRN2_PRICE_PER_HOUR,
@@ -180,7 +197,7 @@ class ServingLaw(StrictModel):
         tt = self.ttft_queued(b, isl, osl, c)
         ms = (tt + osl * self.tpot(b, isl, osl, ttft=tt, c=c)) / b
         weight_ms = osl * (self.alpha + self._moe_decode_ms(b)) / b
-        parts = {"weights": weight_ms, "per_user": osl * self.beta, "prefill": self.C(isl, c)}
+        parts = {"weights": weight_ms, "per_user": osl * self.beta, "prefill": self.C(isl, c, b=b)}
         tot = sum(parts.values())
         return 1e3 * price_per_hour / 3.6e6 * ms, {k: v / tot for k, v in parts.items()}
 

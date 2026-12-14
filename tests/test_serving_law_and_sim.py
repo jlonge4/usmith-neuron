@@ -91,30 +91,44 @@ def test_unified_dense_and_moe_decode_curve_saturation():
     assert dense.t(16) == pytest.approx(dense.alpha + 16 * dense.beta)
 
     # Synthetic MoE model: E=32 experts, top-k=2, each distinct active expert costs 0.15 ms,
-    # constant dense layers alpha_true=1.0 ms, per-user KV beta_true=0.05 ms/row.
-    E, k, w_e, alpha_true, beta_true = 32, 2, 0.15, 1.0, 0.05
-    def e_act(b: float) -> float:
-        return E * (1.0 - (1.0 - k / E) ** b)
+    # constant dense layers alpha_true=1.0 ms, per-user KV beta_true=0.05 ms/row,
+    # per-token chunk compute gamma_true=0.002 ms/tok.
+    E, k, w_e, alpha_true, beta_true, gamma_true = 32, 2, 0.15, 1.0, 0.05, 0.002
+    def e_act(n: float) -> float:
+        return E * (1.0 - (1.0 - k / E) ** n)
     t1 = alpha_true + beta_true * 1 + w_e * e_act(1)
     t8 = alpha_true + beta_true * 8 + w_e * e_act(8)
+    # Mixed step charges experts once over all (B + c) tokens — no double-counting and chunk_fixed_ms=0
+    mixed_b8_c64 = alpha_true + beta_true * 8 + w_e * e_act(8 + 64) + gamma_true * 64
     moe = serving_law.ServingLaw(
-        t1=t1, t_ref=t8, b_ref=8, mixed=t8 + 4.8 + 0.002 * 64, chunk=64,
-        chunk_fixed_ms=4.8, moe_experts=E, moe_top_k=k, moe_expert_ms=w_e,
+        t1=t1, t_ref=t8, b_ref=8, mixed=mixed_b8_c64, chunk=64,
+        moe_experts=E, moe_top_k=k, moe_expert_ms=w_e,
     )
     assert moe.expected_active_experts(1) == pytest.approx(2.0)
     assert moe.expected_active_experts(64) == pytest.approx(e_act(64))
     assert moe.alpha == pytest.approx(alpha_true, rel=1e-6)
     assert moe.beta == pytest.approx(beta_true, rel=1e-6)
+    assert moe.gamma == pytest.approx(gamma_true, rel=1e-6)
 
     # Past B=8, distinct experts saturate -> MoE t(32) is strictly below naive linear extrapolation
     linear_extrap = t1 + (t8 - t1) / 7 * (32 - 1)
     assert moe.t(32) == pytest.approx(alpha_true + beta_true * 32 + w_e * e_act(32))
     assert moe.t(32) < linear_extrap
 
-    # b_star accurately inverts t(B) + B * C / O = tau
+    # Mixed step at any batch B charges experts once over (B + c) tokens (zero double-counting)
+    for b in (1, 8, 32):
+        expected = alpha_true + beta_true * b + w_e * e_act(b + 64) + gamma_true * 64
+        assert moe.step_mixed_ms(b, 64, prior=0) == pytest.approx(expected, rel=1e-6)
+
+    # SimCost uses the non-double-counted mixed and pure-prefill costs
+    cost = sched_sim.SimCost(moe, decode_buckets=(1, 8, 32))
+    assert cost.mixed(64, 0) == pytest.approx(moe.step_mixed_ms(32, 64, 0), rel=1e-6)
+    assert cost.prefill(64, 0) == pytest.approx(alpha_true + w_e * e_act(64) + gamma_true * 64, rel=1e-6)
+
+    # b_star accurately inverts t(B) + B * C(I, c, b=B) / O = tau
     tau = 8.0
     b_opt = moe.b_star(tau, isl=128, osl=64)
-    assert moe.t(b_opt) + b_opt * moe.C(128) / 64 == pytest.approx(tau, rel=1e-4)
+    assert moe.t(b_opt) + b_opt * moe.C(128, b=b_opt) / 64 == pytest.approx(tau, rel=1e-4)
 
 
 def test_serving_law_cli_campaign_auto_picks_declared_buckets(capsys):
