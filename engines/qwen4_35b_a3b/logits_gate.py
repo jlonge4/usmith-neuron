@@ -189,7 +189,8 @@ class Host:
     def rows(self, tokens):
         from engines.qwen4_35b_a3b.ngram import gather_rows
         ids, self.hist = self.hasher.ids(tokens, self.hist)
-        return np.asarray(gather_rows(self.table, ids), np.float32)
+        # ShardedTable indexes like an ndarray
+        return np.asarray(gather_rows(self.table, ids), np.float32)  # ty: ignore[invalid-argument-type]
 
 
 def _stage(work: Path, name: str, export_dir: Path, man: dict, inputs: dict, states: Path | None) -> Path:

@@ -81,8 +81,9 @@ def main(argv=None):
     for n in inspect.signature(fn).parameters:
         if n in step:
             s = step[n]
-            shape, dt = (s, i32) if all(isinstance(v, int) for v in s) else s
-            a = np.zeros(shape, dt)
+            # a step entry is either a shape (int32) or a (shape, dtype) pair
+            shape, dt = (s, i32) if all(isinstance(v, int) for v in s) else s  # ty: ignore[invalid-assignment]
+            a = np.zeros(shape, dt)  # ty: ignore[no-matching-overload]
             if n == "chunk_len":
                 a[...] = 1  # a zero length reads row -1
             args.append(a)
