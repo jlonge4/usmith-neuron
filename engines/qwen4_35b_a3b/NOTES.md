@@ -10,6 +10,19 @@
 - Row-parallel fc2 at TP8: the kernel adds `down_proj_bias` on every call, so only rank 0 gets the real
   bias and the other ranks get zeros. Add the residual after the all-reduce.
 - The MLP output width must equal its input width H (down weights `[I, H]`, down bias `(1, H)`), so the
-  merger MLP (4608 -> 4608 -> 2048) does not fit this kernel as is.
+  merger MLP (4608 -> 4608 -> 2048) does not fit this kernel as is. Adding an output-width option would
+  touch about 6 nkilib files and 3000 lines (tile info, projection, tensor IO, allocation, validation), so
+  the merger runs as two projections with the erf GELU between them (`kernels/vit.py`, `merger_partial`).
+- Merger fc1 (K 4608) runs on nkilib `qkv` with no norm and BSD output, used as a plain `x @ W + b`.
+  `output_projection_cte` cannot take it: it allows at most 17 heads of D <= 128. Merger fc2 (K 576) runs
+  on `output_projection_cte` with K folded into 8 heads of 72 (BSNd).
+- New small kernels in `kernels/vit.py`: `layernorm_rows` (merger LN over 1152) and `gelu_rows` (erf GELU).
+- Attention: `attention_cte` with `bound_min`/`bound_max` requires `scale=1.0`, so the host folds 72^-0.5
+  into the q columns of the qkv weight and bias (`fold_q_scale`). With bounds, the packed length must be a
+  multiple of 128 or the kernel reads out of bounds; pad rows get bounds [0, 0), cos 1 and sin 0, and are
+  dropped. One unpadded image (784) runs without bounds; the simulator warns of a divide by zero there,
+  but the output has no NaN.
+- nkilib `qkv` fused RoPE takes cos/sin [B, S, d_head] and applies rotate_half over the full head, which
+  equals the HF 2D RoPE when the host passes the [h | w | h | w] frequency layout (`rope_cos_sin`).
 - On the laptop, nkilib is used from a public clone via `PYTHONPATH=<clone>/src/nkilib_src`; nothing is
   installed into the venv.
