@@ -26,8 +26,9 @@ use super::Phase;
 /// Names the engine writes every step (`StepInputs::named`); prefill's `block_table` is
 /// stored as `block_tables` when the program has no `block_table` tensor, and likewise its
 /// `state_slot` as `state_slots` (prefill:1 runs the decode program). `state_slots` / `state_slot`
-/// (int32 state slot per decode row / for the chunk) exist only for models with per-sequence state.
-pub const ENGINE_INPUTS: [&str; 8] = [
+/// (int32 state slot per decode row / for the chunk) exist only for models with per-sequence state,
+/// `ple_rows` (bf16 `[rows, ple_embed_dim]`, `StepInputs::ple_rows`) only for models with PLE.
+pub const ENGINE_INPUTS: [&str; 9] = [
     "tokens",
     "positions",
     "slots",
@@ -36,6 +37,7 @@ pub const ENGINE_INPUTS: [&str; 8] = [
     "seq_lens",
     "state_slots",
     "state_slot",
+    crate::ple::PLE_ROWS,
 ];
 
 /// The step input a program reads for engine input `name`: a prefill step's `block_table` and

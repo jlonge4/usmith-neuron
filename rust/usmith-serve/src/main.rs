@@ -20,6 +20,7 @@ use usmith_serve::config::ModelInfo;
 use usmith_serve::engine::{Cmd, Engine};
 use usmith_serve::executor::Executor;
 use usmith_serve::executor::pyref::PyRefExecutor;
+use usmith_serve::ple::Ple;
 use usmith_serve::server::{AppState, router};
 use usmith_serve::tokenizer::{ByteTokenizer, HfTokenizer, Tokenizer};
 
@@ -116,6 +117,25 @@ async fn main() -> Result<()> {
             vocab: info.vocab.context("model info has no vocab")?,
         }),
     };
+    let ple = match &info.ple {
+        Some(spec) => {
+            let t = std::time::Instant::now();
+            let p = Ple::load(&spec.model_path, spec.ple_layer_index)
+                .with_context(|| format!("loading PLE from {}", spec.model_path.display()))?;
+            let bytes = p.table.prefault();
+            eprintln!(
+                "usmith-serve: PLE layer {}: {} rows x {} bf16 in {} shards ({:.1} GB) mapped and read in {:.1} s",
+                p.layer_idx,
+                p.table.rows,
+                p.table.head_dim,
+                p.table.shard_count(),
+                bytes as f64 / 1e9,
+                t.elapsed().as_secs_f64()
+            );
+            Some(p)
+        }
+        None => None,
+    };
     let engine = Engine::new(
         ex,
         info.layout.clone(),
@@ -128,7 +148,8 @@ async fn main() -> Result<()> {
     .with_mixed(info.mixed_chunk)
     .with_prefill_prior(info.prefill_prior.clone())
     .with_mixed_prior(info.mixed_prior)
-    .with_state_slots(info.state_slots);
+    .with_state_slots(info.state_slots)
+    .with_ple(ple);
     let log = engine.log.clone();
     let (tx, rx) = mpsc::channel::<Cmd>();
     let worker = std::thread::Builder::new()

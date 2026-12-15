@@ -93,6 +93,9 @@ impl Executor for PyRefExecutor {
     }
 
     fn run(&mut self, phase: Phase, bucket: usize, inputs: &StepInputs) -> Result<Vec<i32>> {
+        if inputs.ple_rows.is_some() {
+            bail!("the pyref step worker does not take ple_rows (PLE models run on the nrt executor)");
+        }
         let named: serde_json::Map<String, serde_json::Value> = inputs
             .named(phase)
             .into_iter()
