@@ -6,7 +6,7 @@ Step 0 done on CPU, 2026-12-15: all 8 references inspected (REFERENCES.md, `init
 encoder entitled at every layout. The human answered the step 0 questions the same day (Decisions below).
 PR #26 (measured collective latency) merged into main and was merged into this branch; the entitlement
 below uses it. CPU kernel phase in progress: the per-rank encoder pieces match the reference kernels in
-`nki.simulate`. No device work yet.
+`nki.simulate` within bf16 rounding (below). No device work yet.
 
 ## Decisions (human, 2026-12-15)
 
@@ -48,29 +48,35 @@ measured, P 78.6 TF/s spec, link 640 GB/s spec, collective latency measured in-k
 
 ## CPU kernel phase
 
-`usmith brief --phase vision` generated at 1b8a268 (nodes v0.norm1 to merger.fc2). Kernels in
-`engines/qwen4_35b_a3b/kernels/` (nkilib from nki-library 7c9c5314a9 on PYTHONPATH), NKI 0.7.0b1 simulator,
-bf16, rel error vs the NumPy reference kernels:
+`usmith brief --phase vision` generated at 1b8a268. Kernels in `engines/qwen4_35b_a3b/kernels/vit.py`
+(nkilib from nki-library 7c9c5314a9 on PYTHONPATH), NKI 0.7.0b1 simulator, bf16, TP8 ranks summed:
 
-| piece | kernels | rel err |
+| piece | kernels | rel err vs reference |
 |---|---|---|
-| LN1 + qkv + bias + 2D RoPE | nkilib `qkv` (LAYER_NORM, fused_rope) | 3.4e-3 |
-| attention + proj, 1 image | `attention_cte` non-causal + `output_projection_cte` | 2.2e-3 |
-| attention, packed [784, 784] / [256, 64, 784] | per-image `bound_min`/`bound_max` | 2.2e-3 / 2.4e-3 |
-| LN2 + MLP, 8 ranks summed | vendored nkilib CTE MLP, tanh GELU (`vit_mlp.py`) | 3.9e-3 |
-| merger LN + fc1 + erf GELU + fc2 | new LN kernel, `qkv` as GEMM, `output_projection_cte` | 3.5e-3 |
+| patch embed + position embedding | nkilib `qkv` as GEMM; new 4-tap gather by indirect DMA | 2.3e-3 |
+| attention block, 1 image / 784 + 256 packed | nkilib `qkv` (LN, bias, 2D RoPE), `attention_cte` (bounds), `output_projection_cte` | 3.1e-3 / 3.4e-3 |
+| LN2 + MLP | vendored nkilib CTE MLP, tanh GELU | 3.9e-3 |
+| merger LN + fc1 + erf GELU + fc2 | new LN, nkilib `qkv` as GEMM, new GELU, `output_projection_cte` | 3.5e-3 |
 
-- Attention: the 72^-0.5 scale is folded into the q weights and bias on the host, because the bounds path
-  of `attention_cte` requires scale 1.0. Packed lengths are padded to a multiple of 128.
-- `hf_map.vision_weights` maps HF `visual.*` names to the program weights of one rank.
-- Golden: the reference kernels match an independent NumPy HF forward (`tests/test_vision_encoder.py`).
-  Not yet matched against transformers `Qwen4MoeVisionModel`.
-- Not done: patch embed and position embedding have no NKI kernel yet (host reference for now).
+Full encoder in `nki.simulate` (`vit_sim.py`) vs transformers `Qwen4MoeVisionModel` fp32 on the same random
+bf16 weights (`vit_golden.py`), with the residual rounded to bf16 between all-reduces:
+
+| blocks | images | rel err vs transformers fp32 | transformers bf16 vs fp32 |
+|---|---|---|---|
+| 1 | 784 | 5.22e-3 | 5.27e-3 |
+| 2 | 784 + 256 packed | 6.03e-3 | 6.05e-3 |
+| 27 | 784 | 1.13e-2 | 1.14e-2 |
+
+- The usmith reference program matches transformers at 2.1e-6 to 2.5e-6 (fp32), including TP8 ranks.
+- Attention scale 72^-0.5 is folded into the q weights (the bounds path needs scale 1.0); packed lengths
+  are padded to a multiple of 128.
+- Remaining for goal 1: the full 27-block NEFF compile (needs the device box or a Linux compiler).
 
 ## Gates
 
-`pytest -q tests`: 149 passed, 6 skipped (before the main merge). `ruff check .` clean. With nkilib on
-PYTHONPATH, `engines/qwen4_35b_a3b/tests/test_vit_mlp.py` passes (2). The campaign gates have not been run.
+`pytest -q tests`: 155 passed, 6 skipped. `ruff check .` clean. Engine tests with nkilib on PYTHONPATH:
+35 passed, 5 skipped. Golden venv: `test_vision_golden.py` and `test_vision_encoder.py` pass (12).
+The campaign gates have not been run.
 
 ## Next device session plan
 
@@ -78,13 +84,12 @@ PYTHONPATH, `engines/qwen4_35b_a3b/tests/test_vit_mlp.py` passes (2). The campai
   message sizes). Write the results to `roofs.json`.
 - Compile the 27-block encoder at TP8 and profile one 784-patch image against its 1.99 ms entitlement.
 
-## Next directions (CPU, simulate first)
+## Next directions (encoder; serving side is on branch qwen4-vision-serve)
 
-1. Simulate test for the full attention block and the merger over 8 ranks (`tests/test_vit_block.py`).
-2. Transformers golden in the golden venv: reference program vs `Qwen4MoeVisionModel`, and processor parity
-   vs `Qwen2VLImageProcessor` (torchvision) with the checkpoint kwargs.
-3. Full-encoder simulation vs the transformers output: 1 and 2 blocks as tests, 27 blocks once.
-4. Patch embed as a GEMM kernel; text side splice, M-RoPE inputs and PLE placeholder rows.
+1. Encoder NEFF build script (TP8 per-rank, 784 patches) and the export of its weights.
+2. Device test plan: compile, 3 images vs HF, profile against the 1.99 ms entitlement.
+3. Program tensor names are fixed for the serving agent (inputs pixels, pos_idx, pos_w, cos, sin; output
+   image_embeds). Changes go through the coordinator first.
 
 ## Questions for the human
 
