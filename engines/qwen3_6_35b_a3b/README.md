@@ -26,8 +26,8 @@ step (4-5% of the step).
 
 Earlier runs on the same harness: 76.1 tok/s at c=1 and 3.40 at c=8 (`r1`), then 104.3 and 31.2 (`r2`).
 
-These runs predate the stacked decode build. With it (`vllm bench serve`, next section): 105 / 193 / 363
-output tok/s at c=1 / 4 / 8, TPOT p50 8.2 / 19.2 / 20.6 ms.
+These runs predate the stacked decode build. With it (`vllm bench serve`, next section): 120 / 203 / 378
+output tok/s at c=1 / 4 / 8, TPOT p50 8.0 / 19.0 / 20.4 ms.
 
 Comparison with upstream vllm-neuron on the same box: next section.
 
@@ -44,22 +44,24 @@ trn2.3xlarge, one at a time. Client: `vllm bench serve`, random prompts, ISL 102
 
 | ms unless noted | c=1 usmith | c=1 vllm-neuron | c=4 usmith | c=4 vllm-neuron | c=8 usmith | c=8 vllm-neuron |
 |---|---|---|---|---|---|---|
-| TTFT p50 | 182 | 252 | 387 | 613 | 390 | 1092 |
-| TTFT p90 | 184 | 253 | 390 | 972 | 392 | 1919 |
-| TPOT p50 | 8.2 | 61.8 | 19.2 | 75.6 | 20.6 | 95.1 |
-| TPOT p90 | 16.1 | 62.5 | 19.9 | 76.6 | 21.7 | 97.0 |
-| ITL p50 | 8.1 | 61.8 | 18.4 | 74.8 | 18.4 | 93.6 |
-| ITL p90 | 8.1 | 63.3 | 18.5 | 76.6 | 18.6 | 95.5 |
-| E2E p50 | 4335 | 31841 | 10149 | 39351 | 10889 | 49658 |
-| E2E p90 | 4339 | 32176 | 10191 | 39545 | 10903 | 50304 |
-| output tok/s | 105 | 16.1 | 193 | 52.2 | 363 | 82.4 |
+| TTFT p50 | 180 | 252 | 382 | 613 | 385 | 1092 |
+| TTFT p90 | 181 | 253 | 386 | 972 | 388 | 1919 |
+| TPOT p50 | 8.0 | 61.8 | 19.0 | 75.6 | 20.4 | 95.1 |
+| TPOT p90 | 8.1 | 62.5 | 19.4 | 76.6 | 20.8 | 97.0 |
+| ITL p50 | 8.0 | 61.8 | 18.3 | 74.8 | 18.4 | 93.6 |
+| ITL p90 | 8.1 | 63.3 | 18.4 | 76.6 | 18.5 | 95.5 |
+| E2E p50 | 4282 | 31841 | 10108 | 39351 | 10832 | 49658 |
+| E2E p90 | 4292 | 32176 | 10123 | 39545 | 10856 | 50304 |
+| output tok/s | 120 | 16.1 | 203 | 52.2 | 378 | 82.4 |
 
 usmith numbers are from the stacked decode build (one `attention_tkg` call for all rows, `gdn_tkg` over all
 heads at once, DeltaNet state loaded from its slot straight into SBUF; TACTICS T033, T034, T036). Before it: TPOT p50 9.5 / 29.8 / 31.0 ms and 92 / 124 / 243 tok/s at
-c=1 / 4 / 8. Our c=1 TPOT p90 comes from the first request after a server restart (8 samples). With
+c=1 / 4 / 8 (those runs predate the issue #22 fix, so their token counts and tok/s are low by 3-11%). With
 `usmith bench` (120 s runs, same lengths) vllm-neuron gives 16.6 / 13.4 / 10.6 tok/s per user p50 at
-c=1 / 4 / 8 and TTFT p50 0.24 / 0.95 / 1.43 s (`vllm_compare/bench_vllm_tp4_c*.jsonl`). Our server sends
-several tokens per SSE chunk at times, which can skew ITL. Greedy outputs on 8 short prompts: 5 identical over
+c=1 / 4 / 8 and TTFT p50 0.24 / 0.95 / 1.43 s (`vllm_compare/bench_vllm_tp4_c*.jsonl`). The server sends one SSE chunk per
+token and a final usage chunk (`stream_options.include_usage`, issue #22). Every usmith run here counts
+exactly 512 output tokens per request (`total_output_tokens` = 4096 / 16384 / 32768), and `usmith audit`
+checks this for every committed bench JSON. Greedy outputs on 8 short prompts: 5 identical over
 the first 80 characters, 3 differ at near-tie tokens (word order, one word late in the text).
 
 ## Device time per step (nrt_time_tp median, all 8 ranks)
