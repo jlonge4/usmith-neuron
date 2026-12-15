@@ -5,7 +5,7 @@
 Step 0 done on CPU, 2026-12-15: all 8 references inspected (REFERENCES.md, `init_refs.json`) and the
 encoder entitled at every layout. The human answered the step 0 questions the same day (Decisions below).
 PR #26 (measured collective latency) merged into main and was merged into this branch; the entitlement
-below uses it. CPU kernel phase in progress: the per-rank encoder pieces match the reference kernels in
+below uses it. CPU kernel phase: the full 27-block TP8 per-rank encoder matches transformers in
 `nki.simulate` within bf16 rounding (below). No device work yet.
 
 ## Decisions (human, 2026-12-15)
