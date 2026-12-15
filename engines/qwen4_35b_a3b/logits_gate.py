@@ -3,7 +3,7 @@
 Two phases, run separately so only one large job holds host memory at a time:
 
     python -m engines.qwen4_35b_a3b.logits_gate golden <model_dir> <out.npz> [--steps N]
-        transformers (bf16, CPU): greedy continuation of a fixed prompt; saves the prompt, the greedy tokens
+        transformers (bf16, CPU, layers past --cpu-gb offloaded to disk): greedy continuation of a fixed prompt; saves the prompt, the greedy tokens
         and the logits of the last prompt row and of every greedy row.
     python -m engines.qwen4_35b_a3b.logits_gate device <export_dir> <golden.npz> <work_dir> --run <nrt_run_tp>
         prefill:1024 on the prompt, then decode:1 steps fed the golden tokens (teacher forcing), each from the
@@ -28,13 +28,17 @@ PROMPT = ("The history of the printing press begins in the fifteenth century, wh
 D, TP = 2048, 8
 
 
-def golden(model_dir, out, steps):
+def golden(model_dir, out, steps, cpu_gb=20):
     import torch
     from transformers import AutoTokenizer
     from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeForCausalLM
     tok = AutoTokenizer.from_pretrained(model_dir)
     ids = tok(PROMPT)["input_ids"]
-    model = Qwen4MoeForCausalLM.from_pretrained(model_dir, dtype=torch.bfloat16).eval()
+    # weights beyond ``cpu_gb`` stay on disk and load per module on use (accelerate offload): the host keeps
+    # its memory headroom; each forward re-reads the offloaded layers from the NVMe
+    model = Qwen4MoeForCausalLM.from_pretrained(model_dir, dtype=torch.bfloat16, device_map="auto",
+                                                max_memory={"cpu": f"{cpu_gb}GiB"},
+                                                offload_folder=str(Path(out).parent / "offload")).eval()
     seq, rows = list(ids), []
     with torch.no_grad():
         for _ in range(steps + 1):  # no cache: every row from a full forward
@@ -180,6 +184,7 @@ def main(argv=None):
     a.add_argument("model_dir")
     a.add_argument("out")
     a.add_argument("--steps", type=int, default=8)
+    a.add_argument("--cpu-gb", type=int, default=20, help="weights kept in host memory; the rest is read from disk")
     b = sub.add_parser("device")
     b.add_argument("export_dir")
     b.add_argument("golden")
@@ -188,7 +193,7 @@ def main(argv=None):
     b.add_argument("--steps", type=int)
     o = ap.parse_args(argv)
     if o.cmd == "golden":
-        golden(o.model_dir, o.out, o.steps)
+        golden(o.model_dir, o.out, o.steps, o.cpu_gb)
     else:
         device(o.export_dir, o.golden, o.work, o.run, o.steps)
 
