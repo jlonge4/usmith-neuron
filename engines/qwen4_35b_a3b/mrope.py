@@ -61,10 +61,10 @@ def rope_index(ids, grids: Sequence[Sequence[int]], image_token: int = IMAGE_TOK
         out[0, s:e] = tt.ravel() + cur
         out[1, s:e] = hh.ravel() + cur
         out[2, s:e] = ww.ravel() + cur
-        cur = int(out[:, s:e].max()) + 1
+        cur = int(out[:, s:e].max()) + 1  # ty: ignore[invalid-argument-type]
         prev = e
     out[:, prev:] = cur + np.arange(len(ids) - prev)
-    delta = int(out.max()) + 1 - len(ids) if len(ids) else 0
+    delta = int(out.max()) + 1 - len(ids) if len(ids) else 0  # ty: ignore[invalid-argument-type]
     return out, delta
 
 

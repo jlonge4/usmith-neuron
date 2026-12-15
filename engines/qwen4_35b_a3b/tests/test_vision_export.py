@@ -39,7 +39,8 @@ def test_kernel_weights_layout():
     # row-parallel biases: rank 0 only, so the all-reduce adds them once
     for k, full in (("v1_proj_b", "v1.proj_b"), ("v0_fc2_b", "v0.fc2_b"), ("merger_fc2_b", "merger.fc2_b")):
         tot = sum(f(w[k]) for w in ks)
-        np.testing.assert_allclose(tot[0], f(W[full].astype(ml_dtypes.bfloat16)))
+        np.testing.assert_allclose(tot[0],  # ty: ignore[not-subscriptable]
+                                   f(W[full].astype(ml_dtypes.bfloat16)))
     assert all(v.dtype == ml_dtypes.bfloat16 for v in ks[3].values())
 
 

@@ -91,7 +91,7 @@ def main(argv=None):
     z["lens"] = np.array([gh * gw for gh, gw in grids])
     z["hf_out"] = hf
     z["hf_bf16_out"] = hf_bf16
-    np.savez(a.out, **z)
+    np.savez(a.out, **z)  # ty: ignore[invalid-argument-type]
     print(f"wrote {a.out}: depth {cfg.depth}, grids {grids}, output {hf.shape}")
 
 

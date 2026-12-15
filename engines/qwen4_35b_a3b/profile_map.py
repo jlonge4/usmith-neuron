@@ -48,7 +48,7 @@ _LOC = re.compile(r"([^/\\\s:]+\.py):(\d+)")
 
 def _functions(path: Path) -> list[tuple[int, int, str]]:
     tree = ast.parse(path.read_text())
-    return [(f.lineno, f.end_lineno, f.name) for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)]
+    return [(f.lineno, f.end_lineno or f.lineno, f.name) for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)]
 
 
 _RANGES = {name: _functions(KERNELS / name) for name in _OWN}

@@ -27,7 +27,7 @@ def _setup(depth, grids, seed):
     rng = np.random.default_rng(seed)
     lens = [gh * gw for gh, gw in grids]
     W = {}
-    for t in build_encoder(cfg, lens).tensors.values():
+    for t in build_encoder(cfg, tuple(lens)).tensors.values():
         if t.kind != "weight":
             continue
         if t.name.endswith(("norm1_w", "norm2_w", "norm_w")):

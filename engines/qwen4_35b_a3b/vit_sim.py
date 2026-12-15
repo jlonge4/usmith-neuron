@@ -100,8 +100,8 @@ def encode(cfg: VisionConfig, W: dict, ins: dict, lens: list[int], tp: int = 8, 
 
 def reference(cfg: VisionConfig, W: dict, ins: dict, lens: list[int], blocks: int) -> np.ndarray:
     """The usmith TP1 reference program with the first ``blocks`` blocks, fp32."""
-    c = VisionConfig(**{**cfg.__dict__, "depth": blocks})
-    return CpuExecutor({"v": build_encoder(c, lens)}, W).run("v", ins)["image_embeds"]
+    c = VisionConfig(**{**cfg.__dict__, "depth": blocks})  # ty: ignore[invalid-argument-type]
+    return CpuExecutor({"v": build_encoder(c, tuple(lens))}, W).run("v", ins)["image_embeds"]
 
 
 def load(path: str):

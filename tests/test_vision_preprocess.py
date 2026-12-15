@@ -192,7 +192,7 @@ def test_smart_resize_sweep(binary, tmp_path):
     from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize
 
     rng = np.random.default_rng(1)
-    sizes = [(h, w) for h in (1, 2, 15, 16, 17, 31, 32, 33, 48, 80, 112, 1040, 1072) for w in (16, 48, 80, 255, 3000)]
+    sizes: list[tuple[int, ...]] = [(h, w) for h in (1, 2, 15, 16, 17, 31, 32, 33, 48, 80, 112, 1040, 1072) for w in (16, 48, 80, 255, 3000)]
     sizes += [tuple(int(v) for v in rng.integers(1, 9000, 2)) for _ in range(400)]
     sizes += [(10, 2000), (10, 2001), (4100, 4200), (8000, 6000), (16384, 1024)]
     f = tmp_path / "sizes.txt"

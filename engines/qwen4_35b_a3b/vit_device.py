@@ -77,7 +77,7 @@ def golden(model_dir, out, images):
               f"{j}.cos": cos.astype(np.float32), f"{j}.sin": sin.astype(np.float32), f"{j}.fp32": f32, f"{j}.bf16": b16}
         print(f"image {j} {path}: grid {gh}x{gw}, {gh * gw} patches, {f32.shape[0]} tokens")
     z["images"] = np.array(len(images))
-    np.savez(out, **z)
+    np.savez(out, **z)  # ty: ignore[invalid-argument-type]
 
 
 def embedding_gate(dev, bf16, fp32, ranks_same: bool):

@@ -50,7 +50,8 @@ def ar_residual(part, x, n, D, group, name, pdt=None, keep32: bool = False):
     outb = nl.ndarray((n, D), dtype=nl.bfloat16, buffer=nl.hbm, name=f"{name}_x")
     out32 = nl.ndarray((n, D), dtype=nl.float32, buffer=nl.hbm, name=f"{name}_x32") if keep32 else None
     whole = (n * D) % 128 == 0
-    view = (lambda t: None if t is None else t.reshape((128, n * D // 128))) if whole else (lambda t: t)
+    def view(t):
+        return t.reshape((128, n * D // 128)) if whole and t is not None else t
     tiles = [(0, 128, n * D // 128)] if whole else [(r0, min(128, n - r0), D) for r0 in range(0, n, 128)]
     pv, xv, bv, fv = view(part), view(x), view(outb), view(out32)
     for q, (r0, tl, w) in enumerate(tiles):

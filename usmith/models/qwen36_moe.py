@@ -222,7 +222,7 @@ def _attention(p: Program, cfg: Qwen36Config, lay: Layout, i: int, x: str, n: in
     L, r = f"l{i}", cfg.per_rank(lay.tp, lay.moe_layout)
     N = (lambda s: f"{L}.{tag}{s}") if tag else (lambda s: f"{L}.{s}")
     hq, hkv, d = r["hq"], r["hkv"], cfg.head_dim
-    mr = {"mrope_section": tuple(mrope_section)} if rope_pos else {}
+    mr = {"mrope_section": tuple(mrope_section)} if rope_pos else {}  # ty: ignore[invalid-argument-type]
     (qgate,) = p.call("linear", [x, f"{L}.wqgate"], name=N("qgate"), label="qgate")
     (k,) = p.call("linear", [x, f"{L}.wk"], name=N("k_proj"), label="k_proj")
     (v,) = p.call("linear", [x, f"{L}.wv"], name=N("v_proj"), label="v_proj")

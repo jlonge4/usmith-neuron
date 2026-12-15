@@ -20,6 +20,7 @@ import sys
 import tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -131,7 +132,7 @@ def run(blocks: int = 1, patches: int = 784, seed: int = 0) -> list:
 def summarize(calls) -> dict:
     from engines.qwen4_35b_a3b.profile_map import classify_sequence
     groups = classify_sequence([(i, i, loc) for i, (_, loc, _) in enumerate(calls)])
-    out = defaultdict(lambda: {"instructions": 0, "elements": 0, "dma_bytes": 0, "by_engine": Counter(),
+    out: defaultdict[str, dict[str, Any]] = defaultdict(lambda: {"instructions": 0, "elements": 0, "dma_bytes": 0, "by_engine": Counter(),
                                "elements_by_engine": Counter(), "by_op": Counter()})
     for (op, _, (n, nbytes)), g in zip(calls, groups, strict=True):
         d = out[g or "unattributed"]

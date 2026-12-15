@@ -44,7 +44,7 @@ def make(op: str, w: int, n: int):
             nxt = buf[(i + 1) % 2]
             if op == "ag":
                 ncc.all_gather(srcs=[a], dsts=[g], replica_group=group, collective_dim=1)
-                nisa.tensor_copy(dst=nxt, src=g[0:128, 0:w])
+                nisa.tensor_copy(dst=nxt, src=g[0:128, 0:w])  # ty: ignore[not-subscriptable]
             else:
                 ncc.all_reduce(srcs=[a], dsts=[nxt], replica_group=group, op=nl.add)
             a = nxt

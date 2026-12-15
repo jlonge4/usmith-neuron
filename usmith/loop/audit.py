@@ -112,7 +112,7 @@ def factory_floors_ms(campaign, configs: list, kv_len: int | None = None) -> dic
     return out
 
 
-def vision_floors_ms(campaign, vision_config, layouts: list, configs: list = ()) -> dict:
+def vision_floors_ms(campaign, vision_config, layouts: list, configs: list | tuple = ()) -> dict:
     """Image-encoder floors: ``entitle --phase vision`` for each (patches, images, vision_tp) layout, at the
     campaign config and each ``(hardware, tp)`` in ``configs`` (tp = the cores the images spread over)."""
     from ..models.vision import VisionConfig, build_layout
@@ -136,7 +136,7 @@ def parse_vision_layouts(specs: list) -> list[tuple[int, int, int]]:
         parts = s.split(":")
         if len(parts) != 3 or not all(x.isdigit() and int(x) > 0 for x in parts):
             raise ValueError(f"--vision {s!r}: expected PATCHES:IMAGES:TP, e.g. 784:1:8")
-        out.append(tuple(int(x) for x in parts))
+        out.append((int(parts[0]), int(parts[1]), int(parts[2])))
     return out
 
 
