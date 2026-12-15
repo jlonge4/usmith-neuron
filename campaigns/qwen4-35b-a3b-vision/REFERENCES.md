@@ -42,7 +42,13 @@ Every entry in `campaign.yaml: references` exists. The NxDI entry `models/qwen3_
   or `Qwen2VLImageProcessorPil`. `smart_resize` rounds each side to the nearest multiple of 32
   (patch x merge) within min/max pixels, bicubic, rescale 1/255, normalize, then `patchify`: order
   `(gh/2, gw/2, 2, 2, C, T, P, P)`, one image broadcast to T = 2. Class defaults are CLIP mean/std and
-  patch 14; the checkpoint's `preprocessor_config.json` overrides them and was not available locally.
+  patch 14; the checkpoint overrides them.
+- Checkpoint `preprocessor_config.json` (fetched 2026-12-15, not committed): `image_processor_type`
+  `Qwen2VLImageProcessorFast` (the torchvision backend), patch 16, temporal 2, merge 2, mean = std =
+  [0.5, 0.5, 0.5], `size.shortest_edge` 65536 (min pixels, 256 x 256), `size.longest_edge` 16777216 (max
+  pixels). `processor_class` is remote code `processing_qwen4.Qwen4VLProcessor` (not read; it sets the chat
+  template and token expansion, not the pixels). Checkpoint `config.json` vision_config equals GOAL's,
+  `deepstack_visual_indexes` is empty, and there is no vision rope_theta (transformers default 10000).
 - 448 x 448 gives a 28 x 28 grid: 784 patches and 196 image tokens.
 
 ## 1. `engines/qwen4_35b_a3b` (the text engine this campaign extends)
