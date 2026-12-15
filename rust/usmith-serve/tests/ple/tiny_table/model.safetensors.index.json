@@ -1,0 +1,21 @@
+{
+ "metadata": {},
+ "weight_map": {
+  "model.language_model.embed_tokens.weight": "model-00001-of-00002.safetensors",
+  "model.language_model.layers.1.ple.ple_embedding.layer_multipliers": "model-00001-of-00002.safetensors",
+  "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": "model-00001-of-00002.safetensors",
+  "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight": "model-00002-of-00002.safetensors",
+  "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_10.weight": "model-00001-of-00002.safetensors",
+  "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_11.weight": "model-00002-of-00002.safetensors",
+  "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_2.weight": "model-00001-of-00002.safetensors",
+  "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_3.weight": "model-00002-of-00002.safetensors",
+  "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_4.weight": "model-00001-of-00002.safetensors",
+  "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_5.weight": "model-00002-of-00002.safetensors",
+  "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_6.weight": "model-00001-of-00002.safetensors",
+  "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_7.weight": "model-00002-of-00002.safetensors",
+  "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_8.weight": "model-00001-of-00002.safetensors",
+  "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_9.weight": "model-00002-of-00002.safetensors",
+  "model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets": "model-00002-of-00002.safetensors",
+  "model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes": "model-00002-of-00002.safetensors"
+ }
+}
