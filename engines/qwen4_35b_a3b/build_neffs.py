@@ -7,6 +7,9 @@ The entry kernel comes from ``kernels/step.py`` for the checkpoint's layer kinds
 once on zero inputs (TP8: lease the cores and hold the device lock); the NEFF is copied to
 ``<export_dir>/neff/step_<key>[_L<N>].neff``. Zero inputs are ``np.zeros`` (untouched pages), shared by the
 ranks, so host memory stays at the program's own size.
+
+When the manifest has an ``mm`` section (``export.export_qwen4(..., mm=...)``, image prompts), the programs
+are built with ``vision=True`` (``kernels/step.py``): host rotary rows and the encoder-cache splice.
 """
 from __future__ import annotations
 
@@ -21,6 +24,7 @@ from pathlib import Path
 import numpy as np
 
 TP = 8
+ROT = 64  # rotary dims of the text attention (usmith.runtime.export_qwen36.ROTARY)
 
 
 def main(argv=None):
@@ -55,26 +59,34 @@ def main(argv=None):
     name = o.program
     tag = f"_L{o.layers}" if o.layers else ""
     i32 = np.int32
+    vision = "mm" in man
+    f32 = np.float32
+    R = ROT // 2
     if name.startswith("decode"):
         B = int(name[6:])
-        k = load(decode_source(kinds, B, P, ple), gen / f"q4_decode{B}{tag}.py")
+        k = load(decode_source(kinds, B, P, ple, vision=vision), gen / f"q4_decode{B}{tag}.py")
         step = {"tokens": (B,), "positions": (B,), "slots": (B,), "prior_rows": (B, P), "prior_used": (B,),
-                "state_slots": (B,), "ple_rows": ((B, 2048), ml_dtypes.bfloat16)}
+                "state_slots": (B,), "ple_rows": ((B, 2048), ml_dtypes.bfloat16),
+                "rope_cos": ((B, R), f32), "rope_sin": ((B, R), f32)}
         key = f"decode_{B}"
     elif name.startswith("mixed"):
         B = int(name[5:])
-        k = load(mixed_source(kinds, C, B, P, P, ple), gen / f"q4_mixed{B}{tag}.py")
+        k = load(mixed_source(kinds, C, B, P, P, ple, vision=vision), gen / f"q4_mixed{B}{tag}.py")
         step = {"tokens_c": (C,), "positions_c": (C,), "chunk_len": (1, 1), "slots_c": (C,), "prior_rows": (P,),
                 "prior_used": (1,), "state_slot": (1,), "tokens_d": (B,), "positions_d": (B,), "slots_d": (B,),
                 "prior_rows_d": (B, P), "prior_used_d": (B,), "state_slots": (B,),
-                "ple_rows": ((C + B, 2048), ml_dtypes.bfloat16)}
+                "ple_rows": ((C + B, 2048), ml_dtypes.bfloat16), "image_slots_c": (C,),
+                "rope_cos_c": ((C, R), f32), "rope_sin_c": ((C, R), f32), "rope_cos_d": ((B, R), f32),
+                "rope_sin_d": ((B, R), f32)}
         key = f"mixed_{B}"
     else:
         rows = name.endswith("rows")  # prefill1024rows: the logits gate's variant (x of every row)
         C = int(name[7:].removesuffix("rows"))
-        k = load(prefill_source(kinds, C, P, ple, all_rows=rows), gen / f"q4_prefill{C}{'rows' if rows else ''}{tag}.py")
+        k = load(prefill_source(kinds, C, P, ple, all_rows=rows, vision=vision),
+                 gen / f"q4_prefill{C}{'rows' if rows else ''}{tag}.py")
         step = {"tokens": (C,), "positions": (C,), "slots": (C,), "chunk_len": (1, 1), "prior_rows": (P,),
-                "prior_used": (1,), "state_slot": (1,), "ple_rows": ((C, 2048), ml_dtypes.bfloat16)}
+                "prior_used": (1,), "state_slot": (1,), "ple_rows": ((C, 2048), ml_dtypes.bfloat16),
+                "image_slots": (C,), "rope_cos": ((C, R), f32), "rope_sin": ((C, R), f32)}
         key = f"prefill_{C}" + ("_rows" if rows else "")
     fn = getattr(k, "func", None) or getattr(k, "fn", None) or k
     args = []

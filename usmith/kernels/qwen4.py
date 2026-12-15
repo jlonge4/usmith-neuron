@@ -326,3 +326,28 @@ def _take_rows_ref(a, ins, outs):
 register("take_rows", infer=_take_rows_infer, ref=_take_rows_ref,
          cost=lambda a, ins, outs: rl.OpCost("take_rows", 0.0, []),
          doc="rows [start, start + count) of a packed step input (a view on device)")
+
+
+# ------------------------------------------------------------------ image rows spliced into the embedding
+def _splice_infer(a, tokens, table, slots, cache):
+    return [((tokens[0][0], table[0][1]), a.get("act_dtype", "bf16"))]
+
+
+def _splice_ref(a, ins, outs):
+    tokens, table, slots, cache = ins
+    out = table[tokens.astype(np.int64)].astype(F32)
+    img = (slots >= 0) & (slots < cache.shape[0])
+    out[img] = cache[slots[img].astype(np.int64)]
+    return [out]
+
+
+def _splice_cost(a, ins, outs):
+    (n,), _ = ins[0]
+    D, dt = ins[1][0][1], ins[1][1]
+    return rl.OpCost("embed_splice", 0.0, [rl.Transfer("rows", _p(dt) * D, n, mandatory=True),
+                                           rl.Transfer("h", _p(dt) * n * D, direction="store")])
+
+
+register("embed_splice", infer=_splice_infer, ref=_splice_ref, cost=_splice_cost,
+         doc="embedding rows, with rows whose slot is a row of the encoder cache taken from the cache "
+             "(image placeholder positions); out-of-range slots keep the embedding row")

@@ -323,3 +323,72 @@ def test_prefill_all_rows(tmp_path):
         el = max(rel(x[i] @ lm, ref[i]) for i in range(N0))
         print(f"all rows rank {r}: max over {N0} rows x rel L2 {ex:.2e}, logits rel L2 {el:.2e}")
         assert ex < TOL and el < TOL, f"rank {r}"
+
+
+# ------------------------------------------------------------------ image prompts (vision=True programs)
+IMG_ID, ENC_ROWS, IMG_OFF = 4000, 512, 37
+IMG_GRID = (1, 16, 18)                       # 72 image tokens
+
+
+def test_image_prefill_then_decode(tmp_path):
+    """vision=True prefill (image rows spliced from ``enc_cache``, M-RoPE rows from the host) and one decode
+    at position + delta, against transformers fed the same spliced embeddings and 3-axis positions (what
+    ``Qwen4MoeModel.forward`` does; ``tests/test_vision_text.py`` checks that equivalence on the CPU)."""
+    from engines.qwen4_35b_a3b import mrope
+    from engines.qwen4_35b_a3b.kernels.step import decode_source, load, prefill_source
+    kinds, ple = ("a", "g"), (1,)
+    model = real_model(kinds, ple)
+    cfg = Qwen4Config.from_hf(model.config)
+    rng = np.random.default_rng(7)
+    n_img = IMG_GRID[1] * IMG_GRID[2] // 4
+    ids = np.concatenate([rng.integers(6, IMG_ID, 10), [IMG_ID] * n_img,
+                          rng.integers(6, IMG_ID, N0 + 1 - 10 - n_img)]).astype(np.int32)
+    rows = bf(rng.standard_normal((n_img, D)) * 0.05)
+    pos3, delta = mrope.rope_index(ids, [IMG_GRID], IMG_ID, 2)
+    pos3 = pos3.copy()
+    pos3[:, N0] = N0 + delta  # the decode token: position + delta on every axis
+    with torch.no_grad():
+        emb = model.model.embed_tokens(torch.as_tensor(ids, dtype=torch.long)[None]).clone()
+        emb[0, 10:10 + n_img] = torch.as_tensor(np.asarray(rows, np.float32))
+        got = {}
+        h = model.lm_head.register_forward_hook(lambda m, i, o: got.__setitem__("x", i[0][0].float().numpy()))
+        ref = model(inputs_embeds=emb, position_ids=torch.as_tensor(pos3)[:, None, :],
+                    ple_input_ids=torch.as_tensor(ids, dtype=torch.long)[None], use_cache=False).logits[0].numpy()
+        h.remove()
+    xref = got["x"]
+    w = rank_tensors(model, cfg, kinds)
+    st = init_states(cfg, kinds, ple)
+    hasher = NGramHasher.from_hf(model.config)
+    table = model.model.layers[ple[0]].ple.ple_embedding.ngram_embedding.weight.detach().numpy()
+    nid, hist = hasher.ids(ids[:N0])
+    rows_p = np.zeros((C, 2048), np.float32)
+    rows_p[:N0] = gather_rows(table, nid)
+    cos_t, sin_t = w[0]["cos_table"], w[0]["sin_table"]
+    pos_p = np.zeros((3, C), np.int64)
+    pos_p[:, :N0] = pos3[:, :N0]
+    pos_p[:, N0:] = np.arange(N0, C)
+    slots_img = np.full(C, ENC_ROWS, np.int32)
+    slots_img[10:10 + n_img] = IMG_OFF + np.arange(n_img)
+    cache = np.zeros((ENC_ROWS, D), np.float32)
+    cache[IMG_OFF:IMG_OFF + n_img] = np.asarray(rows, np.float32)
+    pre = prefill_inputs(ids, rows_p)
+    del pre["positions"]
+    pre.update(rope_cos=mrope.rope_rows(cos_t, pos_p), rope_sin=mrope.rope_rows(sin_t, pos_p),
+               image_slots=slots_img, enc_cache=bf(cache))
+    names = state_names(kinds, ple)
+    n_load = iter(range(100))
+    src = prefill_source(list(kinds), C, PRIOR, ple, vision=True)
+    outs = run(lambda: load(src, tmp_path / f"vpre{next(n_load)}.py"), [{**w[r], **st[r], **pre} for r in range(TP)],
+               names, tmp_path / "vpre")
+    check(outs, ref[N0 - 1], xref[N0 - 1], w, "image prefill")
+    st = [dict(zip(names, (np.asarray(o) for o in outs[r][2:]))) for r in range(TP)]
+    p1 = np.full((3, 1), N0 + delta)
+    dec = {"tokens": ids[N0:N0 + 1], "slots": np.array([kv_row(N0)], np.int32),
+           "prior_rows": np.where(np.arange(PRIOR) < N0, kv_row(np.arange(PRIOR)), 0).astype(np.int32)[None],
+           "prior_used": np.array([N0], np.int32), "state_slots": np.array([SLOT], np.int32),
+           "ple_rows": bf(gather_rows(table, hasher.ids(ids[N0:], hist)[0])),
+           "rope_cos": mrope.rope_rows(cos_t, p1), "rope_sin": mrope.rope_rows(sin_t, p1)}
+    src = decode_source(list(kinds), 1, PRIOR, ple, vision=True)
+    outs = run(lambda: load(src, tmp_path / f"vdec{next(n_load)}.py"), [{**w[r], **st[r], **dec} for r in range(TP)],
+               names, tmp_path / "vdec")
+    check(outs, ref[N0], xref[N0], w, "image decode")

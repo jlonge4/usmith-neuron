@@ -1,5 +1,6 @@
 //! Step executors: run one bucket's step program and return its next tokens.
 
+pub mod mm_io;
 #[cfg(feature = "neuron")]
 pub mod nrt;
 pub mod pool;
@@ -56,6 +57,13 @@ pub struct StepInputs<'a> {
     pub state_slot: Option<&'a [i32]>,
     /// PLE: each row's n-gram embedding rows, bf16 bits (`crate::ple::PLE_ROWS`).
     pub ple_rows: Option<&'a [u16]>,
+    /// Image-capable models (`ModelInfo::mm`): every row's M-RoPE position, axis-major `[3 * rows]` (T, H,
+    /// W rows; rows = `tokens.len()`). Text and decode rows have the same value on the three axes (their
+    /// cache position plus the request's delta). The executor turns them into the programs' rotary rows.
+    pub rope_pos: Option<&'a [i32]>,
+    /// Image-capable models, prefill and mixed steps: each row's encoder-cache row (image placeholder
+    /// positions), `enc_cache_rows` (out of range) for every other row. `[rows]`.
+    pub image_slots: Option<&'a [i32]>,
 }
 
 impl StepInputs<'_> {
@@ -102,5 +110,13 @@ pub trait Executor: Send {
     /// them). Called only for models that declare per-sequence state (`ModelInfo::state_slots`).
     fn reset_state(&mut self, slots: &[i32]) -> anyhow::Result<()> {
         anyhow::bail!("this executor has no per-sequence state (asked to reset slots {slots:?})")
+    }
+
+    /// Run the vision encoder on one image and write its merged rows into encoder-cache rows
+    /// `[cache_row, cache_row + patches / merge^2)` on every rank. Called before the prefill chunk that
+    /// first needs them.
+    fn encode(&mut self, image: &crate::mm::EncoderInputs, cache_row: usize) -> anyhow::Result<()> {
+        let _ = (image, cache_row);
+        anyhow::bail!("this executor has no vision encoder")
     }
 }

@@ -1,0 +1,118 @@
+{
+ "max_tokens": 64,
+ "all_ok": false,
+ "rows": [
+  {
+   "image": 0,
+   "object": "circle",
+   "ids_equal": false,
+   "first_diff": 12,
+   "usage_ok": true,
+   "usage": {
+    "completion_tokens": 64,
+    "prompt_tokens": 227,
+    "total_tokens": 291
+   },
+   "stream_equal": true,
+   "reasoning": "The user wants a one-sentence description of the image. Looking at the image: there's a light blue background with a single red circle centered in it. I need to capture this concisely in one sentence."
+  },
+  {
+   "image": 1,
+   "object": "square",
+   "ids_equal": true,
+   "first_diff": null,
+   "usage_ok": true,
+   "usage": {
+    "completion_tokens": 64,
+    "prompt_tokens": 227,
+    "total_tokens": 291
+   },
+   "stream_equal": true,
+   "reasoning": "The user wants a one-sentence description of the image. Looking at the image: there's a light gray/off-white background with a solid green square centered in it. I need to capture this concisely in a "
+  },
+  {
+   "image": 2,
+   "object": "triangle",
+   "ids_equal": true,
+   "first_diff": null,
+   "usage_ok": true,
+   "usage": {
+    "completion_tokens": 64,
+    "prompt_tokens": 227,
+    "total_tokens": 291
+   },
+   "stream_equal": true,
+   "reasoning": "The user wants a one-sentence description of the image. Looking at the image: there's a light blue background with a solid blue triangle centered on it. I need to capture the essential elements concis"
+  },
+  {
+   "image": 3,
+   "object": "star",
+   "ids_equal": true,
+   "first_diff": null,
+   "usage_ok": true,
+   "usage": {
+    "completion_tokens": 64,
+    "prompt_tokens": 227,
+    "total_tokens": 291
+   },
+   "stream_equal": true,
+   "reasoning": "The user wants a one-sentence description of the image. Looking at the image, I see a simple five-pointed star in a yellow/gold color centered on a light gray background. I need to condense this into "
+  },
+  {
+   "image": 4,
+   "object": "circle",
+   "ids_equal": true,
+   "first_diff": null,
+   "usage_ok": true,
+   "usage": {
+    "completion_tokens": 64,
+    "prompt_tokens": 227,
+    "total_tokens": 291
+   },
+   "stream_equal": true,
+   "reasoning": "The user wants a one-sentence description of the image. Looking at the image, I see a solid orange circle centered on a light blue background. I need to capture the essential elements: the shape (circ"
+  },
+  {
+   "image": 5,
+   "object": "square",
+   "ids_equal": true,
+   "first_diff": null,
+   "usage_ok": true,
+   "usage": {
+    "completion_tokens": 64,
+    "prompt_tokens": 227,
+    "total_tokens": 291
+   },
+   "stream_equal": true,
+   "reasoning": "The user wants a one-sentence description of the image. Looking at the image: there's a light gray/off-white background with a single purple square centered in it. I need to keep it to one sentence, c"
+  },
+  {
+   "image": 6,
+   "object": "triangle",
+   "ids_equal": false,
+   "first_diff": 37,
+   "usage_ok": true,
+   "usage": {
+    "completion_tokens": 64,
+    "prompt_tokens": 227,
+    "total_tokens": 291
+   },
+   "stream_equal": true,
+   "reasoning": "The user wants a one-sentence description of the image. Looking at the image: there's a light blue background with a teal/green triangle centered on it. I need to capture the essential elements concis"
+  },
+  {
+   "image": 7,
+   "object": "text",
+   "ids_equal": true,
+   "first_diff": null,
+   "usage_ok": true,
+   "usage": {
+    "completion_tokens": 64,
+    "prompt_tokens": 227,
+    "total_tokens": 291
+   },
+   "stream_equal": false,
+   "reasoning": "The user wants a one-sentence description of the image. Looking at the image: it's a light gray/white background with the word \"HELLO\" in black, uppercase, sans-serif font, centered. I need to condens"
+  }
+ ]
+}

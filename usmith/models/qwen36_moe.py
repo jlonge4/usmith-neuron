@@ -215,16 +215,20 @@ def _gdn(p: Program, cfg: Qwen36Config, lay: Layout, i: int, x: str, n: int, bat
 
 
 def _attention(p: Program, cfg: Qwen36Config, lay: Layout, i: int, x: str, n: int, *,
-               decode: bool, pos: str, slots: str, tables: str, lengths: str | None, tag: str = ""):
+               decode: bool, pos: str, slots: str, tables: str, lengths: str | None, tag: str = "",
+               rope_pos: str | None = None, mrope_section: tuple[int, ...] | None = None):
+    """``rope_pos`` [3, n] (M-RoPE T/H/W positions, ``mrope_section`` interleaved) rotates q and k in place
+    of ``pos``; ``pos`` still gives the causal mask and KV positions."""
     L, r = f"l{i}", cfg.per_rank(lay.tp, lay.moe_layout)
     N = (lambda s: f"{L}.{tag}{s}") if tag else (lambda s: f"{L}.{s}")
     hq, hkv, d = r["hq"], r["hkv"], cfg.head_dim
+    mr = {"mrope_section": tuple(mrope_section)} if rope_pos else {}  # ty: ignore[invalid-argument-type]
     (qgate,) = p.call("linear", [x, f"{L}.wqgate"], name=N("qgate"), label="qgate")
     (k,) = p.call("linear", [x, f"{L}.wk"], name=N("k_proj"), label="k_proj")
     (v,) = p.call("linear", [x, f"{L}.wv"], name=N("v_proj"), label="v_proj")
-    (q, k2, gate) = p.call("qk_norm_rope_gated", [qgate, k, f"{L}.q_norm", f"{L}.k_norm", pos],
+    (q, k2, gate) = p.call("qk_norm_rope_gated", [qgate, k, f"{L}.q_norm", f"{L}.k_norm", rope_pos or pos],
                            name=N("qkn"), hq=hq, hkv=hkv, d=d,
-                           rotary_dim=cfg.rotary_dim, rope_theta=cfg.rope_theta, eps=cfg.rms_eps)
+                           rotary_dim=cfg.rotary_dim, rope_theta=cfg.rope_theta, eps=cfg.rms_eps, **mr)
     p.call("kv_write", [k2, v, slots, f"{L}.k_cache", f"{L}.v_cache"], name=N("kvw"),
            outs=[f"{L}.k_cache", f"{L}.v_cache"])
     if decode:

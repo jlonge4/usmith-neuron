@@ -23,6 +23,15 @@
 //!   `ple_rows`, each row's gathered n-gram table rows, hashed from the row's request tokens (its
 //!   token and the tokens before it in prompt + output), zeros for padded rows.
 //!
+//! * Image prompts (models with `ModelInfo::mm`, [`Engine::with_mm`]): a request may carry an
+//!   [`MmPrompt`] (its images and M-RoPE positions). Before its first prefill chunk runs, each image is
+//!   looked up in the encoder cache by content hash ([`EncoderCache`], rows of the device tensor
+//!   `enc_cache`); a miss runs the vision encoder (`Executor::encode`) into newly allocated rows (an
+//!   `encode` step in `/stats`), evicting the least recently used unreferenced images when full. A request
+//!   holds its images' rows until it leaves the engine. Every step of such a model carries `rope_pos`
+//!   (M-RoPE positions of every row; text rows and decode rows: cache position + the request's delta on all
+//!   three axes) and prefill and mixed steps carry `image_slots` (the cache row of each image position).
+//!
 //! Every step records host time and executor time, so a campaign can see how
 //! much of a step is runtime overhead versus device work (`/stats`).
 
@@ -35,8 +44,9 @@ use anyhow::{Result, bail};
 use serde::Serialize;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::config::Layout;
+use crate::config::{Layout, MmSpec};
 use crate::executor::{Executor, Phase, StepInputs};
+use crate::mm::MmPrompt;
 use crate::ple::Ple;
 
 /// What a request's stream receives.
@@ -101,6 +111,117 @@ impl StateSlots {
     }
 }
 
+/// Encoder-cache rows (`enc_cache` on device) keyed by image content hash. Entries stay after their last
+/// request leaves, for reuse, and are evicted least recently used first when rows run out; entries still
+/// referenced are never evicted.
+pub struct EncoderCache {
+    rows: usize,
+    free: Vec<(usize, usize)>,
+    entries: HashMap<u64, CacheEntry>,
+    tick: u64,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+struct CacheEntry {
+    off: usize,
+    len: usize,
+    refs: usize,
+    last: u64,
+}
+
+/// Where an image's rows are: already encoded, or allocated and still to be encoded.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CacheSlot {
+    Hit(usize),
+    Miss(usize),
+}
+
+impl EncoderCache {
+    pub fn new(rows: usize) -> Self {
+        EncoderCache {
+            rows,
+            free: vec![(0, rows)],
+            entries: HashMap::new(),
+            tick: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    /// Take a reference to image `hash` of `len` rows. None: no room even after evicting every unreferenced
+    /// entry (the request waits).
+    pub fn acquire(&mut self, hash: u64, len: usize) -> Option<CacheSlot> {
+        self.tick += 1;
+        if let Some(e) = self.entries.get_mut(&hash) {
+            e.refs += 1;
+            e.last = self.tick;
+            self.hits += 1;
+            return Some(CacheSlot::Hit(e.off));
+        }
+        loop {
+            if let Some(i) = self.free.iter().position(|&(_, n)| n >= len) {
+                let (off, n) = self.free[i];
+                if n == len {
+                    self.free.remove(i);
+                } else {
+                    self.free[i] = (off + len, n - len);
+                }
+                self.entries.insert(
+                    hash,
+                    CacheEntry {
+                        off,
+                        len,
+                        refs: 1,
+                        last: self.tick,
+                    },
+                );
+                self.misses += 1;
+                return Some(CacheSlot::Miss(off));
+            }
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(_, e)| e.refs == 0)
+                .min_by_key(|(_, e)| e.last)
+                .map(|(&h, _)| h)?;
+            self.forget(victim);
+        }
+    }
+
+    pub fn release(&mut self, hash: u64) {
+        if let Some(e) = self.entries.get_mut(&hash) {
+            e.refs = e.refs.saturating_sub(1);
+        }
+    }
+
+    /// Drop an entry and free its rows (its encode failed, or eviction).
+    pub fn forget(&mut self, hash: u64) {
+        if let Some(e) = self.entries.remove(&hash) {
+            self.free.push((e.off, e.len));
+            self.free.sort_unstable();
+            let mut merged: Vec<(usize, usize)> = Vec::with_capacity(self.free.len());
+            for &(o, n) in &self.free {
+                match merged.last_mut() {
+                    Some(m) if m.0 + m.1 == o => m.1 += n,
+                    _ => merged.push((o, n)),
+                }
+            }
+            self.free = merged;
+        }
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Images cached, and rows referenced by running or waiting requests.
+    pub fn usage(&self) -> (usize, usize) {
+        let held = self.entries.values().filter(|e| e.refs > 0).map(|e| e.len).sum();
+        (self.entries.len(), held)
+    }
+}
+
 pub struct Request {
     pub rid: u64,
     pub prompt: Vec<i32>,
@@ -112,9 +233,32 @@ pub struct Request {
     state_slot: Option<i32>,
     prefilled: usize,
     pub output: Vec<i32>,
+    /// Images and M-RoPE positions (image prompts).
+    pub mm: Option<MmPrompt>,
+    /// Encoder-cache row of every prompt position (`oob` where not an image token); set once the images
+    /// are in the cache.
+    img_slots: Option<Vec<i32>>,
+    /// Encoder-cache entries this request references.
+    img_held: Vec<u64>,
 }
 
 impl Request {
+    /// M-RoPE position (T, H, W) of the token at `pos` of prompt + output.
+    fn rope_at(&self, pos: usize) -> [i32; 3] {
+        match &self.mm {
+            Some(m) if pos < self.prompt.len() => {
+                let n = self.prompt.len();
+                [m.rope_pos[pos], m.rope_pos[n + pos], m.rope_pos[2 * n + pos]]
+            }
+            Some(m) => [pos as i32 + m.delta; 3],
+            None => [pos as i32; 3],
+        }
+    }
+
+    fn img_slot(&self, pos: usize, oob: i32) -> i32 {
+        self.img_slots.as_ref().and_then(|s| s.get(pos).copied()).unwrap_or(oob)
+    }
+
     /// The token at `pos` of prompt + output.
     fn token_at(&self, pos: usize) -> i32 {
         match pos.checked_sub(self.prompt.len()) {
@@ -142,6 +286,9 @@ pub struct StepRecord {
 #[derive(Default)]
 pub struct StepLog {
     pub records: Vec<StepRecord>,
+    /// Encoder-cache lookups (image prompts).
+    pub enc_hits: u64,
+    pub enc_misses: u64,
 }
 
 fn median(v: &mut [f64]) -> f64 {
@@ -158,7 +305,13 @@ impl StepLog {
     /// Same fields as the Python engine's `stats()`.
     pub fn stats(&self) -> serde_json::Value {
         let mut out = serde_json::Map::new();
-        for kind in ["prefill", "decode", "mixed"] {
+        if self.enc_hits + self.enc_misses > 0 {
+            out.insert(
+                "encoder_cache".into(),
+                serde_json::json!({"hits": self.enc_hits, "misses": self.enc_misses}),
+            );
+        }
+        for kind in ["prefill", "decode", "mixed", "encode"] {
             let rs: Vec<&StepRecord> = self.records.iter().filter(|r| r.kind == kind).collect();
             if rs.is_empty() {
                 continue;
@@ -201,6 +354,7 @@ pub enum Cmd {
         max_tokens: usize,
         ignore_eos: bool,
         sink: Sink,
+        mm: Option<MmPrompt>,
     },
     Shutdown,
 }
@@ -240,6 +394,16 @@ pub struct Engine {
     /// PLE table and hash (models with PLE), and the step's `ple_rows` buffer.
     ple: Option<Ple>,
     b_ple: Vec<u16>,
+    /// Image prompts: the encoder cache and the model's image token.
+    mm: Option<MmState>,
+    b_rope: Vec<i32>,
+    b_img: Vec<i32>,
+}
+
+struct MmState {
+    cache: EncoderCache,
+    image_token: i32,
+    merge2: usize,
 }
 
 /// Index of the first bucket >= n (Python `bisect_left`).
@@ -289,7 +453,25 @@ impl Engine {
             b_sslot: Vec::new(),
             ple: None,
             b_ple: Vec::new(),
+            mm: None,
+            b_rope: Vec::new(),
+            b_img: Vec::new(),
         }
+    }
+
+    /// Image prompts (`ModelInfo::mm`): an encoder cache of `enc_cache_rows` rows; every step then carries
+    /// `rope_pos`, and prefill and mixed steps `image_slots`.
+    pub fn with_mm(mut self, spec: Option<&MmSpec>) -> Self {
+        self.mm = spec.map(|s| MmState {
+            cache: EncoderCache::new(s.enc_cache_rows),
+            image_token: s.image_token_id,
+            merge2: s.merge_size * s.merge_size,
+        });
+        self
+    }
+
+    pub fn encoder_cache(&self) -> Option<&EncoderCache> {
+        self.mm.as_ref().map(|m| &m.cache)
     }
 
     /// PLE (`ModelInfo::ple`): every step carries `ple_rows` gathered from this table.
@@ -354,7 +536,20 @@ impl Engine {
 
     // ------------------------------------------------------------ API
     pub fn submit(&mut self, prompt: Vec<i32>, max_tokens: usize, ignore_eos: bool, sink: Option<Sink>) -> Result<u64> {
-        if let Err(e) = validate(&self.lay, &prompt, max_tokens) {
+        self.submit_mm(prompt, None, max_tokens, ignore_eos, sink)
+    }
+
+    /// Submit a prompt with images (`mm`: its placeholder runs line up with `mm.images`).
+    pub fn submit_mm(
+        &mut self,
+        prompt: Vec<i32>,
+        mm: Option<MmPrompt>,
+        max_tokens: usize,
+        ignore_eos: bool,
+        sink: Option<Sink>,
+    ) -> Result<u64> {
+        let check = validate(&self.lay, &prompt, max_tokens).and_then(|_| self.validate_mm(&prompt, mm.as_ref()));
+        if let Err(e) = check {
             if let Some(s) = &sink {
                 let _ = s.send(Event::Error(e.to_string()));
             }
@@ -372,8 +567,141 @@ impl Engine {
             state_slot: None,
             prefilled: 0,
             output: Vec::new(),
+            mm,
+            img_slots: None,
+            img_held: Vec::new(),
         });
         Ok(rid)
+    }
+
+    fn validate_mm(&self, prompt: &[i32], mm: Option<&MmPrompt>) -> Result<()> {
+        let Some(m) = mm else { return Ok(()) };
+        let Some(st) = &self.mm else {
+            bail!("this model takes no images")
+        };
+        let runs = crate::mrope::image_runs(prompt, st.image_token);
+        if runs.len() != m.images.len() || m.rope_pos.len() != 3 * prompt.len() {
+            bail!(
+                "{} image runs, {} images, {} rope positions for {} tokens",
+                runs.len(),
+                m.images.len(),
+                m.rope_pos.len(),
+                prompt.len()
+            );
+        }
+        let mut need = 0;
+        for (&(s, e), img) in runs.iter().zip(&m.images) {
+            if e - s != img.tokens || img.enc.patches != img.tokens * st.merge2 {
+                bail!(
+                    "image at {s}: {} placeholder tokens for {} image tokens",
+                    e - s,
+                    img.tokens
+                );
+            }
+            need += img.tokens;
+        }
+        if need > st.cache.rows() {
+            bail!(
+                "the prompt's images need {need} encoder-cache rows, the cache has {}",
+                st.cache.rows()
+            );
+        }
+        Ok(())
+    }
+
+    /// Put the front waiting request's images in the encoder cache (encoding the misses) and set its
+    /// image slots. Ok(false): no room yet (the request waits), or an encode failed (the request is
+    /// removed with an error on its stream).
+    fn ensure_images(&mut self) -> Result<bool> {
+        let r = self.waiting.front_mut().unwrap();
+        if r.img_slots.is_some() || r.mm.is_none() {
+            return Ok(true);
+        }
+        let st = self.mm.as_mut().expect("validated at submit");
+        let images = r.mm.as_ref().unwrap().images.clone();
+        let mut offs = Vec::with_capacity(images.len());
+        for img in &images {
+            match st.cache.acquire(img.hash, img.tokens) {
+                None => {
+                    for h in r.img_held.drain(..) {
+                        st.cache.release(h);
+                    }
+                    return Ok(false);
+                }
+                Some(slot) => {
+                    r.img_held.push(img.hash);
+                    let off = match slot {
+                        CacheSlot::Hit(o) => o,
+                        CacheSlot::Miss(o) => {
+                            let t0 = Instant::now();
+                            if let Err(e) = self.ex.encode(&img.enc, o) {
+                                // fail only this request; the others keep running
+                                st.cache.forget(img.hash);
+                                r.img_held.pop();
+                                let mut r = self.waiting.pop_front().unwrap();
+                                release(&mut self.pages, &mut self.states, &mut self.mm, &mut r);
+                                eprintln!("usmith-serve: vision encoder failed for request {}: {e:#}", r.rid);
+                                if let Some(s) = &r.sink {
+                                    let _ = s.send(Event::Error(format!("vision encoder: {e:#}")));
+                                }
+                                return Ok(false);
+                            }
+                            let us = t0.elapsed().as_secs_f64() * 1e6;
+                            self.log.lock().unwrap().records.push(StepRecord {
+                                kind: "encode",
+                                bucket: img.enc.patches,
+                                real: img.enc.patches,
+                                t_host_us: 0.0,
+                                t_exec_us: us,
+                            });
+                            o
+                        }
+                    };
+                    offs.push(off);
+                }
+            }
+        }
+        let oob = st.cache.rows() as i32;
+        let mut slots = vec![oob; r.prompt.len()];
+        for (&(s, e), off) in crate::mrope::image_runs(&r.prompt, st.image_token).iter().zip(offs) {
+            for (k, sl) in slots[s..e].iter_mut().enumerate() {
+                *sl = (off + k) as i32;
+            }
+        }
+        r.img_slots = Some(slots);
+        let mut log = self.log.lock().unwrap();
+        log.enc_hits = st.cache.hits;
+        log.enc_misses = st.cache.misses;
+        Ok(true)
+    }
+
+    /// Image-capable models: set row `row` of the step's `rope_pos` (`rows` rows) and `image_slots`.
+    fn mm_row(b_rope: &mut [i32], b_img: &mut [i32], rows: usize, row: usize, rope: [i32; 3], slot: i32) {
+        for ax in 0..3 {
+            b_rope[ax * rows + row] = rope[ax];
+        }
+        if !b_img.is_empty() {
+            b_img[row] = slot;
+        }
+    }
+
+    /// Reset the step's `rope_pos` (every row: its `positions` value on all axes) and, with `img`, its
+    /// `image_slots` (all out of range).
+    fn mm_clear(&mut self, img: bool) {
+        let Some(st) = &self.mm else { return };
+        let rows = self.b_tokens.len();
+        self.b_rope.clear();
+        for _ in 0..3 {
+            self.b_rope.extend_from_slice(&self.b_positions[..rows]);
+        }
+        self.b_img.clear();
+        if img {
+            self.b_img.resize(rows, st.cache.rows() as i32);
+        }
+    }
+
+    fn oob(&self) -> i32 {
+        self.mm.as_ref().map_or(0, |m| m.cache.rows() as i32)
     }
 
     /// Remove a waiting or running request (client gone, or cancelled): its pages and state slot are
@@ -387,7 +715,7 @@ impl Engine {
             None
         };
         let Some(mut r) = r else { return false };
-        release(&mut self.pages, &mut self.states, &mut r);
+        release(&mut self.pages, &mut self.states, &mut self.mm, &mut r);
         if let Some(s) = &r.sink {
             let _ = s.send(Event::Error("aborted".into()));
         }
@@ -455,7 +783,7 @@ impl Engine {
     }
 
     fn finish(&mut self, mut r: Request) {
-        release(&mut self.pages, &mut self.states, &mut r);
+        release(&mut self.pages, &mut self.states, &mut self.mm, &mut r);
         finished_hold(&mut self.completed, r);
     }
 
@@ -533,7 +861,7 @@ impl Engine {
                 None => {
                     // fail only this request: no program can attend to its cached prefix
                     let mut r = self.waiting.pop_front().unwrap();
-                    release(&mut self.pages, &mut self.states, &mut r);
+                    release(&mut self.pages, &mut self.states, &mut self.mm, &mut r);
                     if let Some(s) = &r.sink {
                         let _ = s.send(Event::Error(format!(
                             "no prefill bucket attends to a {prefilled}-token cached prefix (prompt {plen} tokens)"
@@ -547,6 +875,9 @@ impl Engine {
         let n = remaining.min(bucket);
         if !Self::ensure_pages(&mut self.pages, ps, r, r.prefilled + n + 1) {
             return Ok(None); // wait for pages to free up
+        }
+        if !self.ensure_images()? {
+            return Ok(None); // wait for encoder-cache rows
         }
         let Some(sslot) = self.admit_state()? else {
             return Ok(None);
@@ -586,6 +917,22 @@ impl Engine {
                 ple_row(ple, &mut self.b_ple, pad + k, r, start + k);
             }
         }
+        if self.mm.is_some() {
+            self.mm_clear(true);
+            let oob = self.oob();
+            let r = self.waiting.front().unwrap();
+            for k in 0..n {
+                let p = start + k;
+                Self::mm_row(
+                    &mut self.b_rope,
+                    &mut self.b_img,
+                    bucket,
+                    pad + k,
+                    r.rope_at(p),
+                    r.img_slot(p, oob),
+                );
+            }
+        }
         let stateful = self.states.is_some();
         let t1 = Instant::now();
         let out = self.ex.run(
@@ -601,6 +948,8 @@ impl Engine {
                 state_slots: None,
                 state_slot: stateful.then_some(&self.b_sslot[..]),
                 ple_rows: ple_rows(&self.ple, &self.b_ple),
+                rope_pos: self.mm.is_some().then_some(&self.b_rope[..]),
+                image_slots: self.mm.is_some().then_some(&self.b_img[..]),
             },
         )?;
         let t2 = Instant::now();
@@ -667,6 +1016,13 @@ impl Engine {
                 ple_row(ple, &mut self.b_ple, j, r, r.kv_len());
             }
         }
+        if self.mm.is_some() {
+            self.mm_clear(false);
+            for (j, &idx) in batch.iter().enumerate() {
+                let r = &self.running[idx];
+                Self::mm_row(&mut self.b_rope, &mut self.b_img, bucket, j, r.rope_at(r.kv_len()), 0);
+            }
+        }
         let t1 = Instant::now();
         let nxt = self.ex.run(
             Phase::Decode,
@@ -681,6 +1037,8 @@ impl Engine {
                 state_slots: self.states.is_some().then_some(&self.b_sslots[..]),
                 state_slot: None,
                 ple_rows: ple_rows(&self.ple, &self.b_ple),
+                rope_pos: self.mm.is_some().then_some(&self.b_rope[..]),
+                image_slots: None,
             },
         )?;
         let t2 = Instant::now();
@@ -693,7 +1051,7 @@ impl Engine {
             }
         }
         for &idx in &finished {
-            release(&mut self.pages, &mut self.states, &mut self.running[idx]);
+            release(&mut self.pages, &mut self.states, &mut self.mm, &mut self.running[idx]);
         }
         for &idx in finished.iter().rev() {
             let r = self.running.remove(idx);
@@ -734,6 +1092,9 @@ impl Engine {
         let start = r.prefilled;
         let n = (r.prompt.len() - start).min(c);
         if batch.is_empty() || batch.len() > bmax || !Self::ensure_pages(&mut self.pages, ps, r, start + n + 1) {
+            return Ok(None);
+        }
+        if !self.ensure_images()? {
             return Ok(None);
         }
         let Some(sslot) = self.admit_state()? else {
@@ -783,6 +1144,33 @@ impl Engine {
                 ple_row(ple, &mut self.b_ple, c + j, d, d.kv_len());
             }
         }
+        if self.mm.is_some() {
+            self.mm_clear(true);
+            let oob = self.oob();
+            let r = self.waiting.front().unwrap();
+            for k in 0..n {
+                let p = start + k;
+                Self::mm_row(
+                    &mut self.b_rope,
+                    &mut self.b_img,
+                    rows,
+                    k,
+                    r.rope_at(p),
+                    r.img_slot(p, oob),
+                );
+            }
+            for (j, &idx) in batch.iter().enumerate() {
+                let d = &self.running[idx];
+                Self::mm_row(
+                    &mut self.b_rope,
+                    &mut self.b_img,
+                    rows,
+                    c + j,
+                    d.rope_at(d.kv_len()),
+                    oob,
+                );
+            }
+        }
         let t1 = Instant::now();
         let out = self.ex.run(
             Phase::Mixed,
@@ -797,6 +1185,8 @@ impl Engine {
                 state_slots: self.states.is_some().then_some(&self.b_sslots[..]),
                 state_slot: self.states.is_some().then_some(&self.b_sslot[..]),
                 ple_rows: ple_rows(&self.ple, &self.b_ple),
+                rope_pos: self.mm.is_some().then_some(&self.b_rope[..]),
+                image_slots: self.mm.is_some().then_some(&self.b_img[..]),
             },
         )?;
         let t2 = Instant::now();
@@ -808,7 +1198,7 @@ impl Engine {
             }
         }
         for &idx in &finished {
-            release(&mut self.pages, &mut self.states, &mut self.running[idx]);
+            release(&mut self.pages, &mut self.states, &mut self.mm, &mut self.running[idx]);
         }
         for &idx in finished.iter().rev() {
             let r = self.running.remove(idx);
@@ -839,7 +1229,7 @@ impl Engine {
     fn fail_all(&mut self, msg: &str) {
         let all: Vec<Request> = self.waiting.drain(..).chain(self.running.drain(..)).collect();
         for mut r in all {
-            release(&mut self.pages, &mut self.states, &mut r);
+            release(&mut self.pages, &mut self.states, &mut self.mm, &mut r);
             if let Some(s) = &r.sink {
                 let _ = s.send(Event::Error(msg.to_string()));
             }
@@ -882,8 +1272,9 @@ impl Engine {
                         max_tokens,
                         ignore_eos,
                         sink,
+                        mm,
                     } => {
-                        let _ = self.submit(prompt, max_tokens, ignore_eos, Some(sink));
+                        let _ = self.submit_mm(prompt, mm, max_tokens, ignore_eos, Some(sink));
                     }
                     Cmd::Shutdown => return,
                 }
@@ -915,8 +1306,13 @@ fn ple_rows<'a>(ple: &Option<Ple>, buf: &'a [u16]) -> Option<&'a [u16]> {
 }
 
 /// Return a request's KV pages and state slot to their free lists.
-fn release(pages: &mut PageAllocator, states: &mut Option<StateSlots>, r: &mut Request) {
+fn release(pages: &mut PageAllocator, states: &mut Option<StateSlots>, mm: &mut Option<MmState>, r: &mut Request) {
     pages.release(&std::mem::take(&mut r.pages));
+    if let Some(st) = mm.as_mut() {
+        for h in r.img_held.drain(..) {
+            st.cache.release(h);
+        }
+    }
     if let (Some(st), Some(s)) = (states.as_mut(), r.state_slot.take()) {
         st.release(s);
     }

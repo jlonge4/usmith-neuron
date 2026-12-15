@@ -16,6 +16,19 @@ bf16, then every state tensor, updated in place); x lets a host check the logits
 ``*_source(kinds, ..., ple=(1,))`` writes the entry kernel for a list of layer kinds (``"g"`` DeltaNet,
 ``"a"`` attention) with PLE on the layer indices in ``ple``, so 1/2-layer builds have the 40-layer per-rank
 shapes. Neuron host only: imports nki.
+
+``vision=True`` (image prompts, campaign qwen4-35b-a3b-vision) changes only the entry's inputs and ``prep``:
+
+* the rotary rows come from the host as ``rope_cos`` / ``rope_sin`` [rows, 32] fp32 (mixed: ``_c`` for the
+  chunk rows, ``_d`` for the decode rows) in place of gathering ``cos_table`` / ``sin_table`` at
+  ``positions``. The host takes them from the same exported tables at the M-RoPE positions
+  (``engines.qwen4_35b_a3b.mrope.rope_rows``), so a text row gets the bits the gather would give.
+* prefill and mixed chunks read the encoder cache ``enc_cache`` [R, 2048] bf16 (resident) and take
+  ``image_slots`` [T] int32 (``image_slots_c`` in mixed): ``kernels/splice.py`` puts the cache row of each
+  image position in place of its embedding row before ``hc_expand``; text rows (slot R) keep the gather.
+* ``positions`` is not an input (the KV inputs derived from it stay as they are).
+
+PLE needs no change: the host hashes the prompt's token ids, which hold the image placeholder ids.
 """
 from __future__ import annotations
 
@@ -66,6 +79,7 @@ from engines.qwen4_35b_a3b.kernels.blocks import (
     ple_chunk,
     ple_dec,
 )
+from engines.qwen4_35b_a3b.kernels.splice import embed_splice_body
 from usmith.kernels.nki_utils import private_shared_hbm, sbuf_name_scope
 
 GATE = "sigmoid"
@@ -235,6 +249,18 @@ def prep(tokens, positions, embed, cos_table, sin_table, n, tag):
     return expand(e, n, f"{tag}_hyper"), cos, sin
 
 
+def prep_v(tokens, rope_cos, rope_sin, embed, n, tag, enc_cache=None, image_slots=None):
+    """``prep`` of the vision programs: host rotary rows, and the image rows spliced in when given."""
+    if enc_cache is None:
+        from nkilib.experimental.misc.gather import gather
+        with private_shared_hbm(), sbuf_name_scope(f"{tag}_"):
+            e = gather(embed, 0, tokens)
+    else:
+        e = nl.ndarray((n, D), dtype=nl.bfloat16, buffer=nl.hbm, name=f"{tag}_emb")
+        embed_splice_body(embed, tokens, enc_cache, image_slots, e, f"{tag}_spl")
+    return expand(e, n, f"{tag}_hyper"), rope_cos, rope_sin
+
+
 def head_rows4(hc_last, hd, B, name="head_rows"):
     """[last real chunk row | decode rows] of hyper as [B + 1, S*D] private HBM."""
     hh = nl.ndarray((B + 1, SD), dtype=nl.bfloat16, buffer=nl.hbm, name=name)
@@ -264,6 +290,14 @@ PREFILL_IN = ("tokens", "positions", "chunk_len", "embed", "cos_table", "sin_tab
 MIXED_IN = ("tokens_c", "positions_c", "chunk_len", "slots_c", "prior_rows", "prior_used", "state_slot",
             "mask_pack", "tokens_d", "positions_d", "slots_d", "prior_rows_d", "prior_used_d", "state_slots",
             "embed", "cos_table", "sin_table", "ple_rows", "hc_rank")
+# vision=True entries
+DECODE_IN_V = ("tokens", "embed", "rope_cos", "rope_sin", "slots", "prior_rows", "prior_used", "state_slots",
+               "ple_rows", "hc_rank")
+PREFILL_IN_V = ("tokens", "chunk_len", "embed", "enc_cache", "image_slots", "rope_cos", "rope_sin", "slots",
+                "prior_rows", "prior_used", "state_slot", "mask_pack", "ple_rows", "hc_rank")
+MIXED_IN_V = ("tokens_c", "chunk_len", "slots_c", "prior_rows", "prior_used", "state_slot", "mask_pack",
+              "tokens_d", "slots_d", "prior_rows_d", "prior_used_d", "state_slots", "embed", "enc_cache",
+              "image_slots_c", "rope_cos_c", "rope_sin_c", "rope_cos_d", "rope_sin_d", "ple_rows", "hc_rank")
 
 
 def layer_args(i, kind, ple):
@@ -297,7 +331,7 @@ def _source(fn, inputs, pre, kinds, ple, call, post):
         "import nki.collectives as ncc",
         "import nki.language as nl",
         "from engines.qwen4_35b_a3b.kernels.blocks import hc_mixer, head4, last_hyper",
-        "from engines.qwen4_35b_a3b.kernels.step import chunk_layer, dec_layer, head_rows4, mixed_layer, prep",
+        "from engines.qwen4_35b_a3b.kernels.step import chunk_layer, dec_layer, head_rows4, mixed_layer, prep, prep_v",
         "", "",
         "@nki.jit",
         f"def {fn}({sig}):",
@@ -306,25 +340,27 @@ def _source(fn, inputs, pre, kinds, ple, call, post):
     ])
 
 
-def decode_source(kinds, bsz, prior_max, ple=(1,)):
+def decode_source(kinds, bsz, prior_max, ple=(1,), vision=False):
     pre = [f"    B = {bsz}",
-           "    h, cos, sin = prep(tokens, positions, embed, cos_table, sin_table, B, 'pd')",
+           ("    h, cos, sin = prep_v(tokens, rope_cos, rope_sin, embed, B, 'pd')" if vision else
+            "    h, cos, sin = prep(tokens, positions, embed, cos_table, sin_table, B, 'pd')"),
            "    c = dict(B=B, group=group, hc_rank=hc_rank, state_slots=state_slots, slots=slots, prior_rows=prior_rows,",
            f"             prior_used=prior_used, prior_max={prior_max}, cos=cos, sin=sin, ple_rows=ple_rows)"]
-    return _source("decode_step", DECODE_IN, pre, kinds, ple,
+    return _source("decode_step", DECODE_IN_V if vision else DECODE_IN, pre, kinds, ple,
                    lambda i, k, a: f"    h = dec_layer({i}, {k!r}, h, c, {a})",
                    lambda st: ["    nt, x = head4(h, B, group, hc_rank, hcf_norm, hcf_w_dn, hcf_w_up, lm_head, vocab_base)",
                                f"    return (nt, x, {', '.join(st)})"])
 
 
-def prefill_source(kinds, chunk, prior_max, ple=(1,), all_rows=False):
+def prefill_source(kinds, chunk, prior_max, ple=(1,), all_rows=False, vision=False):
     """``all_rows`` (the logits gate): also return x [T, D] of every chunk row (output 2, before the states)."""
     pre = [f"    T = {chunk}",
-           "    h, cos, sin = prep(tokens, positions, embed, cos_table, sin_table, T, 'pc')",
+           ("    h, cos, sin = prep_v(tokens, rope_cos, rope_sin, embed, T, 'pc', enc_cache, image_slots)" if vision
+            else "    h, cos, sin = prep(tokens, positions, embed, cos_table, sin_table, T, 'pc')"),
            "    c = dict(T=T, group=group, hc_rank=hc_rank, state_slot=state_slot, chunk_len=chunk_len,",
            "             mask_pack=mask_pack, slots=slots, prior_rows=prior_rows, prior_used=prior_used,",
            f"             prior_max={prior_max}, cos=cos, sin=sin, ple_rows=ple_rows)"]
-    return _source("prefill_step", PREFILL_IN, pre, kinds, ple,
+    return _source("prefill_step", PREFILL_IN_V if vision else PREFILL_IN, pre, kinds, ple,
                    lambda i, k, a: f"    h = chunk_layer({i}, {k!r}, h, c, {a})",
                    lambda st: [("    nt, x = head4(last_hyper(h, chunk_len, 'last_h'), 1, group, hc_rank, hcf_norm, "
                                 "hcf_w_dn, hcf_w_up, lm_head, vocab_base)"),
@@ -338,17 +374,19 @@ _ALL_ROWS = [
 ]
 
 
-def mixed_source(kinds, chunk, bsz, prior_max_c, prior_max_d, ple=(1,)):
-    pre = [f"    T, B = {chunk}, {bsz}",
-           "    hc, cos_c, sin_c = prep(tokens_c, positions_c, embed, cos_table, sin_table, T, 'pc')",
-           "    hd, cos_d, sin_d = prep(tokens_d, positions_d, embed, cos_table, sin_table, B, 'pd')",
+def mixed_source(kinds, chunk, bsz, prior_max_c, prior_max_d, ple=(1,), vision=False):
+    prep_c = ("    hc, cos_c, sin_c = prep_v(tokens_c, rope_cos_c, rope_sin_c, embed, T, 'pc', enc_cache, image_slots_c)"
+              if vision else "    hc, cos_c, sin_c = prep(tokens_c, positions_c, embed, cos_table, sin_table, T, 'pc')")
+    prep_d = ("    hd, cos_d, sin_d = prep_v(tokens_d, rope_cos_d, rope_sin_d, embed, B, 'pd')" if vision
+              else "    hd, cos_d, sin_d = prep(tokens_d, positions_d, embed, cos_table, sin_table, B, 'pd')")
+    pre = [f"    T, B = {chunk}, {bsz}", prep_c, prep_d,
            "    c = dict(T=T, group=group, hc_rank=hc_rank, state_slot=state_slot, chunk_len=chunk_len,",
            "             mask_pack=mask_pack, slots=slots_c, prior_rows=prior_rows, prior_used=prior_used,",
            f"             prior_max={prior_max_c}, cos=cos_c, sin=sin_c, ple_rows=ple_rows)",
            "    d = dict(B=B, group=group, hc_rank=hc_rank, state_slots=state_slots, slots=slots_d,",
            "             prior_rows=prior_rows_d, prior_used=prior_used_d,",
            f"             prior_max={prior_max_d}, cos=cos_d, sin=sin_d, ple_rows=ple_rows)"]
-    return _source("mixed_step", MIXED_IN, pre, kinds, ple,
+    return _source("mixed_step", MIXED_IN_V if vision else MIXED_IN, pre, kinds, ple,
                    lambda i, k, a: f"    hc, hd = mixed_layer({i}, {k!r}, hc, hd, c, d, {a})",
                    lambda st: ["    hh = head_rows4(last_hyper(hc, chunk_len, 'last_h'), hd, B)",
                                ("    nt, x = head4(hh, B + 1, group, hc_rank, hcf_norm, hcf_w_dn, hcf_w_up, lm_head, "

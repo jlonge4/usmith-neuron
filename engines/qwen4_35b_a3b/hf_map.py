@@ -83,3 +83,27 @@ def program_weights(sd: dict | Checkpoint, cfg: Qwen4Config, tp: int, r: int) ->
         moe["w_d"] = dn[:, :, part]
         out.update({f"{L}.{k}": v for k, v in moe.items()})
     return out
+
+
+def vision_full_weights(sd: dict, cfg) -> dict:
+    """HF ``Qwen4MoeVisionModel`` state dict (``model.visual.`` / ``visual.`` prefixes dropped) -> the full
+    (TP1) weights of ``usmith.models.vision.build_encoder``: linear weights [in, out], biases [out]."""
+    sd = {k.split("visual.", 1)[-1]: np.asarray(v) for k, v in sd.items()}
+    w = {"patch_w": sd["patch_embed.proj.weight"].reshape(cfg.hidden, -1).T, "patch_b": sd["patch_embed.proj.bias"],
+         "pos_table": sd["pos_embed.weight"]}
+    for i in range(cfg.depth):
+        p, B = f"blocks.{i}.", f"v{i}"
+        for nm in ("norm1", "norm2"):
+            w[f"{B}.{nm}_w"], w[f"{B}.{nm}_b"] = sd[p + nm + ".weight"], sd[p + nm + ".bias"]
+        for dst, src in (("qkv", "attn.qkv"), ("proj", "attn.proj"), ("fc1", "mlp.linear_fc1"), ("fc2", "mlp.linear_fc2")):
+            w[f"{B}.{dst}_w"], w[f"{B}.{dst}_b"] = sd[p + src + ".weight"].T, sd[p + src + ".bias"]
+    w["merger.norm_w"], w["merger.norm_b"] = sd["merger.norm.weight"], sd["merger.norm.bias"]
+    for dst, src in (("fc1", "linear_fc1"), ("fc2", "linear_fc2")):
+        w[f"merger.{dst}_w"], w[f"merger.{dst}_b"] = sd[f"merger.{src}.weight"].T, sd[f"merger.{src}.bias"]
+    return w
+
+
+def vision_weights(sd: dict, cfg, tp: int, r: int) -> dict:
+    """Rank ``r``'s encoder weights (``usmith.models.vision.shard_weights`` of ``vision_full_weights``)."""
+    from usmith.models.vision import shard_weights
+    return shard_weights(cfg, vision_full_weights(sd, cfg), tp, r)

@@ -274,13 +274,26 @@ def _qkn_gated_ref(a, ins, outs):
     q = _rms(q, qn, a.get("eps", 1e-6))
     k = _rms(k, kn, a.get("eps", 1e-6))
     inv = 1.0 / (a.get("rope_theta", 1e7) ** (np.arange(0, rot, 2, dtype=np.float64) / rot))
-    f = pos.astype(np.float64)[:, None] * inv[None, :]
+    if pos.ndim == 2:  # M-RoPE [3, n]: frequency j rotates by the position on axis freq_axis[j]
+        ax = _mrope_axis(len(inv), a["mrope_section"])
+        f = pos.astype(np.float64)[ax].T * inv[None, :]
+    else:
+        f = pos.astype(np.float64)[:, None] * inv[None, :]
     cos, sin = np.cos(f), np.sin(f)
     cos, sin = np.concatenate([cos, cos], -1), np.concatenate([sin, sin], -1)  # transformers' text rotary
     cos, sin = cos[:, None, :], sin[:, None, :]
     q = np.concatenate([q[..., :rot] * cos + _rotate_half(q[..., :rot]) * sin, q[..., rot:]], axis=-1)
     k = np.concatenate([k[..., :rot] * cos + _rotate_half(k[..., :rot]) * sin, k[..., rot:]], axis=-1)
     return [q, k, gate]
+
+
+def _mrope_axis(n_freq, section):
+    """transformers' interleaved M-RoPE layout: H on j % 3 == 1 (j < 3 * section[1]), W on j % 3 == 2
+    (j < 3 * section[2]), T elsewhere."""
+    ax = np.zeros(n_freq, np.int64)
+    for dim in (1, 2):
+        ax[dim:section[dim] * 3:3] = dim
+    return ax
 
 
 def _qkn_gated_cost(a, ins, outs):

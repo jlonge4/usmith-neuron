@@ -50,6 +50,100 @@ pub struct ModelInfo {
     /// carries `ple_rows` (see `StepInputs::ple_rows`). None: no PLE.
     #[serde(default)]
     pub ple: Option<PleSpec>,
+    /// Image prompts (manifest `mm`, Qwen4 vision): token ids, M-RoPE layout, encoder cache and the
+    /// image processor settings. None: text only.
+    #[serde(default)]
+    pub mm: Option<MmSpec>,
+    /// Chat format of `/v1/chat/completions` (`"qwen4"`: `crate::mm::render_chat`). None: no chat route.
+    #[serde(default)]
+    pub chat_format: Option<String>,
+}
+
+/// The chat format of a manifest's `model`: Qwen4 manifests (`qwen4_moe`, with or without `mm`) render
+/// chats with the Qwen4 format.
+pub fn chat_format(model: Option<&str>, has_mm: bool) -> Option<String> {
+    (model == Some("qwen4_moe") || has_mm).then(|| "qwen4".to_string())
+}
+
+/// Manifest `mm` (written by `engines/qwen4_35b_a3b/export.py` `mm_spec`).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct MmSpec {
+    pub image_token_id: i32,
+    pub vision_start_token_id: i32,
+    pub vision_end_token_id: i32,
+    /// Rotary frequencies per axis (T, H, W), interleaved (`crate::mrope::freq_axis`).
+    pub mrope_section: Vec<usize>,
+    /// Resident names of the 1-D rotary tables `[max_pos, n_freq]` fp32 (cos, sin).
+    #[serde(default = "rope_tables")]
+    pub rope_tables: Vec<String>,
+    /// Resident name and rows of the encoder cache `[rows, hidden]` bf16.
+    #[serde(default = "enc_cache")]
+    pub enc_cache: String,
+    pub enc_cache_rows: usize,
+    pub patch_size: usize,
+    pub temporal_patch_size: usize,
+    pub merge_size: usize,
+    pub min_pixels: usize,
+    pub max_pixels: usize,
+    pub image_mean: Vec<f32>,
+    pub image_std: Vec<f32>,
+    pub num_position_embeddings: usize,
+    pub head_dim: usize,
+    pub rope_theta: f64,
+    /// Patch counts the loaded encoder programs take (filled in by the executor; an image of another
+    /// size is rejected).
+    #[serde(default)]
+    pub encoder_patches: Vec<usize>,
+}
+
+fn rope_tables() -> Vec<String> {
+    vec!["cos_table".into(), "sin_table".into()]
+}
+fn enc_cache() -> String {
+    "enc_cache".into()
+}
+
+impl MmSpec {
+    pub fn vision_cfg(&self) -> crate::vision::VisionCfg {
+        let three = |v: &[f32]| [v[0], v[1], v[2]];
+        crate::vision::VisionCfg {
+            patch: self.patch_size,
+            temporal: self.temporal_patch_size,
+            merge: self.merge_size,
+            in_channels: 3,
+            min_pixels: self.min_pixels,
+            max_pixels: self.max_pixels,
+            mean: three(&self.image_mean),
+            std: three(&self.image_std),
+            grid_side: (self.num_position_embeddings as f64).sqrt().round() as usize,
+            head_dim: self.head_dim,
+            rope_theta: self.rope_theta,
+        }
+    }
+
+    /// The Qwen4-35B-A3B values (tests).
+    pub fn qwen4(enc_cache_rows: usize) -> Self {
+        MmSpec {
+            image_token_id: 248056,
+            vision_start_token_id: 248053,
+            vision_end_token_id: 248054,
+            mrope_section: vec![11, 11, 10],
+            rope_tables: rope_tables(),
+            enc_cache: enc_cache(),
+            enc_cache_rows,
+            patch_size: 16,
+            temporal_patch_size: 2,
+            merge_size: 2,
+            min_pixels: 65536,
+            max_pixels: 16777216,
+            image_mean: vec![0.5; 3],
+            image_std: vec![0.5; 3],
+            num_position_embeddings: 2304,
+            head_dim: 72,
+            rope_theta: 10000.0,
+            encoder_patches: vec![784],
+        }
+    }
 }
 
 /// Manifest `ple`: `{"model_path": <HF checkpoint dir>, "ple_layer_index": 0}`. The table, hash
