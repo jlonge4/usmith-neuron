@@ -28,22 +28,23 @@ Each engine keeps its own results, raw bench links and known issues in its READM
 ## How the agents work
 
 ```mermaid
-flowchart LR
-    H([Human: goal, methodology, reviews]) --> C
-    subgraph C [CPU agent: Lightsail, no Trainium]
-        direction TB
-        C1[Golden reference from HF] --> C2[Write NKI kernel]
-        C2 --> C3[Simulate vs golden<br/>compile with neuronx-cc<br/>usmith lint]
-        C3 --> C4[Predict time vs<br/>entitlement floor]
+flowchart TD
+    subgraph SETUP ["Start of a campaign"]
+        direction LR
+        G["Goal, set by a human"] --> R["Read reference engines"] --> E["Best possible step time"]
     end
-    C -- push branch --> D
-    subgraph D [Device agent: trn2.3xlarge]
-        direction TB
-        D1[Device tests vs golden] --> D2[Measure vs prediction]
-        D2 --> D3[Serve end to end<br/>bench vs vllm-neuron]
+    subgraph CPU ["CPU machine"]
+        direction LR
+        K["Change one kernel"] --> S["Simulate vs HF golden"] --> P["Predict step time"]
     end
-    D -- TACTICS, STATUS, gaps --> H
-    D -. next directions .-> C
+    subgraph DEV ["trn2.3xlarge"]
+        direction LR
+        M["Measure and profile"] --> T["Log result in TACTICS"]
+    end
+    SETUP --> CPU --> DEV
+    DEV -- "gap left: next change" --> CPU
+    DEV -- "goal met" --> B["Serve and benchmark"]
+    DEV -. "new check or tool" .-> HN["Harness improves:<br/>the next model starts with it"]
 ```
 
 Every change is logged in the campaign's `TACTICS.md` with its prediction, floor and outcome (kept,
