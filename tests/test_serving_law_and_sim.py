@@ -197,3 +197,28 @@ def test_best_preset_matches_measured_bench_and_sweep_defaults_to_fixed_lengths(
                     "--requests", "8", "--osl", "64", "--prefill-buckets", "1024", "3584"])
     row = json.loads(capsys.readouterr().out)[0]
     assert row["ttft_p50_ms"] == pytest.approx(measured[1][0], rel=0.10)
+
+
+def test_mixed_buckets_pad_rows_to_the_smallest_mixed_neff_and_itl_p90_is_reported(capsys):
+    best = serving_law.PRESETS["qwen3-8b-best"]
+
+    def run(**kw):
+        reqs = sched_sim.closed_loop(32, 1024, 512)
+        cost = sched_sim.SimCost(best, prefill_buckets=(1024, 3584), **kw)
+        done, _ = sched_sim.simulate(reqs, chunk=512, max_running=8, concurrency=4, cost=cost)
+        return sched_sim.summarize(done)
+
+    default = run(decode_buckets=(1, 8))
+    # One mixed NEFF at the largest decode bucket is the default
+    assert run(decode_buckets=(1, 8), mixed_buckets=(8,)) == default
+    # 4 running rows no longer pay for 8 when decode:4 and mixed:4 are deployed
+    four = run(decode_buckets=(1, 4, 8), mixed_buckets=(4, 8))
+    assert four["tpot_p90_ms"] < default["tpot_p90_ms"] - 0.5
+    assert four["output_tok_s"] > default["output_tok_s"]
+    for s in (default, four):
+        assert 0 < s["itl_p90_ms"] <= s["itl_p99_ms"]
+    sched_sim.main(["--preset", "qwen3-8b-best", "--chunks", "512", "--max-running", "8", "--concurrency", "4",
+                    "--requests", "32", "--osl", "512", "--prefill-buckets", "1024", "3584",
+                    "--decode-buckets", "1", "4", "8", "--mixed-buckets", "4", "8"])
+    row = json.loads(capsys.readouterr().out)[0]
+    assert row["tpot_p90_ms"] == four["tpot_p90_ms"]
