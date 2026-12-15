@@ -3,6 +3,9 @@
 TP8 per rank: 2 of 16 heads (d 72), 538 of 4304 MLP columns, 576 of 4608 merger fc1 columns. Every block
 runs on nkilib kernels; the step all-reduces each returned partial and adds the residual:
 
+* ``embed`` (replicated): nkilib ``qkv`` (no norm, BSD) as the patch-embed GEMM + bias [1536 -> 1152], then
+  ``pos_embed_rows`` (new): 4 bilinear taps of the position table per patch, gathered by indirect DMA.
+
 * ``attn_partial``: nkilib ``qkv`` (LayerNorm fused, bias, 2D RoPE fused from host cos/sin [1, S, 72]) ->
   split into q / k / v [2, S, 72] -> nkilib ``attention_cte`` (non-causal, per-image ``bound_min`` /
   ``bound_max``) -> nkilib ``output_projection_cte`` (BNSd) + proj bias. The 72^-0.5 score scale is folded
@@ -23,6 +26,7 @@ from __future__ import annotations
 import nki
 import nki.isa as nisa
 import nki.language as nl
+from nki.isa.constants import oob_mode
 from nkilib.core.attention.attention_cte import attention_cte
 from nkilib.core.output_projection.output_projection_cte.output_projection_cte import (
     output_projection_cte,
@@ -139,12 +143,53 @@ def merger_partial(x, g, b, w1, b1, w2, b2, merge: int = 2, name="merger"):
     return output_projection_cte(a.reshape((1, rows, F // d2, d2)), w2, b2, attention_layout=OProjAttentionLayout.BSNd)
 
 
+def pos_embed_rows(x, table, idx, wts, out, n, D, name):
+    """out[r] = x[r] + sum_j wts[r, j] * table[idx[r, j]] (bilinear, 4 taps), rows tiled by 128.
+
+    x, out [n, D] HBM; table [P_pos, D]; idx [n, 4] int32; wts [n, 4] fp32. Each tap's rows come in by one
+    indirect DMA (``vector_offset``, as nkilib ``experimental/misc/gather``)."""
+    taps = idx.shape[1]
+    for t, r0 in enumerate(range(0, n, P)):
+        tt = min(P, n - r0)
+        acc = nl.ndarray((tt, D), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_a{t}")
+        nisa.dma_copy(dst=acc, src=x[r0:r0 + tt, 0:D])
+        for j in range(taps):
+            it = nl.ndarray((tt, 1), dtype=idx.dtype, buffer=nl.sbuf, name=f"{name}_i{t}_{j}")
+            nisa.dma_copy(dst=it, src=idx.ap(pattern=[[taps, tt], [1, 1]], offset=r0 * taps + j))
+            wt = nl.ndarray((tt, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_w{t}_{j}")
+            nisa.dma_copy(dst=wt, src=wts.ap(pattern=[[taps, tt], [1, 1]], offset=r0 * taps + j))
+            rows = nl.ndarray((tt, D), dtype=table.dtype, buffer=nl.sbuf, name=f"{name}_r{t}_{j}")
+            nisa.dma_copy(dst=rows, src=table.ap(pattern=[[D, tt], [1, D]], offset=0, vector_offset=it,
+                                                 indirect_dim=0), oob_mode=oob_mode.error)
+            # acc += rows * w (per-row scalar)
+            nisa.scalar_tensor_tensor(dst=acc, data=rows, op0=nl.multiply, operand0=wt, op1=nl.add, operand1=acc)
+        ot = nl.ndarray((tt, D), dtype=out.dtype, buffer=nl.sbuf, name=f"{name}_o{t}")
+        nisa.tensor_copy(dst=ot, src=acc)
+        nisa.dma_copy(dst=out[r0:r0 + tt, 0:D], src=ot)
+
+
+def embed(pixels, w_patch, b_patch, table, idx, wts, name="embed"):
+    """Patch embed + position embedding [n, D]: nkilib ``qkv`` (no norm, BSD) as ``pixels @ W + b``, then
+    ``pos_embed_rows``. pixels [n, C*T*p*p] bf16 (merge-block order); w_patch [C*T*p*p, D]; b_patch [1, D]."""
+    n, K = pixels.shape
+    D = w_patch.shape[1]
+    x = qkv(pixels.reshape((1, n, K)), w_patch, output_layout=QKVOutputLayout.BSD, bias=b_patch)
+    out = nl.ndarray((n, D), dtype=pixels.dtype, buffer=nl.shared_hbm, name=f"{name}_out")
+    pos_embed_rows(x.reshape((n, D)), table, idx, wts, out, n, D, f"{name}_pos")
+    return out
+
+
 def _head_split(F: int) -> int:
     """Largest divisor of F that is <= 128 (output_projection folds K into N heads of D <= 128)."""
     for dd in range(min(P, F), 0, -1):
         if F % dd == 0:
             return dd
     return 1
+
+
+@nki.jit
+def k_embed(pixels, w_patch, b_patch, table, idx, wts):
+    return embed(pixels, w_patch, b_patch, table, idx, wts)
 
 
 @nki.jit

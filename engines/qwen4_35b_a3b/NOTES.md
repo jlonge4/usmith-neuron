@@ -26,3 +26,12 @@
   equals the HF 2D RoPE when the host passes the [h | w | h | w] frequency layout (`rope_cos_sin`).
 - On the laptop, nkilib is used from a public clone via `PYTHONPATH=<clone>/src/nkilib_src`; nothing is
   installed into the venv.
+- Patch embed runs on nkilib `qkv` as a GEMM (K 1536, N 1152, bias). The position embedding
+  (`pos_embed_rows`) gathers the 4 bilinear taps per patch with an indirect DMA (`vector_offset`, as
+  nkilib `experimental/misc/gather`) and accumulates them with `scalar_tensor_tensor`. Both are
+  replicated (every rank computes the full [n, 1152]).
+- Goldens: `vit_golden.py` (torch venv) writes random bf16 weights, inputs and the transformers fp32 and
+  bf16 outputs to an npz. `vit_sim.py` (NKI venv) runs the TP8 per-rank kernels on it in `nki.simulate`,
+  sums the ranks and adds the residual in bf16, as the step will. `tests/test_vision_golden.py` checks
+  the usmith reference program against transformers; `tests/test_vit_encoder_sim.py` checks the kernels
+  against that reference program.

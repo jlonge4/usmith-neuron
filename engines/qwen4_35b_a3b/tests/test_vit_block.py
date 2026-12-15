@@ -1,4 +1,4 @@
-"""Vision-encoder attention block and patch merger (``kernels/vit.py``) in ``nki.simulate`` at TP8 per-rank
+"""Vision-encoder patch + position embedding, attention block and patch merger (``kernels/vit.py``) in ``nki.simulate`` at TP8 per-rank
 shapes, all 8 ranks summed as the step's all-reduce does, vs the TP1 reference kernels
 (``usmith.kernels.vision``) on the same bf16 weights.
 
@@ -13,10 +13,16 @@ pytest.importorskip("nkilib.core.attention.attention_cte", reason="needs nkilib"
 
 import ml_dtypes
 
-from engines.qwen4_35b_a3b.kernels.vit import fold_q_scale, k_attn, k_merger, pad_len
+from engines.qwen4_35b_a3b.kernels.vit import (
+    fold_q_scale,
+    k_attn,
+    k_embed,
+    k_merger,
+    pad_len,
+)
 from usmith.kernels import registry
 from usmith.kernels import vision as _vk  # noqa: F401
-from usmith.models.vision import VisionConfig, rope_cos_sin, shard_weights
+from usmith.models.vision import VisionConfig, pos_taps, rope_cos_sin, shard_weights
 
 TP = 8
 CFG = VisionConfig(depth=1, hidden=1152, heads=16, intermediate=4304, patch_size=16, temporal_patch_size=2,
@@ -126,3 +132,22 @@ def test_vit_merger_ranks_sum_to_tp1():
             np.ascontiguousarray(s["merger.fc1_b"])[None], np.ascontiguousarray(s["merger.fc2_w"]), bf(b2)[None])
         total += f32(out).reshape(want.shape)
     assert _rel(total, want) <= 2e-2
+
+
+@pytest.mark.parametrize("grids", [[(28, 28)], [(28, 28), (16, 20)]])
+def test_vit_embed_matches_reference(grids):
+    """Patch embed GEMM + bias, then the 4-tap bilinear position rows by indirect DMA (replicated, no TP)."""
+    rng = np.random.default_rng(len(grids))
+    taps = [pos_taps(CFG, gh, gw) for gh, gw in grids]
+    idx = np.concatenate([i for i, _ in taps]).astype(np.int32)
+    tw = np.concatenate([w for _, w in taps]).astype(np.float32)
+    n, K, D = idx.shape[0], CFG.patch_dim, CFG.hidden
+    pix = bf(rng.normal(size=(n, K)))
+    wp, bp = bf(rng.normal(size=(K, D)) / np.sqrt(K)), bf(0.1 * rng.normal(size=D))
+    table = bf(0.5 * rng.normal(size=(CFG.num_position_embeddings, D)))
+    want = _ref("pos_embed_add", {}, _ref("linear_bias", {"act": None}, pix, wp, bp), table, idx, tw)
+    got = f32(nki.simulate(k_embed)(pix, wp, bp[None], table, idx, tw))
+    assert _rel(got, want) <= 2e-2
+    pos_only = _ref("pos_embed_add", {}, np.zeros((n, D)), table, idx, tw)
+    got0 = f32(nki.simulate(k_embed)(pix, bf(np.zeros((K, D))), bf(np.zeros((1, D))), table, idx, tw))
+    assert _rel(got0, pos_only) <= 1e-2
