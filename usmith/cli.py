@@ -170,6 +170,7 @@ DISPATCH_COMMANDS = {
     "hook": "usmith.loop.hooks",
     "law": "usmith.serving_law",
     "sweep": "usmith.sched_sim",
+    "run": "usmith.loop.runner",
 }
 BUILTIN_COMMANDS = ("programs", "entitle", "attribute", "lower", "export")
 INTERNAL_COMMANDS = ("hook",)
