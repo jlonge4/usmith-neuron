@@ -41,6 +41,7 @@ class GdnDims:
     dv: int = 128
     conv_k: int = 4
     eps: float = 1e-6
+    gate: str = "silu"  # output-norm gate activation: "silu" (Qwen3.5/3.6/3.8) or "sigmoid" (Qwen4)
 
     def per_rank(self, tp: int) -> tuple[int, int, int]:
         """(key heads, value heads, conv channels) on one rank."""
@@ -132,7 +133,8 @@ def _delta_step(s, q, k, v, g, beta):
 def _norm_out(dims: GdnDims, w: GdnRankWeights, o: torch.Tensor, z: torch.Tensor):
     n, hv = o.shape[0], o.shape[1]
     z = z.reshape(n, hv, dims.dv)
-    o = o * torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + dims.eps) * w.norm_w * F.silu(z)
+    act = torch.sigmoid if dims.gate == "sigmoid" else F.silu
+    o = o * torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + dims.eps) * w.norm_w * act(z)
     return o.reshape(n, hv * dims.dv) @ w.w_out.T
 
 

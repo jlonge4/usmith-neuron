@@ -6,8 +6,8 @@
 //! tensor names. Unbound names keep their own name. A step tensor name resolves, in order, to:
 //!
 //! 1. a resident tensor (weights, KV cache), shared by every program;
-//! 2. a step input the executor writes each step ([`ENGINE_INPUTS`], plus [`DERIVED_INPUTS`]
-//!    when the program declares `paged_kv`);
+//! 2. a step input the executor writes each step ([`ENGINE_INPUTS`], the image inputs
+//!    [`super::mm_io::MM_INPUTS`], plus [`DERIVED_INPUTS`] when the program declares `paged_kv`);
 //! 3. an activation: a device buffer of this program, created by the first call that writes it
 //!    and read by later calls. Reading one before any call writes it is a load error.
 //!
@@ -26,8 +26,9 @@ use super::Phase;
 /// Names the engine writes every step (`StepInputs::named`); prefill's `block_table` is
 /// stored as `block_tables` when the program has no `block_table` tensor, and likewise its
 /// `state_slot` as `state_slots` (prefill:1 runs the decode program). `state_slots` / `state_slot`
-/// (int32 state slot per decode row / for the chunk) exist only for models with per-sequence state.
-pub const ENGINE_INPUTS: [&str; 8] = [
+/// (int32 state slot per decode row / for the chunk) exist only for models with per-sequence state,
+/// `ple_rows` (bf16 `[rows, ple_embed_dim]`, `StepInputs::ple_rows`) only for models with PLE.
+pub const ENGINE_INPUTS: [&str; 9] = [
     "tokens",
     "positions",
     "slots",
@@ -36,6 +37,7 @@ pub const ENGINE_INPUTS: [&str; 8] = [
     "seq_lens",
     "state_slots",
     "state_slot",
+    crate::ple::PLE_ROWS,
 ];
 
 /// The step input a program reads for engine input `name`: a prefill step's `block_table` and
@@ -284,7 +286,10 @@ pub fn resolve(call: &CallSpec, base: &str, is_resident: impl Fn(&str) -> bool, 
     let name = call.bind.get(base).map(String::as_str).unwrap_or(base);
     if is_resident(name) {
         Target::Resident(name.to_string())
-    } else if ENGINE_INPUTS.contains(&name) || (paged && DERIVED_INPUTS.contains(&name)) {
+    } else if ENGINE_INPUTS.contains(&name)
+        || super::mm_io::MM_INPUTS.contains(&name)
+        || (paged && DERIVED_INPUTS.contains(&name))
+    {
         Target::Input(name.to_string())
     } else {
         Target::Activation(name.to_string())

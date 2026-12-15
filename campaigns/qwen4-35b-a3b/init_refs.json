@@ -1,0 +1,17 @@
+{
+  "reviewed": {
+    "engines/qwen3_6_35b_a3b": "2026-12-15T01:19:56+00:00 (our engine; read by the coordinator and the kernel subagent)",
+    "usmith/models/qwen36_moe.py": "2026-12-15T01:19:57+00:00 (read by the kernel subagent while building usmith/models/qwen4_moe.py)",
+    "nkilib": "2026-12-15T01:19:57+00:00 (read by the kernel subagent while building usmith/models/qwen4_moe.py)",
+    "vllm-neuron:contrib/models/deepseek_v4": "2026-12-15T01:19:57+00:00 (read by the reference-study subagent; findings and repo SHAs in REFERENCES.md; spot-checked against source)",
+    "vllm-neuron:contrib/models/qwen3_6_35b_a3b_fp8": "2026-12-15T01:19:57+00:00 (read by the reference-study subagent; findings and repo SHAs in REFERENCES.md; spot-checked against source)",
+    "vllm-neuron:contrib/models/qwen3_5": "2026-12-15T01:19:57+00:00 (read by the reference-study subagent; findings and repo SHAs in REFERENCES.md; spot-checked against source)",
+    "vllm-neuron:contrib/models/qwen3_next": "2026-12-15T01:19:57+00:00 (read by the reference-study subagent; findings and repo SHAs in REFERENCES.md; spot-checked against source)",
+    "vllm-neuron:contrib/models/gemma4": "2026-12-15T01:19:57+00:00 (read by the reference-study subagent; findings and repo SHAs in REFERENCES.md; spot-checked against source)",
+    "vllm-neuron:docs/design/multimodal": "2026-12-15T01:19:57+00:00 (read by the reference-study subagent; findings and repo SHAs in REFERENCES.md; spot-checked against source)",
+    "vllm-neuron:docs/model-recipes/qwen3-vl.md": "2026-12-15T01:19:57+00:00 (read by the reference-study subagent; findings and repo SHAs in REFERENCES.md; spot-checked against source)",
+    "neuronx-distributed-inference:models/llama4": "2026-12-15T01:19:57+00:00 (read by the reference-study subagent; findings and repo SHAs in REFERENCES.md; spot-checked against source)",
+    "sglang-neuron:docs/model-recipes": "2026-12-15T01:19:57+00:00 (read by the reference-study subagent; findings and repo SHAs in REFERENCES.md; spot-checked against source)",
+    "mimo-v2.6-flash-sglang-neuron": "2026-12-15T01:19:57+00:00 (read by the reference-study subagent; findings and repo SHAs in REFERENCES.md; spot-checked against source)"
+  }
+}

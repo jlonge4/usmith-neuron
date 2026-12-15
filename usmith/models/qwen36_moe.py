@@ -135,50 +135,58 @@ def _declare(p: Program, cfg: Qwen36Config, lay: Layout, batches: tuple[int, ...
     p.weight("embed", (cfg.vocab, D), dt)
     p.weight("lm_head", (D, r["vocab"]), dt)
     p.weight("norm", (D,), dt)
-    for i, kind in enumerate(cfg.layer_types):
-        L = f"l{i}"
-        p.weight(f"{L}.ln1", (D,), dt)
-        p.weight(f"{L}.ln2", (D,), dt)
-        if kind == LINEAR:
-            p.weight(f"{L}.wqkv", (D, r["conv_c"]), dt)
-            p.weight(f"{L}.wz", (D, r["hv"] * cfg.v_dim), dt)
-            p.weight(f"{L}.wb", (D, r["hv"]), dt)
-            p.weight(f"{L}.wa", (D, r["hv"]), dt)
-            p.weight(f"{L}.conv_w", (r["conv_c"], cfg.conv_k), dt)
-            p.weight(f"{L}.dt_bias", (r["hv"],), dt)
-            p.weight(f"{L}.a_log", (r["hv"],), dt)
-            p.weight(f"{L}.norm_w", (cfg.v_dim,), dt)
-            p.weight(f"{L}.w_out", (r["hv"] * cfg.v_dim, D), dt)
-            for b in batches:
-                lead = () if b == 0 else (b,)
-                p.state(f"{L}.bs{b}.conv_state", (*lead, r["conv_c"], cfg.conv_k - 1), "fp32")
-                p.state(f"{L}.bs{b}.rec_state", (*lead, r["hv"], cfg.k_dim, cfg.v_dim), "fp32")
-        else:
-            p.weight(f"{L}.wqgate", (D, 2 * r["hq"] * cfg.head_dim), dt)
-            p.weight(f"{L}.wk", (D, r["hkv"] * cfg.head_dim), dt)
-            p.weight(f"{L}.wv", (D, r["hkv"] * cfg.head_dim), dt)
-            p.weight(f"{L}.wo", (r["hq"] * cfg.head_dim, D), dt)
-            p.weight(f"{L}.q_norm", (cfg.head_dim,), dt)
-            p.weight(f"{L}.k_norm", (cfg.head_dim,), dt)
-            p.state(f"{L}.k_cache", (lay.num_slots, r["hkv"], cfg.head_dim), lay.kv_dtype)
-            p.state(f"{L}.v_cache", (lay.num_slots, r["hkv"], cfg.head_dim), lay.kv_dtype)
-        # MoE weights (every layer has one)
-        p.weight(f"{L}.router", (D, cfg.experts), dt)
-        if lay.moe_layout == "ep":
-            p.weight(f"{L}.w_gu", (r["e_local"], D, 2 * r["expert_inter"]), dt)
-            p.weight(f"{L}.w_d", (r["e_local"], r["expert_inter"], D), dt)
-        else:
-            p.weight(f"{L}.w_gu", (cfg.experts, D, 2 * r["expert_inter"]), dt)
-            p.weight(f"{L}.w_d", (cfg.experts, r["expert_inter"], D), dt)
-        p.weight(f"{L}.w_sgu", (D, 2 * r["shared_inter"]), dt)
-        p.weight(f"{L}.w_sd", (r["shared_inter"], D), dt)
-        p.weight(f"{L}.w_sgate", (D, 1), dt)
+    for i in range(cfg.layers):
+        p.weight(f"l{i}.ln1", (D,), dt)
+        p.weight(f"l{i}.ln2", (D,), dt)
+        declare_layer(p, cfg, lay, i, batches)
     return r
 
 
+def declare_layer(p: Program, cfg: Qwen36Config, lay: Layout, i: int, batches: tuple[int, ...] = ()):
+    """One layer's mixer and MoE weights, KV cache or DeltaNet state on one rank (no norms)."""
+    r = cfg.per_rank(lay.tp, lay.moe_layout)
+    D, dt = cfg.hidden, lay.dtype
+    L, kind = f"l{i}", cfg.layer_types[i]
+    if kind == LINEAR:
+        p.weight(f"{L}.wqkv", (D, r["conv_c"]), dt)
+        p.weight(f"{L}.wz", (D, r["hv"] * cfg.v_dim), dt)
+        p.weight(f"{L}.wb", (D, r["hv"]), dt)
+        p.weight(f"{L}.wa", (D, r["hv"]), dt)
+        p.weight(f"{L}.conv_w", (r["conv_c"], cfg.conv_k), dt)
+        p.weight(f"{L}.dt_bias", (r["hv"],), dt)
+        p.weight(f"{L}.a_log", (r["hv"],), dt)
+        p.weight(f"{L}.norm_w", (cfg.v_dim,), dt)
+        p.weight(f"{L}.w_out", (r["hv"] * cfg.v_dim, D), dt)
+        for b in batches:
+            lead = () if b == 0 else (b,)
+            p.state(f"{L}.bs{b}.conv_state", (*lead, r["conv_c"], cfg.conv_k - 1), "fp32")
+            p.state(f"{L}.bs{b}.rec_state", (*lead, r["hv"], cfg.k_dim, cfg.v_dim), "fp32")
+    else:
+        p.weight(f"{L}.wqgate", (D, 2 * r["hq"] * cfg.head_dim), dt)
+        p.weight(f"{L}.wk", (D, r["hkv"] * cfg.head_dim), dt)
+        p.weight(f"{L}.wv", (D, r["hkv"] * cfg.head_dim), dt)
+        p.weight(f"{L}.wo", (r["hq"] * cfg.head_dim, D), dt)
+        p.weight(f"{L}.q_norm", (cfg.head_dim,), dt)
+        p.weight(f"{L}.k_norm", (cfg.head_dim,), dt)
+        p.state(f"{L}.k_cache", (lay.num_slots, r["hkv"], cfg.head_dim), lay.kv_dtype)
+        p.state(f"{L}.v_cache", (lay.num_slots, r["hkv"], cfg.head_dim), lay.kv_dtype)
+    # MoE weights (every layer has one)
+    p.weight(f"{L}.router", (D, cfg.experts), dt)
+    if lay.moe_layout == "ep":
+        p.weight(f"{L}.w_gu", (r["e_local"], D, 2 * r["expert_inter"]), dt)
+        p.weight(f"{L}.w_d", (r["e_local"], r["expert_inter"], D), dt)
+    else:
+        p.weight(f"{L}.w_gu", (cfg.experts, D, 2 * r["expert_inter"]), dt)
+        p.weight(f"{L}.w_d", (cfg.experts, r["expert_inter"], D), dt)
+    p.weight(f"{L}.w_sgu", (D, 2 * r["shared_inter"]), dt)
+    p.weight(f"{L}.w_sd", (r["shared_inter"], D), dt)
+    p.weight(f"{L}.w_sgate", (D, 1), dt)
+
+
 def _gdn(p: Program, cfg: Qwen36Config, lay: Layout, i: int, x: str, n: int, batch: int | None,
-         tag: str = ""):
-    """One Gated DeltaNet mixer for n packed tokens; batch=None means one sequence."""
+         tag: str = "", gate: str = "silu"):
+    """One Gated DeltaNet mixer for n packed tokens; batch=None means one sequence. ``gate`` is the
+    output-norm activation (Qwen4: sigmoid)."""
     L, r = f"l{i}", cfg.per_rank(lay.tp, lay.moe_layout)
     N = (lambda s: f"{L}.{tag}{s}") if tag else (lambda s: f"{L}.{s}")
     hk, hv, dk, dv = r["hk"], r["hv"], cfg.k_dim, cfg.v_dim
@@ -201,22 +209,26 @@ def _gdn(p: Program, cfg: Qwen36Config, lay: Layout, i: int, x: str, n: int, bat
         (o, _) = p.call("gdn_delta_dec", [cy, b, a, f"{L}.dt_bias", f"{L}.a_log", rec], name=N("delta"),
                         outs=[N("o"), rec], hk=hk, hv=hv, dk=dk, dv=dv)
     (on,) = p.call("gdn_gated_norm", [o, z, f"{L}.norm_w"], name=N("gnorm"),
-                   hv=hv, dv=dv, eps=cfg.rms_eps)
+                   hv=hv, dv=dv, eps=cfg.rms_eps, gate=gate)
     (y,) = p.call("linear", [on, f"{L}.w_out"], name=N("out"), label="out_proj")
     return y
 
 
 def _attention(p: Program, cfg: Qwen36Config, lay: Layout, i: int, x: str, n: int, *,
-               decode: bool, pos: str, slots: str, tables: str, lengths: str | None, tag: str = ""):
+               decode: bool, pos: str, slots: str, tables: str, lengths: str | None, tag: str = "",
+               rope_pos: str | None = None, mrope_section: tuple[int, ...] | None = None):
+    """``rope_pos`` [3, n] (M-RoPE T/H/W positions, ``mrope_section`` interleaved) rotates q and k in place
+    of ``pos``; ``pos`` still gives the causal mask and KV positions."""
     L, r = f"l{i}", cfg.per_rank(lay.tp, lay.moe_layout)
     N = (lambda s: f"{L}.{tag}{s}") if tag else (lambda s: f"{L}.{s}")
     hq, hkv, d = r["hq"], r["hkv"], cfg.head_dim
+    mr = {"mrope_section": tuple(mrope_section)} if rope_pos else {}  # ty: ignore[invalid-argument-type]
     (qgate,) = p.call("linear", [x, f"{L}.wqgate"], name=N("qgate"), label="qgate")
     (k,) = p.call("linear", [x, f"{L}.wk"], name=N("k_proj"), label="k_proj")
     (v,) = p.call("linear", [x, f"{L}.wv"], name=N("v_proj"), label="v_proj")
-    (q, k2, gate) = p.call("qk_norm_rope_gated", [qgate, k, f"{L}.q_norm", f"{L}.k_norm", pos],
+    (q, k2, gate) = p.call("qk_norm_rope_gated", [qgate, k, f"{L}.q_norm", f"{L}.k_norm", rope_pos or pos],
                            name=N("qkn"), hq=hq, hkv=hkv, d=d,
-                           rotary_dim=cfg.rotary_dim, rope_theta=cfg.rope_theta, eps=cfg.rms_eps)
+                           rotary_dim=cfg.rotary_dim, rope_theta=cfg.rope_theta, eps=cfg.rms_eps, **mr)
     p.call("kv_write", [k2, v, slots, f"{L}.k_cache", f"{L}.v_cache"], name=N("kvw"),
            outs=[f"{L}.k_cache", f"{L}.v_cache"])
     if decode:

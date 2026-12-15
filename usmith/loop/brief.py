@@ -23,6 +23,8 @@ Steps, report format and hard rules: methodology/BRIEF.md. Simulate before every
 
 
 def _ctx(cfg: dict, phase: str, kv_len: int | None, prefix: int) -> dict:
+    if phase == "vision":
+        return {}
     if phase == "prefill":
         return {"prefix": prefix}
     if kv_len is None:  # the benchmark's longest context
@@ -58,7 +60,14 @@ def render(campaign, *, direction: str, klass: str, nodes: list, base: str, host
     target = load(campaign)
     if tp and tp != target.layout.tp and not override_reason:
         raise ValueError("measuring at a TP other than the campaign's needs --override-reason")
-    bucket = bucket if bucket is not None else (target.decode_buckets() if phase == "decode" else target.prefill_buckets())[0]
+    if bucket is None:
+        if phase == "vision":  # the engine's vision buckets (patches per program)
+            keys = [k[1] for k in target.programs() if k[0] == "vision"]
+            if not keys:
+                raise ValueError(f"{target.cfg['engine']} builds no vision programs for {campaign}")
+            bucket = keys[0]
+        else:
+            bucket = (target.decode_buckets() if phase == "decode" else target.prefill_buckets())[0]
     ctx = _ctx(target.cfg, phase, kv_len, prefix)
     # Target shapes: campaign TP. Floors: the hardware the work runs on (roofs.json applies only there).
     t_rows, _ = node_rows(load(campaign, hardware), phase, bucket, ctx, nodes)
@@ -120,7 +129,7 @@ def main(argv=None):
     ap.add_argument("--port", type=int, required=True)
     ap.add_argument("--owns", nargs="+", required=True)
     ap.add_argument("--forbids", nargs="*")
-    ap.add_argument("--phase", choices=["decode", "prefill"], default="decode")
+    ap.add_argument("--phase", choices=["decode", "prefill", "vision"], default="decode")
     ap.add_argument("--bucket", type=int)
     ap.add_argument("--kv-len", type=int, help="default: benchmark isl + osl")
     ap.add_argument("--prefix", type=int, default=0)
