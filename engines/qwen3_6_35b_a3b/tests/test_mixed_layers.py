@@ -18,7 +18,7 @@ import ml_dtypes
 from nkilib.experimental.gdn.gdn_cte_utils import build_mask_pack
 
 from engines.qwen3_6_35b_a3b.kernels.mixed_gdn import gdn_mixed_mixer
-from engines.qwen38_27b.mixed_gdn_ref import (
+from engines.qwen3_6_35b_a3b.mixed_gdn_ref import (
     QWEN36_35B_A3B,
     GdnRankWeights,
     _conv_seq,

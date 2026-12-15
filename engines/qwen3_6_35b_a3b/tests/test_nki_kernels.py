@@ -3,7 +3,7 @@
 The GDN decode/chunk kernels and the depthwise conv are nkilib's
 ``experimental.gdn`` kernels (Apache-2.0); the wrapper sequences them the way
 the engine does. Each check compares with the CPU golden in
-``engines/qwen38_27b/mixed_gdn_ref.py`` (which transformers validates).
+``engines/qwen3_6_35b_a3b/mixed_gdn_ref.py`` (which transformers validates).
 
 Shapes: hidden 2048, 2 key / 4 value heads per rank, Dk=Dv=128, conv K=4.
 Chunk S=128 (the CTE kernel requires a multiple of 128). BF16 inputs, fp32
@@ -31,7 +31,7 @@ from nkilib.experimental.gdn import (
 )
 from nkilib.experimental.gdn.gdn_cte_utils import build_mask_pack
 
-from engines.qwen38_27b.mixed_gdn_ref import (
+from engines.qwen3_6_35b_a3b.mixed_gdn_ref import (
     QWEN36_35B_A3B,
     GdnRankWeights,
     _conv_seq,

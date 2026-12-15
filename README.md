@@ -165,7 +165,6 @@ rust/usmith-serve/   the serving engine: HTTP server, scheduler, KV pages, step 
 engines/             one engine per model (agents own them); each has a README with results
   qwen3_8b/          Qwen3-8B: device.py builds and exports the device step
   qwen3_6_35b_a3b/   Qwen3.6-35B-A3B: NKI kernels, simulator tests, export and build
-  qwen38_27b/        CPU golden for a mixed Gated DeltaNet layer (reference only, no engine)
 campaigns/           qwen3-8b-latency, qwen3.6-35b-a3b, qwen3-8b-frontier
 methodology/         LOOP, BRIEF, DEVICE, ENTITLEMENT, KERNELS, RUNTIME, SKILLS, HARNESS; hw/<chip>.md
 scripts/             logit and GSM8K gates, baseline launchers, device probes (scripts/probe)
