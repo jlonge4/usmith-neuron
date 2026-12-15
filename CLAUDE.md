@@ -37,6 +37,7 @@ usmith pareto    results.jsonl --engine usmith --baselines vllm-neuron sglang-ne
 usmith gates     campaigns/<c> [--milestone] [--review-passed yes --review-notes "..."]
 usmith tactic    add campaigns/<c> --direction ... --category ... --outcome ... [--predicted-ms P --floor-ms F --basis "..." | --correctness-only "..."] [--gate-file ...]
 usmith audit     campaigns/<c> --config <hw>:<tp>      # schemas, tactics, floors (ms/us), STATUS <= 100 lines, unmerged work
+usmith run       [campaigns/<c>] [--model <bedrock>]   # outer loop: pre-commit prediction, worktree worker, gates, fresh review, log
 python -m pytest -q tests
 ```
 
