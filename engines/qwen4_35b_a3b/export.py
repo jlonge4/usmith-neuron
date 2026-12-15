@@ -88,7 +88,7 @@ def step_layer4(ck, cfg: Qwen4Config, i: int, tp: int, r: int, experts) -> dict:
 
 def step_globals4(ck, cfg: Qwen4Config, tp: int, r: int, max_pos: int) -> dict:
     dr = cfg.hidden // tp
-    g = step_globals(shard_globals(_NoNorm(ck), cfg, tp, r), tp, r, max_pos)
+    g = step_globals(shard_globals(_NoNorm(ck), cfg, tp, r), tp, r, max_pos)  # ty: ignore[invalid-argument-type]
     del g["final_norm"]
     g["hc_rank"] = np.full((1, 1), r, np.int32)
     for k, v in hc_step(ck, "hyper_connection_mixer", cfg, slice(r * dr, (r + 1) * dr), inject=False).items():
@@ -96,7 +96,7 @@ def step_globals4(ck, cfg: Qwen4Config, tp: int, r: int, max_pos: int) -> dict:
     return g
 
 
-class _NoNorm:
+class _NoNorm:  # duck-typed Checkpoint for shard_globals
     """shard_globals reads ``norm.weight``; Qwen4 has no final norm."""
 
     def __init__(self, ck):
