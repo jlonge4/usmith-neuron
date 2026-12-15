@@ -199,7 +199,7 @@ def head4(hyper, B, group, hc_rank, hcf_norm, hcf_w_dn, hcf_w_up, lm_head, vocab
     best = nl.min(c, axis=1, keepdims=True)
     out = nl.ndarray((B, 1), dtype=nl.uint32, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
     nl.store(out, value=nl.copy(best, dtype=nl.uint32))
-    xs = nl.ndarray((B, D), dtype=nl.bfloat16, buffer=nl.sbuf, name="head_xs")
+    xs = nl.ndarray((B, D), dtype=nl.bfloat16, buffer=nl.sbuf, name="head_xo")
     nisa.dma_copy(dst=xs, src=x)
     x_out = nl.ndarray((B, D), dtype=nl.bfloat16, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
     nisa.dma_copy(dst=x_out, src=xs)
