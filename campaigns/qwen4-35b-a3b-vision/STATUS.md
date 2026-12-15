@@ -44,32 +44,10 @@ measured, P 78.6 TF/s spec, link 640 GB/s spec, collective latency measured in-k
 - Replicated beats TP8 only at 6 or more simultaneous images. The ranking of layouts did not change.
 - Risks: per-rank matmuls are narrow (qkv 432 columns, fc1 538, proj 144 rows); 784 is not a multiple of 128.
 
-## CPU kernel phase
+## CPU kernel phase (details in CHANGELOG.md)
 
-`usmith brief --phase vision` generated at 1b8a268. Kernels in `engines/qwen4_35b_a3b/kernels/vit.py`
-(nkilib from nki-library 7c9c5314a9 on PYTHONPATH), NKI 0.7.0b1 simulator, bf16, TP8 ranks summed:
-
-| piece | kernels | rel err vs reference |
-|---|---|---|
-| patch embed + position embedding | nkilib `qkv` as GEMM; new 4-tap gather by indirect DMA | 2.3e-3 |
-| attention block, 1 image / 784 + 256 packed | nkilib `qkv` (LN, bias, 2D RoPE), `attention_cte` (bounds), `output_projection_cte` | 3.1e-3 / 3.4e-3 |
-| LN2 + MLP | vendored nkilib CTE MLP, tanh GELU | 3.9e-3 |
-| merger LN + fc1 + erf GELU + fc2 | new LN, nkilib `qkv` as GEMM, new GELU, `output_projection_cte` | 3.5e-3 |
-
-Full encoder in `nki.simulate` (`vit_sim.py`) vs transformers `Qwen4MoeVisionModel` fp32 on the same random
-bf16 weights (`vit_golden.py`), with the residual rounded to bf16 between all-reduces:
-
-| blocks | images | rel err vs transformers fp32 | transformers bf16 vs fp32 |
-|---|---|---|---|
-| 1 | 784 | 5.22e-3 | 5.27e-3 |
-| 2 | 784 + 256 packed | 6.03e-3 | 6.05e-3 |
-| 27 | 784 | 1.13e-2 | 1.14e-2 |
-
-- The usmith reference program matches transformers at 2.1e-6 to 2.5e-6 (fp32), including TP8 ranks.
-- Attention scale 72^-0.5 is folded into the q weights (the bounds path needs scale 1.0); packed lengths
-  are padded to a multiple of 128.
-- NEFF entry `vision_encode` (`kernels/vit_step.py`) traced whole for 2 blocks in the simulator (rank 0, other
-  shards zeroed, collectives replaced): matches the reference. Remaining for goal 1: the 27-block compile.
+The 27-block TP8 encoder (`kernels/vit.py`, nkilib kernels) matches transformers fp32 in `nki.simulate` at
+1.13e-2 rel err (transformers bf16: 1.14e-2). NEFF entry `vision_encode` is in `kernels/vit_step.py`.
 
 ## Gates
 
@@ -87,6 +65,27 @@ nkilib on PYTHONPATH: 39 passed, 5 skipped. Golden venv: `test_vision_golden.py`
    HF <= 1.5 x bf16 HF vs fp32, all 8 ranks identical.
 4. Profile one 784-patch image against the 1.99 ms entitlement; measure all-reduce at 1.8 MB and the link
    bandwidth (all-gather 7.2 MB) and write them to `roofs.json`.
+
+## Serving (branch qwen4-vision-serve, CPU only, untested on device)
+
+Done: Rust preprocessing (bit-exact with HF on PNG), M-RoPE, `vision=True` step programs, chat API with
+image_url data: URLs, encoder cache keyed by image hash, nrt encoder call. 448x448 only. Bench recipe:
+
+1. Text export with `mm` (campaign has `vision_config.json`): `usmith export campaigns/qwen4-35b-a3b-vision
+   --model-path <model> -o <ex>`, then `vision_export export <model> <ex>` and `vision_export neff <ex>`.
+2. Step NEFFs (vision sources follow from manifest `mm`): `python -m engines.qwen4_35b_a3b.build_neffs <ex>
+   decode1|decode8|prefill1024|mixed8`, each copied to `<ex>/neff/`.
+3. Lease 8 cores and a port. `NEURON_RT_ROOT_COMM_ID=127.0.0.1:62182 usmith-serve --executor nrt
+   --manifest <ex>/manifest.json --host 127.0.0.1 --port <p>` (built with `--features neuron`).
+4. Client (vllm 0.32; flags read from vllm source, confirm with `vllm bench serve --help`), for c in 1 4 8:
+   `vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --host 127.0.0.1 --port <p>
+   --model Qwen/Qwen4-35B-A3B --tokenizer <model> --dataset-name random-mm --random-input-len 128
+   --random-output-len 256 --random-range-ratio 0 --random-mm-base-items-per-request 1
+   --random-mm-num-mm-items-range-ratio 0 --random-mm-limit-mm-per-prompt '{"image": 1, "video": 0}'
+   --random-mm-bucket-config '{(448, 448, 1): 1.0}' --ignore-eos --max-concurrency $c
+   --num-prompts $((c * 16)) --save-result --result-filename usmith_c$c.json`
+   The prompt is 128 text + 196 image tokens plus the chat format (~25 tokens); usage reports the exact
+   count. Run the same command against the vllm-neuron baseline.
 
 ## Next directions (encoder; serving side is on branch qwen4-vision-serve)
 
