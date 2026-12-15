@@ -39,14 +39,15 @@ K_CONV, DIL = 4, 3
 L = (K_CONV - 1) * DIL  # 9 state rows
 
 
-def ple_pre_rows(hyper, rows, wk, wv, nk1p, nq1p, d_off, part, v_out, n: int, dr: int, tag: str):
+def ple_pre_rows(hyper, rows, wk, wv, nk1p, nq1p, d_off, part, v_out, n: int, dr: int, tag: str, ro: int = 0):
+    """Rows [ro, ro + n) of ``rows`` (a packed step input) against the n rows of ``hyper``."""
     E = rows.shape[1]
     C = S * dr
     for r0 in range(0, n, 128):
         tt = min(128, n - r0)
         name = f"{tag}_plepre{r0}"
         rt = nl.ndarray((tt, E), dtype=rows.dtype, buffer=nl.sbuf, name=f"{name}_rows")
-        nisa.dma_copy(dst=rt, src=rows[r0:r0 + tt, 0:E])
+        nisa.dma_copy(dst=rt, src=rows[ro + r0:ro + r0 + tt, 0:E])
         rT = _rows_T(rt, tt, E, nl.bfloat16, f"{name}_r")
         k = nl.ndarray((tt, C), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_k")
         for n0 in range(0, C, 512):

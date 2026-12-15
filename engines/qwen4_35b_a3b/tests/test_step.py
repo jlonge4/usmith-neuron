@@ -1,0 +1,197 @@
+"""The TP8 step programs (kernels/step.py) in ``nki.multi_rank_simulate`` against transformers.
+
+A random-weight transformers Qwen4-MoE text model at the real per-layer dims (hidden 2048, 4 streams, 256
+experts, PLE 2048; vocab 4096 and a small n-gram table to keep the simulator fast) is exported with the
+engine's own export code (``export.step_layer4`` / ``step_globals4``), so a sharding or layout bug fails
+here. One sequence runs a prefill chunk (C = 128, ``N0`` real rows, fresh state) and then one decode step
+from the state and KV the prefill wrote (nonzero DeltaNet, PLE and KV state). The programs return the
+LM-head input x; x @ lm_head is compared with transformers' full-sequence logits at both positions
+(rel L2 <= 2e-2, every rank), and the next token with the golden argmax.
+
+Neuron host only (needs nki, nkilib, torch, transformers with Qwen4-MoE); about 8 simulated ranks at real
+shapes, so run one case at a time.
+"""
+import warnings
+
+import numpy as np
+import pytest
+
+nki = pytest.importorskip("nki", reason="needs NKI")
+pytest.importorskip("nkilib", reason="needs nkilib")
+torch = pytest.importorskip("torch")
+pytest.importorskip("transformers.models.qwen4_moe", reason="needs transformers with Qwen4-MoE")
+
+import ml_dtypes
+
+from engines.qwen4_35b_a3b.export import _dtype, step_globals4, step_layer4
+from engines.qwen4_35b_a3b.ngram import NGramHasher, gather_rows
+from engines.qwen4_35b_a3b.tests.hf_util import randomize, state_dict_np, tiny_config
+from usmith.models.qwen4_moe import Qwen4Config
+from usmith.runtime.export_qwen36 import Checkpoint
+
+warnings.filterwarnings("ignore")
+TP, D, V = 8, 2048, 4096
+PAGE, PAGES = 32, 8            # KV cache rows = 256; the sequence uses pages 1.. (page 0 scratch)
+PRIOR = 128                    # prior_max of both programs
+C, N0 = 128, 100               # prefill bucket, real rows
+SLOTS, SLOT = 3, 2             # state slots (0 scratch); the sequence holds slot 2
+TOL = 2e-2
+
+REAL = {"hidden_size": 2048, "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256,
+        "linear_num_key_heads": 16, "linear_num_value_heads": 32, "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128, "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512,
+        "num_experts": 256, "num_experts_per_tok": 8, "vocab_size": V, "hc_lowrank": 256, "ple_embed_dim": 2048,
+        "ngram_vocab_size_base": 997, "make_ngram_vocab_size_divisible_by": 8, "max_position_embeddings": 4096,
+        "eos_token_id": 5}
+
+
+def real_model(kinds, ple, seed=0):
+    types = ["linear_attention" if k == "g" else "full_attention" for k in kinds]
+    cfg = tiny_config(types, **{**REAL, "ple_layer_ids": [i + 1 for i in ple]})
+    from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeForCausalLM
+    torch.manual_seed(seed)
+    model = randomize(Qwen4MoeForCausalLM(cfg).float().eval(), seed)
+    with torch.no_grad():  # a peaked router (as trained): no 8th/9th near-ties for the bf16 device router
+        for layer in model.model.layers:
+            layer.mlp.gate.weight.mul_(6.0)
+    return model
+
+
+def bf(a):
+    return np.asarray(a, np.float32).astype(ml_dtypes.bfloat16)
+
+
+def cast(name, a):
+    base = name.split("_", 1)[1] if name[:1] == "l" and name.split("_", 1)[0][1:].isdigit() else name
+    dt = _dtype(base, a, "bf16")
+    return {"int32": lambda x: np.asarray(x, np.int32), "fp32": lambda x: np.asarray(x, np.float32),
+            "bf16": bf}[dt](a)
+
+
+def rank_tensors(model, cfg, kinds):
+    ck = Checkpoint(state_dict_np(model))
+    out = []
+    for r in range(TP):
+        t = step_globals4(ck, cfg, TP, r, 4096)
+        for i in range(len(kinds)):
+            t.update({f"l{i}_{k}": v for k, v in step_layer4(ck, cfg, i, TP, r, ck.experts(i, cfg)).items()})
+        out.append({k: cast(k, v) for k, v in t.items()})
+    return out
+
+
+def init_states(cfg, kinds, ple):
+    """Zero state (a fresh request) in the engine's shapes, per rank."""
+    s = {}
+    for i, k in enumerate(kinds):
+        if k == "g":
+            s[f"l{i}_conv_state"] = bf(np.zeros((SLOTS, 1024, 3)))
+            s[f"l{i}_rec_state"] = np.zeros((SLOTS, 4, 128, 128), np.float32)
+        else:
+            s[f"l{i}_k_cache"] = bf(np.zeros((PAGES * PAGE, 1, 256)))
+            s[f"l{i}_v_cache"] = bf(np.zeros((PAGES * PAGE, 1, 256)))
+        if i in ple:
+            s[f"l{i}_ple_state"] = np.zeros((SLOTS, 1024, 9), np.float32)
+    return [dict(s) for _ in range(TP)]
+
+
+def kv_row(p):
+    return PAGE + p  # page 1 onward, contiguous
+
+
+def hf_run(model, ids):
+    """(logits [T, V], LM-head input [T, D]) of the full sequence."""
+    got = {}
+    h = model.lm_head.register_forward_hook(lambda m, i, o: got.setdefault("x", i[0][0].detach().float().numpy()))
+    with torch.no_grad():
+        logits = model(torch.as_tensor(ids, dtype=torch.long)[None]).logits[0].float().numpy()
+    h.remove()
+    return logits, got["x"]
+
+
+def rel(a, b):
+    return float(np.linalg.norm(a - b) / max(np.linalg.norm(b), 1e-30))
+
+
+def args_for(kernel, named):
+    import inspect
+    fn = getattr(kernel, "func", None) or getattr(kernel, "fn", None) or kernel
+    return tuple(named[n] for n in inspect.signature(fn).parameters)
+
+
+def run(kernel, per_rank):
+    return nki.multi_rank_simulate(kernel, world_size=TP,
+                                   per_rank_inputs=[(args_for(kernel, n), {}) for n in per_rank])
+
+
+def state_names(kinds, ple):
+    from engines.qwen4_35b_a3b.kernels.step import layer_args
+    out = []
+    for i, k in enumerate(kinds):
+        out += layer_args(i, k, ple)[1]
+    return out
+
+
+@pytest.mark.parametrize("kinds,ple", [(("g",), (0,)), (("a",), ()), (("g", "a"), (1,))],
+                         ids=["g_ple", "a", "ga_ple"])
+def test_prefill_then_decode(kinds, ple, tmp_path):
+    from engines.qwen4_35b_a3b.kernels.step import decode_source, load, prefill_source
+    model = real_model(kinds, ple)
+    cfg = Qwen4Config.from_hf(model.config)
+    rng = np.random.default_rng(1)
+    ids = rng.integers(6, V, N0 + 1).astype(np.int32)
+    ref, xref = hf_run(model, ids)
+    w = rank_tensors(model, cfg, kinds)
+    st = init_states(cfg, kinds, ple)
+    if ple:
+        hasher = NGramHasher.from_hf(model.config)
+        table = model.model.layers[ple[0]].ple.ple_embedding.ngram_embedding.weight.detach().numpy()
+        nid, hist = hasher.ids(ids[:N0])
+        rows_p = np.zeros((C, 2048), np.float32)
+        rows_p[:N0] = gather_rows(table, nid)
+        rows_d = gather_rows(table, hasher.ids(ids[N0:], hist)[0])
+    else:
+        rows_p, rows_d = np.zeros((C, 2048)), np.zeros((1, 2048))
+    names = state_names(kinds, ple)
+
+    # prefill: N0 real rows, pad rows to scratch KV rows (page 0) and token 0
+    tok = np.zeros(C, np.int32)
+    tok[:N0] = ids[:N0]
+    pos = np.arange(C, dtype=np.int32)
+    slots = np.where(pos < N0, kv_row(pos), pos % PAGE).astype(np.int32)
+    pre = {"tokens": tok, "positions": pos, "chunk_len": np.full((1, 1), N0, np.int32), "slots": slots,
+           "prior_rows": np.zeros(PRIOR, np.int32), "prior_used": np.zeros(1, np.int32),
+           "state_slot": np.array([SLOT], np.int32), "ple_rows": bf(rows_p)}
+    try:
+        from nkilib.experimental.gdn.gdn_cte_utils import build_mask_pack
+        pre["mask_pack"] = build_mask_pack().astype(np.float32)
+    except ImportError:
+        pre["mask_pack"] = np.zeros((1, 1), np.float32)
+    kp = load(prefill_source(list(kinds), C, PRIOR, ple), tmp_path / "pre.py")
+    outs = run(kp, [{**w[r], **st[r], **pre} for r in range(TP)])
+    check(outs, ref[N0 - 1], xref[N0 - 1], w, "prefill")
+    st = [dict(zip(names, (np.asarray(o) for o in outs[r][2:]))) for r in range(TP)]
+
+    # decode: token N0 at position N0, attending to the N0 cached rows
+    dec = {"tokens": ids[N0:N0 + 1], "positions": np.array([N0], np.int32),
+           "slots": np.array([kv_row(N0)], np.int32),
+           "prior_rows": np.where(np.arange(PRIOR) < N0, kv_row(np.arange(PRIOR)), 0).astype(np.int32)[None],
+           "prior_used": np.array([N0], np.int32), "state_slots": np.array([SLOT], np.int32),
+           "ple_rows": bf(rows_d)}
+    kd = load(decode_source(list(kinds), 1, PRIOR, ple), tmp_path / "dec.py")
+    outs = run(kd, [{**w[r], **st[r], **dec} for r in range(TP)])
+    check(outs, ref[N0], xref[N0], w, "decode")
+
+
+def check(outs, ref, xref, w, what):
+    lm = np.concatenate([np.asarray(w[r]["lm_head"], np.float32) for r in range(TP)], axis=1)  # [D, V]
+    for r in range(TP):
+        x = np.asarray(outs[r][1], np.float32).reshape(-1)
+        ex, el = rel(x, xref), rel(x @ lm, ref)
+        print(f"{what} rank {r}: x rel L2 {ex:.2e}, logits rel L2 {el:.2e}")
+        assert ex < TOL and el < TOL, f"{what} rank {r}"
+    tok = int(np.asarray(outs[0][0]).reshape(-1)[0])
+    best = int(ref.argmax())
+    print(f"{what}: token {tok} golden {best} (golden logit gap {ref[best] - ref[tok]:.3e})")
+    assert tok == best or ref[best] - ref[tok] < TOL * np.abs(ref).max(), what
+    for r in range(1, TP):
+        assert int(np.asarray(outs[r][0]).reshape(-1)[0]) == tok, f"rank {r} token"
