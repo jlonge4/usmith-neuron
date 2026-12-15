@@ -63,7 +63,7 @@ def _checkpoint_tensors(model_dir) -> dict:
     return out
 
 
-def mmap_model(model_dir):
+def mmap_model(model_dir, layers=None):
     """transformers' Qwen4MoeForCausalLM whose parameters are views of the memory-mapped safetensors (bf16 as
     stored): no copy of the 70 GB of weights in anonymous memory, the pages are file cache the kernel can drop."""
     import torch
@@ -76,6 +76,9 @@ def mmap_model(model_dir):
     from engines.qwen4_35b_a3b.ngram import NGramHasher
     cfg = AutoConfig.from_pretrained(model_dir)
     text = getattr(cfg, "text_config", cfg)
+    if layers:  # the first ``layers`` decoder layers, then the final mixer, norm and LM head
+        text.num_hidden_layers = layers
+        text.layer_types = list(text.layer_types)[:layers]
     with torch.device("meta"):
         model = Qwen4MoeForCausalLM(text)
     want = model.state_dict()
@@ -127,9 +130,10 @@ def _TableRows(table):
             super().__init__()
             self.table = table
             self.weight = torch.empty(0)  # transformers reads .weight.device (plain attribute, not a parameter)
+            self.out_dtype = torch.bfloat16  # the table's dtype; fp32 goldens set float32
 
         def forward(self, ids):
-            return torch.from_numpy(self.table[ids.numpy()]).to(torch.bfloat16)
+            return torch.from_numpy(self.table[ids.numpy()]).to(torch.bfloat16).to(self.out_dtype)
 
     return TableRows()
 
@@ -311,6 +315,106 @@ def device(export_dir, gold, work, run_bin, n_dec=64):
 
 
 
+def handoff(export_dir, gold, work, run_bin, steps=1, neff_tag=""):
+    """The serving programs on a greedy golden (``golden.npz`` with ``prompt``, ``tokens`` and ``logits`` rows
+    [last prompt row, then one per teacher-forced token]): prefill:C on the prompt, then ``steps`` decode:1
+    steps. Prints each row's logits rel L2, top-1 and top-5 against the golden; the staged inputs and dumped
+    states stay in ``work`` for inspection."""
+    export_dir, work = Path(export_dir).resolve(), Path(work)
+    man = json.loads((export_dir / "manifest.json").read_text())
+    host = Host((export_dir / man["ple"]["model_path"]).resolve())
+    g = np.load(gold)
+    prompt, toks, ref = g["prompt"], g["tokens"], g["logits"]
+    n0 = len(prompt)
+    ps = man["layout"]["page_size"]
+    P = ps * man["layout"]["max_pages_per_seq"]
+    C = man["prefill_buckets"][0]
+    lm = np.concatenate([_from_bf16(export_dir / f"rank{r}/lm_head.bin").reshape(D, -1) for r in range(TP)], axis=1)
+
+    def kv(p):
+        return ps + np.asarray(p)
+
+    def show(what, out, row):
+        xs = [_from_bf16(out / f"rank{r}/output_1.bin").reshape(-1, D)[0] for r in range(TP)]
+        lg = xs[0] @ lm
+        e = float(np.linalg.norm(lg - row) / np.linalg.norm(row))
+        top = np.argsort(-lg)[:5].tolist()
+        print(f"{what}: logits rel L2 {e:.3e}; device top-5 {top} {np.round(lg[top], 3).tolist()}; golden top-5 "
+              f"{np.argsort(-row)[:5].tolist()} {np.round(np.sort(row)[::-1][:5], 3).tolist()}; ranks equal "
+              f"{all(np.array_equal(xs[0], x) for x in xs[1:])}; next token "
+              f"{int(np.fromfile(out / 'rank0/output_0.bin', np.uint32)[0])}", flush=True)
+
+    pos = np.arange(C)
+    tok = np.zeros(C, np.int32)
+    tok[:n0] = prompt
+    rows = np.zeros((C, 2048), np.float32)
+    rows[:n0] = host.rows(prompt)
+    inputs = {"tokens": _i32(tok), "positions": _i32(pos), "chunk_len": _i32([[n0]]),
+              "slots": _i32(np.where(pos < n0, kv(pos), 0)), "prior_rows": _i32(np.zeros(P)),
+              "prior_used": _i32([0]), "state_slot": _i32([1]), "ple_rows": _bf16(rows)}
+    d = _stage(work, "prefill", export_dir, man, inputs, None)
+    _run(run_bin, export_dir / f"neff/step_prefill_{C}{neff_tag}.neff", d, work / "prefill_out")
+    show(f"prefill (position {n0 - 1})", work / "prefill_out", ref[0])
+    prev = work / "prefill_out"
+    for k in range(steps):
+        p = n0 + k
+        prior = np.where(np.arange(P) < p, kv(np.arange(P)), 0)
+        inputs = {"tokens": _i32([toks[k]]), "positions": _i32([p]), "slots": _i32([kv(p)]),
+                  "prior_rows": _i32(prior[None]), "prior_used": _i32([p]), "state_slots": _i32([1]),
+                  "ple_rows": _bf16(host.rows([toks[k]])), "chunk_len": _i32([[1]])}
+        d = _stage(work, f"dec{k}", export_dir, man, inputs, prev)
+        _run(run_bin, export_dir / f"neff/step_decode_1{neff_tag}.neff", d, work / f"dec{k}_out")
+        show(f"decode {k} (position {p}, token {toks[k]})", work / f"dec{k}_out", ref[k + 1])
+        prev = work / f"dec{k}_out"
+
+
+def _fp32_layerwise(model):
+    """fp32 compute with bf16 weights in memory: parameters outside the decoder layers become fp32; each
+    decoder layer's parameters are fp32 copies only while it runs (one layer's fp32 copy at a time)."""
+    import torch
+    for n, p in model.named_parameters():
+        if ".layers." not in n:
+            p.data = p.data.float()
+    for m in model.modules():
+        if hasattr(m, "out_dtype"):
+            m.out_dtype = torch.float32
+
+    def up(mod, args):
+        mod._bf16 = {n: p.data for n, p in mod.named_parameters()}
+        for p in mod.parameters():
+            p.data = p.data.float()
+
+    def down(mod, args, out):
+        for n, p in mod.named_parameters():
+            p.data = mod._bf16[n]
+        del mod._bf16
+
+    for layer in model.model.layers:
+        layer.register_forward_pre_hook(up)
+        layer.register_forward_hook(down)
+
+
+def golden_short(model_dir, gold, out, layers=None, fp32=False):
+    """transformers on ``gold``'s prompt plus its greedy tokens (teacher forced), one forward without cache:
+    logits rows in ``handoff``'s format (the last prompt row, then one per token). ``layers``: the first N
+    decoder layers only; ``fp32``: weights and compute in fp32 (the bf16 golden's own error)."""
+    import warnings
+
+    import torch
+    warnings.filterwarnings("ignore")
+    g = np.load(gold)
+    prompt, toks = g["prompt"], g["tokens"]
+    model = mmap_model(model_dir, layers)
+    if fp32:
+        _fp32_layerwise(model)
+    seq = np.concatenate([prompt, toks]).astype(np.int64)
+    with torch.no_grad():
+        lg = model(torch.from_numpy(seq)[None], use_cache=False).logits[0].float().numpy()
+    rows = lg[len(prompt) - 1:]
+    np.savez(out, prompt=prompt, tokens=toks, logits=rows)
+    print(f"golden_short: layers {layers or 'all'}, fp32 {fp32}: {rows.shape[0]} rows; top-1 {rows.argmax(-1).tolist()}")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -325,8 +429,25 @@ def main(argv=None):
     b.add_argument("work")
     b.add_argument("--run", required=True)
     b.add_argument("--decode", type=int, default=64)
+    h = sub.add_parser("handoff")
+    h.add_argument("export_dir")
+    h.add_argument("golden")
+    h.add_argument("work")
+    h.add_argument("--run", required=True)
+    h.add_argument("--steps", type=int, default=1)
+    h.add_argument("--neff-tag", default="")
+    q = sub.add_parser("golden_short")
+    q.add_argument("model_dir")
+    q.add_argument("golden")
+    q.add_argument("out")
+    q.add_argument("--layers", type=int)
+    q.add_argument("--fp32", action="store_true")
     o = ap.parse_args(argv)
-    if o.cmd == "golden":
+    if o.cmd == "golden_short":
+        golden_short(o.model_dir, o.golden, o.out, o.layers, o.fp32)
+    elif o.cmd == "handoff":
+        handoff(o.export_dir, o.golden, o.work, o.run, o.steps, o.neff_tag)
+    elif o.cmd == "golden":
         golden(o.model_dir, o.text, o.out, o.tokens)
     else:
         device(o.export_dir, o.golden, o.work, o.run, o.decode)
