@@ -59,6 +59,65 @@ struct CompletionReq {
     /// (the logit gate compares ids, not detokenized text).
     #[serde(default)]
     return_token_ids: bool,
+    #[serde(default)]
+    stream_options: Option<StreamOptions>,
+}
+
+/// OpenAI `stream_options`: `include_usage` adds a final chunk with `"choices": []` and `usage`.
+#[derive(Deserialize, Default)]
+struct StreamOptions {
+    #[serde(default)]
+    include_usage: bool,
+}
+
+/// Incremental detokenizer for streaming. Decoding each token alone splits multi-byte
+/// characters (byte-level BPE): the text of a token can be an incomplete UTF-8 sequence.
+/// This decodes a short window of ids and emits only new text, holding it back while it
+/// ends in an incomplete character (U+FFFD). Concatenated output equals `decode(all ids)`
+/// whenever decoding is prefix-stable, as for byte-level BPE.
+pub struct StreamDecoder {
+    ids: Vec<i32>,
+    prefix: usize,
+    read: usize,
+}
+
+impl Default for StreamDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamDecoder {
+    pub fn new() -> Self {
+        StreamDecoder {
+            ids: Vec::new(),
+            prefix: 0,
+            read: 0,
+        }
+    }
+
+    /// Add one token; return the newly complete text (possibly empty).
+    pub fn push(&mut self, tok: &dyn Tokenizer, id: i32) -> String {
+        self.ids.push(id);
+        self.emit(tok, false)
+    }
+
+    /// Text still held back at the end of the stream (may contain U+FFFD).
+    pub fn flush(&mut self, tok: &dyn Tokenizer) -> String {
+        self.emit(tok, true)
+    }
+
+    fn emit(&mut self, tok: &dyn Tokenizer, last: bool) -> String {
+        let old = tok.decode(&self.ids[self.prefix..self.read]).unwrap_or_default();
+        let new = tok.decode(&self.ids[self.prefix..]).unwrap_or_default();
+        if new.len() <= old.len() || !new.is_char_boundary(old.len()) || (!last && new.ends_with('\u{FFFD}')) {
+            return String::new();
+        }
+        let out = new[old.len()..].to_string();
+        self.prefix = self.read;
+        self.read = self.ids.len();
+        out
+    }
 }
 
 fn empty_prompt() -> Prompt {
@@ -131,7 +190,8 @@ async fn completions(
     let rid = format!("cmpl-{}", NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let created = now_s();
     if req.stream {
-        Sse::new(token_stream(rx, s, rid, created, n_prompt)).into_response()
+        let usage = req.stream_options.unwrap_or_default().include_usage;
+        Sse::new(token_stream(rx, s, rid, created, n_prompt, usage)).into_response()
     } else {
         collect(rx, s, rid, created, n_prompt, req.return_token_ids).await
     }
@@ -171,8 +231,16 @@ async fn collect(
 
 enum Phase {
     Streaming,
+    SendUsage,
     SendDone,
     End,
+}
+
+struct StreamState {
+    rx: UnboundedReceiver<Event>,
+    phase: Phase,
+    n: usize,
+    dec: StreamDecoder,
 }
 
 fn token_stream(
@@ -181,35 +249,107 @@ fn token_stream(
     rid: String,
     created: u64,
     n_prompt: usize,
+    include_usage: bool,
 ) -> impl Stream<Item = Result<SseEvent, Infallible>> {
-    stream::unfold((rx, Phase::Streaming, 0usize), move |(mut rx, phase, n)| {
+    let init = StreamState {
+        rx,
+        phase: Phase::Streaming,
+        n: 0,
+        dec: StreamDecoder::new(),
+    };
+    stream::unfold(init, move |mut st| {
         let (s, rid) = (s.clone(), rid.clone());
         async move {
-            match phase {
-                Phase::End => None,
-                Phase::SendDone => Some((Ok(SseEvent::default().data("[DONE]")), (rx, Phase::End, n))),
-                Phase::Streaming => match rx.recv().await {
+            let chunk = |choices: Value| {
+                json!({"id": rid, "object": "text_completion", "created": created, "model": s.model_name,
+                       "choices": choices})
+            };
+            let data = match st.phase {
+                Phase::End => return None,
+                Phase::SendDone => {
+                    st.phase = Phase::End;
+                    "[DONE]".to_string()
+                }
+                Phase::SendUsage => {
+                    st.phase = Phase::SendDone;
+                    let mut c = chunk(json!([]));
+                    c["usage"] = json!({"prompt_tokens": n_prompt, "completion_tokens": st.n,
+                                        "total_tokens": n_prompt + st.n});
+                    c.to_string()
+                }
+                Phase::Streaming => match st.rx.recv().await {
+                    // One chunk per token, even when its text is held back, so client ITL stays per token.
                     Some(Event::Token(t)) => {
-                        let text = s.tokenizer.decode(&[t]).unwrap_or_default();
-                        let chunk = json!({"id": rid, "object": "text_completion", "created": created, "model": s.model_name,
-                                           "choices": [{"index": 0, "text": text, "finish_reason": null}]});
-                        Some((
-                            Ok(SseEvent::default().data(chunk.to_string())),
-                            (rx, Phase::Streaming, n + 1),
-                        ))
+                        st.n += 1;
+                        let text = st.dec.push(s.tokenizer.as_ref(), t);
+                        chunk(json!([{"index": 0, "text": text, "finish_reason": null}])).to_string()
                     }
                     Some(Event::Done) | None => {
-                        let fin = json!({"id": rid, "object": "text_completion", "created": created, "model": s.model_name,
-                                         "choices": [{"index": 0, "text": "", "finish_reason": "length"}],
-                                         "usage": {"prompt_tokens": n_prompt, "completion_tokens": n, "total_tokens": n_prompt + n}});
-                        Some((Ok(SseEvent::default().data(fin.to_string())), (rx, Phase::SendDone, n)))
+                        st.phase = if include_usage {
+                            Phase::SendUsage
+                        } else {
+                            Phase::SendDone
+                        };
+                        let text = st.dec.flush(s.tokenizer.as_ref());
+                        chunk(json!([{"index": 0, "text": text, "finish_reason": "length"}])).to_string()
                     }
-                    Some(Event::Error(e)) => Some((
-                        Ok(SseEvent::default().data(json!({"error": e}).to_string())),
-                        (rx, Phase::SendDone, n),
-                    )),
+                    Some(Event::Error(e)) => {
+                        st.phase = Phase::SendDone;
+                        json!({"error": e}).to_string()
+                    }
                 },
-            }
+            };
+            Some((Ok(SseEvent::default().data(data)), st))
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Result;
+
+    /// One id per UTF-8 byte, decoded lossily: like byte-level BPE, a lone id can be part of a character.
+    struct Utf8Bytes;
+    impl Tokenizer for Utf8Bytes {
+        fn encode(&self, text: &str) -> Result<Vec<i32>> {
+            Ok(text.bytes().map(i32::from).collect())
+        }
+        fn decode(&self, ids: &[i32]) -> Result<String> {
+            Ok(String::from_utf8_lossy(&ids.iter().map(|&i| i as u8).collect::<Vec<u8>>()).into_owned())
+        }
+    }
+
+    #[test]
+    fn stream_decoder_never_splits_a_character() {
+        let text = "héllo 世界 ok 🙂!";
+        let tok = Utf8Bytes;
+        let mut dec = StreamDecoder::new();
+        let mut parts: Vec<String> = tok
+            .encode(text)
+            .unwrap()
+            .into_iter()
+            .map(|id| dec.push(&tok, id))
+            .collect();
+        parts.push(dec.flush(&tok));
+        assert!(parts.iter().all(|p| !p.contains('\u{FFFD}')), "{parts:?}");
+        assert_eq!(parts.concat(), text);
+        // the old per-token decode garbles it
+        let naive: String = tok
+            .encode(text)
+            .unwrap()
+            .iter()
+            .map(|&id| tok.decode(&[id]).unwrap())
+            .collect();
+        assert_ne!(naive, text);
+    }
+
+    #[test]
+    fn stream_decoder_flushes_an_incomplete_tail() {
+        let tok = Utf8Bytes;
+        let mut dec = StreamDecoder::new();
+        assert_eq!(dec.push(&tok, b'a' as i32), "a");
+        assert_eq!(dec.push(&tok, 0xE4), ""); // first byte of a 3-byte character
+        assert_eq!(dec.flush(&tok), "\u{FFFD}");
+    }
 }
