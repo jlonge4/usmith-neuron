@@ -41,3 +41,13 @@ logger  # type: ignore[name-defined]
 qwen4_ref  # type: ignore[name-defined]
 ngram_heads_vocab_sizes  # type: ignore[name-defined]
 ngram_heads_offsets  # type: ignore[name-defined]
+# Qwen4 step kernels called from generated trace source (engines/qwen4_35b_a3b/kernels/step.py), and the
+# HF config field the logits gate truncates.
+last_hyper  # type: ignore[name-defined]
+head4  # type: ignore[name-defined]
+dec_layer  # type: ignore[name-defined]
+chunk_layer  # type: ignore[name-defined]
+mixed_layer  # type: ignore[name-defined]
+prep  # type: ignore[name-defined]
+head_rows4  # type: ignore[name-defined]
+num_hidden_layers  # type: ignore[name-defined]
