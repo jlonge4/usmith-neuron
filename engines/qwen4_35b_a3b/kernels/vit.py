@@ -1,0 +1,150 @@
+"""Qwen4 vision encoder (``Qwen4MoeVisionModel``) on one TP rank, LNC1. Reference: ``usmith.kernels.vision``.
+
+TP8 per rank: 2 of 16 heads (d 72), 538 of 4304 MLP columns, 576 of 4608 merger fc1 columns. Every block
+runs on nkilib kernels; the step all-reduces each returned partial and adds the residual:
+
+* ``attn_partial``: nkilib ``qkv`` (LayerNorm fused, bias, 2D RoPE fused from host cos/sin [1, S, 72]) ->
+  split into q / k / v [2, S, 72] -> nkilib ``attention_cte`` (non-causal, per-image ``bound_min`` /
+  ``bound_max``) -> nkilib ``output_projection_cte`` (BNSd) + proj bias. The 72^-0.5 score scale is folded
+  into the q columns of the qkv weight and bias (``attention_cte`` with bounds requires scale 1.0;
+  ``fold_q_scale``).
+* the MLP: the vendored nkilib CTE MLP (``vit_mlp.mlp``), non-gated, LayerNorm fused, tanh GELU.
+* ``merger_partial``: ``layernorm_rows`` (1152 per patch; new), a free [n, 1152] -> [n/4, 4608] view,
+  nkilib ``qkv`` (no norm, BSD) as fc1 + bias, ``gelu_rows`` (erf GELU; new), ``output_projection_cte``
+  for fc2 (K 576 = 8 heads x 72). nkilib's MLP needs out width == in width, so the 4608 -> 2048 merger is two projections
+  (STATUS decision, option b).
+
+Row-parallel bias (proj, fc2, merger fc2) is the real bias on rank 0 and zeros elsewhere, so the
+all-reduce adds it once. Packed lengths with bounds are padded to a multiple of 128 (``pad_len``); pad
+rows get bounds [0, 0) and are dropped. Neuron host only: imports nki.
+"""
+from __future__ import annotations
+
+import nki
+import nki.isa as nisa
+import nki.language as nl
+from nkilib.core.attention.attention_cte import attention_cte
+from nkilib.core.output_projection.output_projection_cte.output_projection_cte import output_projection_cte
+from nkilib.core.qkv.qkv import qkv
+from nkilib.core.utils.common_types import ActFnType, NormType, OProjAttentionLayout, QKVOutputLayout
+
+from engines.qwen4_35b_a3b.kernels.vit_mlp import mlp
+
+P = 128
+EPS = 1e-6
+
+
+def pad_len(n: int) -> int:
+    return -(-n // P) * P
+
+
+def fold_q_scale(w_qkv, b_qkv, heads: int, d: int):
+    """Host: multiply the q columns of a rank's [H, 3*h*d] qkv weight and [3*h*d] bias by d^-0.5."""
+    w, b = w_qkv.astype("float32").copy(), b_qkv.astype("float32").copy()
+    s = d ** -0.5
+    w[:, :heads * d] *= s
+    b[..., :heads * d] *= s
+    return w, b
+
+
+def layernorm_rows(x, g, b, out, n, H, name):
+    """out[r] = (x[r] - mean) / sqrt(var + eps) * g + b over H, rows tiled by 128. x, out [n, H] HBM; g, b [1, H]."""
+    gt = nl.ndarray((P, H), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_g")
+    bt = nl.ndarray((P, H), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_b")
+    nisa.dma_copy(dst=gt, src=g.ap(pattern=[[0, P], [1, H]], offset=0))
+    nisa.dma_copy(dst=bt, src=b.ap(pattern=[[0, P], [1, H]], offset=0))
+    for t, r0 in enumerate(range(0, n, P)):
+        tt = min(P, n - r0)
+        xt = nl.ndarray((tt, H), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_x{t}")
+        nisa.dma_copy(dst=xt, src=x[r0:r0 + tt, 0:H])
+        junk = nl.ndarray((tt, H), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_j{t}")
+        mean = nl.ndarray((tt, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_m{t}")
+        nisa.activation_reduce(junk, op=nl.copy, data=xt, reduce_op=nl.add, reduce_res=mean, scale=1.0 / H)
+        nisa.tensor_scalar(xt, xt, op0=nl.subtract, operand0=mean)
+        var = nl.ndarray((tt, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_v{t}")
+        nisa.activation_reduce(junk, op=nl.square, data=xt, reduce_op=nl.add, reduce_res=var)
+        nisa.activation(var, op=nl.rsqrt, data=var, scale=1.0 / H, bias=EPS)
+        nisa.tensor_scalar(xt, xt, op0=nl.multiply, operand0=var)
+        nisa.tensor_tensor(xt, xt, gt[0:tt, 0:H], nl.multiply)
+        ot = nl.ndarray((tt, H), dtype=out.dtype, buffer=nl.sbuf, name=f"{name}_o{t}")
+        nisa.tensor_tensor(ot, xt, bt[0:tt, 0:H], nl.add)
+        nisa.dma_copy(dst=out[r0:r0 + tt, 0:H], src=ot)
+
+
+def gelu_rows(x, out, n, F, name):
+    """out = gelu(x) (erf form, nn.GELU()), rows tiled by 128. x, out [n, F] HBM."""
+    for t, r0 in enumerate(range(0, n, P)):
+        tt = min(P, n - r0)
+        xt = nl.ndarray((tt, F), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_x{t}")
+        nisa.dma_copy(dst=xt, src=x[r0:r0 + tt, 0:F])
+        ot = nl.ndarray((tt, F), dtype=out.dtype, buffer=nl.sbuf, name=f"{name}_o{t}")
+        nisa.activation(ot, op=nl.gelu, data=xt)
+        nisa.dma_copy(dst=out[r0:r0 + tt, 0:F], src=ot)
+
+
+def attn_partial(x, w_qkv, b_qkv, g1, b1, cos, sin, bmin, bmax, w_o, b_o, heads, d, packed: bool, name="attn"):
+    """One rank's attention-branch partial [1, S, H] (before the all-reduce and residual).
+
+    x [1, S, H] bf16; w_qkv [H, 3*h*d] (q columns pre-scaled); b_qkv [1, 3*h*d]; g1, b1 [1, H];
+    cos, sin [1, S, d]; bmin, bmax [h, S, 1] int32 (used when ``packed``); w_o [h*d, H]; b_o [1, H]."""
+    _, S, _ = x.shape
+    qkv_o = qkv(x, w_qkv, output_layout=QKVOutputLayout.BSD, bias=b_qkv, fused_norm_type=NormType.LAYER_NORM,
+                gamma_norm_weights=g1, layer_norm_bias=b1, norm_eps=EPS, fused_rope=True, cos_cache=cos,
+                sin_cache=sin, d_head=d, num_q_heads=heads, num_kv_heads=heads)
+    qkv2 = qkv_o.reshape((S, 3 * heads * d))
+    parts = []
+    for j, nm in enumerate(("q", "k", "v")):
+        t = nl.ndarray((heads, S, d), dtype=x.dtype, buffer=nl.hbm, name=f"{name}_{nm}")
+        for hh in range(heads):
+            c0 = (j * heads + hh) * d
+            nisa.dma_copy(dst=t[hh, 0:S, 0:d], src=qkv2[0:S, c0:c0 + d])
+        parts.append(t)
+    q, k, v = parts
+    o = attention_cte(q, k, v, scale=1.0, causal_mask=False, tp_q=True, tp_k=True,
+                      bound_min=bmin if packed else None, bound_max=bmax if packed else None)
+    return output_projection_cte(o.reshape((1, heads, S, d)), w_o, b_o, attention_layout=OProjAttentionLayout.BNSd)
+
+
+def mlp_partial(x, g2, b2, w1, b1, w2, b2_fc):
+    """One rank's MLP-branch partial [1, S, H]: LN2 + fc1 + bias + tanh GELU + fc2 + bias (rank-0 bias)."""
+    return mlp(x, w1, w1, w2, normalization_weights_tensor=g2, normalization_bias_tensor=b2, up_proj_bias_tensor=b1,
+               down_proj_bias_tensor=b2_fc, activation_fn=ActFnType.GELU_Tanh_Approx,
+               normalization_type=NormType.LAYER_NORM, skip_gate_proj=True, force_cte_mode=True, eps=EPS)[0]
+
+
+def merger_partial(x, g, b, w1, b1, w2, b2, merge: int = 2, name="merger"):
+    """One rank's merger partial [1, n/m^2, out]: LN(1152) per patch, 2x2 view, fc1 + bias, erf GELU, fc2 + bias.
+
+    x [n, H] bf16 (the residual after the last block); g, b [1, H]; w1 [m^2*H, F]; b1 [1, F]; w2 [F, out];
+    b2 [1, out] (rank-0 bias)."""
+    n, H = x.shape
+    m2 = merge * merge
+    rows, K = n // m2, m2 * H
+    hn = nl.ndarray((n, H), dtype=x.dtype, buffer=nl.hbm, name=f"{name}_ln")
+    layernorm_rows(x, g, b, hn, n, H, f"{name}_ln")
+    F = w1.shape[1]
+    # fc1 on nkilib qkv as a plain x @ W + b (NO_NORM, BSD); output_projection_cte allows at most 17 heads
+    # of D <= 128, so it cannot take K = 4608.
+    u = qkv(hn.reshape((1, rows, K)), w1, output_layout=QKVOutputLayout.BSD, bias=b1)
+    a = nl.ndarray((rows, F), dtype=x.dtype, buffer=nl.hbm, name=f"{name}_gelu")
+    gelu_rows(u.reshape((rows, F)), a, rows, F, f"{name}_gelu")
+    d2 = _head_split(F)
+    return output_projection_cte(a.reshape((1, rows, F // d2, d2)), w2, b2, attention_layout=OProjAttentionLayout.BSNd)
+
+
+def _head_split(F: int) -> int:
+    """Largest divisor of F that is <= 128 (output_projection folds K into N heads of D <= 128)."""
+    for dd in range(min(P, F), 0, -1):
+        if F % dd == 0:
+            return dd
+    return 1
+
+
+@nki.jit
+def k_attn(x, w_qkv, b_qkv, g1, b1, cos, sin, bmin, bmax, w_o, b_o, heads: int, d: int, packed: bool):
+    return attn_partial(x, w_qkv, b_qkv, g1, b1, cos, sin, bmin, bmax, w_o, b_o, heads, d, packed)
+
+
+@nki.jit
+def k_merger(x, g, b, w1, b1, w2, b2):
+    return merger_partial(x, g, b, w1, b1, w2, b2)
