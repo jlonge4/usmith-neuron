@@ -45,7 +45,7 @@ REAL = {"hidden_size": 2048, "num_attention_heads": 16, "num_key_value_heads": 2
         "linear_value_head_dim": 128, "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512,
         "num_experts": 256, "num_experts_per_tok": 8, "vocab_size": V, "hc_lowrank": 256, "ple_embed_dim": 2048,
         "ngram_vocab_size_base": 997, "make_ngram_vocab_size_divisible_by": 8, "max_position_embeddings": 4096,
-        "eos_token_id": 5}
+        "eos_token_id": 5, "indexer_n_heads": 4, "indexer_kv_heads": 1, "indexer_head_dim": 128}
 
 
 def real_model(kinds, ple, seed=0):
@@ -104,9 +104,13 @@ def kv_row(p):
 def hf_run(model, ids):
     """(logits [T, V], LM-head input [T, D]) of the full sequence."""
     got = {}
-    h = model.lm_head.register_forward_hook(lambda m, i, o: got.setdefault("x", i[0][0].detach().float().numpy()))
+
+    def hook(m, i, o):  # returns None: the module output is kept
+        got["x"] = i[0][0].detach().float().numpy()
+
+    h = model.lm_head.register_forward_hook(hook)
     with torch.no_grad():
-        logits = model(torch.as_tensor(ids, dtype=torch.long)[None]).logits[0].float().numpy()
+        logits = model(torch.as_tensor(ids, dtype=torch.long)[None], use_cache=False).logits[0].float().numpy()
     h.remove()
     return logits, got["x"]
 
