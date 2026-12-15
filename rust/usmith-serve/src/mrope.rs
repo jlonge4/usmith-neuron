@@ -90,9 +90,9 @@ pub fn freq_axis(n_freq: usize, section: &[usize]) -> Result<Vec<usize>> {
         bail!("mrope_section {section:?} does not split {n_freq} frequencies over 3 axes");
     }
     let mut ax = vec![0usize; n_freq];
-    for dim in 1..3 {
+    for (dim, &sec) in section.iter().enumerate().skip(1) {
         let mut j = dim;
-        while j < section[dim] * 3 && j < n_freq {
+        while j < sec * 3 && j < n_freq {
             ax[j] = dim;
             j += 3;
         }

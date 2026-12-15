@@ -656,8 +656,8 @@ impl Engine {
         let oob = st.cache.rows() as i32;
         let mut slots = vec![oob; r.prompt.len()];
         for (&(s, e), off) in crate::mrope::image_runs(&r.prompt, st.image_token).iter().zip(offs) {
-            for k in s..e {
-                slots[k] = (off + k - s) as i32;
+            for (k, sl) in slots[s..e].iter_mut().enumerate() {
+                *sl = (off + k) as i32;
             }
         }
         r.img_slots = Some(slots);

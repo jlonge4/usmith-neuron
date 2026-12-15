@@ -16,12 +16,14 @@ const VS: i32 = 248053;
 const VE: i32 = 248054;
 const ROWS: usize = 16; // encoder-cache rows
 
+type Step = (Phase, Vec<i32>, Vec<i32>, Option<Vec<i32>>);
+
 #[derive(Default)]
 struct Log {
     /// (image id, cache row) of every encode
     encodes: Vec<(u16, usize)>,
     /// (phase, tokens, rope_pos, image_slots) of every step
-    steps: Vec<(Phase, Vec<i32>, Vec<i32>, Option<Vec<i32>>)>,
+    steps: Vec<Step>,
 }
 
 /// The cache holds (image id, row within the image) per row; a step fails if an image row reads a cache
@@ -106,7 +108,7 @@ fn engine(fail: bool, mixed: Option<usize>) -> (Engine, Arc<Mutex<Log>>) {
 /// An image of `tokens` merged tokens whose content is `id`: merged grid 2 x tokens/2 for an even count of
 /// at least 4, else 1 x tokens.
 fn image(id: u16, tokens: usize) -> ImageInput {
-    let (h, w) = if tokens >= 4 && tokens % 2 == 0 {
+    let (h, w) = if tokens >= 4 && tokens.is_multiple_of(2) {
         (2, tokens / 2)
     } else {
         (1, tokens)
