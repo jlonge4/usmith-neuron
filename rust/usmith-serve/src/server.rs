@@ -199,6 +199,7 @@ async fn completions(
         return_ids: req.return_token_ids,
         include_usage: req.stream_options.unwrap_or_default().include_usage,
         think: false,
+        think_end: None,
     };
     submit(s, ids, None, req.ignore_eos, req.stream, opts).await
 }
@@ -214,6 +215,9 @@ struct Out {
     /// Chat with thinking on: the prompt ends in `<think>`, so the text up to the first `</think>` is
     /// returned as `reasoning_content` and the rest as `content` (vLLM's reasoning-parser fields).
     think: bool,
+    /// The `</think>` token id. It is a special token, so decoding drops it: the split is made on ids.
+    /// None: split the decoded text instead (tokenizers that keep it as text).
+    think_end: Option<i32>,
 }
 
 const THINK_END: &str = "</think>";
@@ -427,6 +431,7 @@ async fn chat_completions(
         return_ids: req.return_token_ids,
         include_usage: req.stream_options.unwrap_or_default().include_usage,
         think: effort != "off",
+        think_end: s.tokenizer.token_id(THINK_END),
     };
     submit(s, ids, mmp, req.ignore_eos, req.stream, opts).await
 }
@@ -453,13 +458,25 @@ async fn collect(
             Event::Error(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
         }
     }
-    let text = match s.tokenizer.decode(&toks) {
+    let dec = |ids: &[i32]| s.tokenizer.decode(ids);
+    let split = match (
+        o.chat && o.think,
+        o.think_end.and_then(|e| toks.iter().position(|&t| t == e)),
+    ) {
+        (true, Some(i)) => Some(dec(&toks[..i]).and_then(|r| Ok((r, dec(&toks[i + 1..])?)))),
+        _ => None,
+    };
+    let text = match dec(&toks) {
         Ok(t) => t,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     let fin = finish_reason(&o, toks.len());
     let mut choice = if o.chat && o.think {
-        let (reasoning, content) = split_reasoning(&text);
+        let (reasoning, content) = match split {
+            Some(Ok((r, c))) => (r.trim().to_string(), c.trim_start().to_string()),
+            Some(Err(e)) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            None => split_reasoning(&text),
+        };
         json!({"index": 0, "message": {"role": "assistant", "content": content, "reasoning_content": reasoning},
                "finish_reason": fin})
     } else if o.chat {
@@ -523,10 +540,16 @@ fn token_stream(
                        "choices": choices})
             };
             // chat: the first chunk also carries the role
-            let mut choice = |text: String, fin: Option<&str>, first: bool| {
+            // `tok`: the token this chunk is for (None for the final chunk)
+            let mut choice = |text: String, fin: Option<&str>, first: bool, tok: Option<i32>| {
                 if o.chat {
                     let mut d = json!({});
-                    if st.reasoning {
+                    if st.reasoning && tok.is_some() && tok == o.think_end {
+                        st.reasoning = false;
+                    }
+                    if st.reasoning && o.think_end.is_some() {
+                        d["reasoning_content"] = json!(text);
+                    } else if st.reasoning {
                         match text.split_once(THINK_END) {
                             Some((r, c)) => {
                                 st.reasoning = false;
@@ -564,7 +587,7 @@ fn token_stream(
                     Some(Event::Token(t)) => {
                         st.n += 1;
                         let text = st.dec.push(s.tokenizer.as_ref(), t);
-                        chunk(choice(text, None, st.n == 1)).to_string()
+                        chunk(choice(text, None, st.n == 1, Some(t))).to_string()
                     }
                     Some(Event::Done) | None => {
                         st.phase = if o.include_usage {
@@ -574,7 +597,7 @@ fn token_stream(
                         };
                         let text = st.dec.flush(s.tokenizer.as_ref());
                         let fin = finish_reason(&o, st.n);
-                        chunk(choice(text, Some(fin), st.n == 0)).to_string()
+                        chunk(choice(text, Some(fin), st.n == 0, None)).to_string()
                     }
                     Some(Event::Error(e)) => {
                         st.phase = Phase::SendDone;

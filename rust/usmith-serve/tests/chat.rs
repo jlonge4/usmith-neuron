@@ -16,7 +16,7 @@ use usmith_serve::engine::Engine;
 use usmith_serve::executor::{Executor, Phase, StepInputs};
 use usmith_serve::mm::{EncoderInputs, Msg, Part, render_chat};
 use usmith_serve::server::{AppState, router};
-use usmith_serve::tokenizer::ByteTokenizer;
+use usmith_serve::tokenizer::{ByteTokenizer, Tokenizer};
 
 /// next token = the last row's temporal rope position + 1, so outputs show the M-RoPE delta.
 struct Stub {
@@ -50,6 +50,10 @@ const TOK: ByteTokenizer = ByteTokenizer { vocab: 512 };
 
 /// `chat`: the manifest has a chat format (Qwen4); `mm`: it also has the vision encoder.
 fn app_with(chat: bool, mm: bool) -> (axum::Router, Arc<AtomicUsize>) {
+    app_tok(chat, mm, Arc::new(TOK))
+}
+
+fn app_tok(chat: bool, mm: bool, tok: Arc<dyn Tokenizer>) -> (axum::Router, Arc<AtomicUsize>) {
     let lay = Layout {
         page_size: 16,
         num_pages: 64,
@@ -76,7 +80,7 @@ fn app_with(chat: bool, mm: bool) -> (axum::Router, Arc<AtomicUsize>) {
         tx: Arc::new(Mutex::new(tx)),
         layout: lay,
         log,
-        tokenizer: Arc::new(TOK),
+        tokenizer: tok,
         model_name: "usmith".into(),
         chat,
         mm: mm.then(|| Arc::new(spec)),
@@ -323,4 +327,70 @@ fn reasoning_splits_at_the_first_think_end() {
         split_reasoning("still thinking"),
         ("still thinking".into(), String::new())
     );
+}
+
+/// Bytes, with `</think>` as the special token `think` (decoded to nothing, as HF does).
+struct ThinkTok {
+    think: i32,
+}
+impl Tokenizer for ThinkTok {
+    fn encode(&self, t: &str) -> anyhow::Result<Vec<i32>> {
+        TOK.encode(t)
+    }
+    fn decode(&self, ids: &[i32]) -> anyhow::Result<String> {
+        let kept: Vec<i32> = ids.iter().copied().filter(|&i| i != self.think).collect();
+        TOK.decode(&kept)
+    }
+    fn token_id(&self, t: &str) -> Option<i32> {
+        (t == "</think>").then_some(self.think)
+    }
+}
+
+#[tokio::test]
+async fn the_think_end_token_splits_reasoning_and_content() {
+    let msgs = json!([{"role": "user", "content": "hi"}]);
+    let n = render_chat(
+        &TOK,
+        &[Msg {
+            role: "user".into(),
+            parts: vec![Part::Text("hi".into())],
+            reasoning: None,
+        }],
+        "high",
+        &[],
+        None,
+    )
+    .unwrap()
+    .len() as i32;
+    // outputs are n, n+1, n+2, n+3 (plain positions); n+1 is </think>
+    let (app, _) = app_tok(true, false, Arc::new(ThinkTok { think: n + 1 }));
+    let (st, out) = post(&app, json!({"messages": msgs, "max_tokens": 4})).await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let m = &v["choices"][0]["message"];
+    assert_eq!(m["reasoning_content"], TOK.decode(&[n]).unwrap());
+    assert_eq!(m["content"], TOK.decode(&[n + 2, n + 3]).unwrap());
+    let (_, out) = post(&app, json!({"messages": msgs, "max_tokens": 4, "stream": true})).await;
+    let chunks: Vec<Value> = out
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter(|d| *d != "[DONE]")
+        .map(|d| serde_json::from_str(d).unwrap())
+        .collect();
+    let part = |k: &str| -> String {
+        chunks
+            .iter()
+            .map(|c| c["choices"][0]["delta"][k].as_str().unwrap_or("").to_string())
+            .collect()
+    };
+    assert_eq!(part("reasoning_content"), TOK.decode(&[n]).unwrap());
+    assert_eq!(part("content"), TOK.decode(&[n + 2, n + 3]).unwrap());
+    // thinking off: all content
+    let (_, out) = post(
+        &app,
+        json!({"messages": msgs, "max_tokens": 2, "reasoning_effort": "off"}),
+    )
+    .await;
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert!(v["choices"][0]["message"].get("reasoning_content").is_none());
 }
