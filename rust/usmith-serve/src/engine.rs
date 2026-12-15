@@ -610,7 +610,8 @@ impl Engine {
     }
 
     /// Put the front waiting request's images in the encoder cache (encoding the misses) and set its
-    /// image slots. Ok(false): no room yet (the request waits).
+    /// image slots. Ok(false): no room yet (the request waits), or an encode failed (the request is
+    /// removed with an error on its stream).
     fn ensure_images(&mut self) -> Result<bool> {
         let r = self.waiting.front_mut().unwrap();
         if r.img_slots.is_some() || r.mm.is_none() {
@@ -634,9 +635,16 @@ impl Engine {
                         CacheSlot::Miss(o) => {
                             let t0 = Instant::now();
                             if let Err(e) = self.ex.encode(&img.enc, o) {
+                                // fail only this request; the others keep running
                                 st.cache.forget(img.hash);
                                 r.img_held.pop();
-                                return Err(e.context("vision encoder"));
+                                let mut r = self.waiting.pop_front().unwrap();
+                                release(&mut self.pages, &mut self.states, &mut self.mm, &mut r);
+                                eprintln!("usmith-serve: vision encoder failed for request {}: {e:#}", r.rid);
+                                if let Some(s) = &r.sink {
+                                    let _ = s.send(Event::Error(format!("vision encoder: {e:#}")));
+                                }
+                                return Ok(false);
                             }
                             let us = t0.elapsed().as_secs_f64() * 1e6;
                             self.log.lock().unwrap().records.push(StepRecord {

@@ -261,13 +261,20 @@ fn text_requests_on_an_image_model_get_plain_positions() {
 }
 
 #[test]
-fn encode_failure_fails_the_request_and_frees_its_rows() {
+fn encode_failure_fails_only_that_request_and_frees_its_rows() {
     let (mut e, _) = engine(true, None);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let (ids, mm) = prompt(&[image(4, 2)]);
-    e.submit_mm(ids, Some(mm), 2, true, None).unwrap();
-    let err = e.step().unwrap_err();
-    assert!(format!("{err:#}").contains("encoder down"));
+    e.submit_mm(ids, Some(mm), 2, true, Some(tx)).unwrap();
+    e.submit(vec![5, 6, 7], 2, true, None).unwrap();
+    e.run_until_idle(100).unwrap();
+    match rx.try_recv() {
+        Ok(usmith_serve::engine::Event::Error(m)) => assert!(m.contains("encoder down"), "{m}"),
+        _ => panic!("no error event"),
+    }
     assert_eq!(e.encoder_cache().unwrap().usage(), (0, 0));
+    assert_eq!(e.completed.len(), 1); // the text request still ran
+    assert_eq!(e.free_pages(), 63); // every page but the scratch page
 }
 
 #[test]

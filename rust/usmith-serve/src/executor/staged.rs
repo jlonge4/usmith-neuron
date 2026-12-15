@@ -6,8 +6,8 @@
 //! tensor names. Unbound names keep their own name. A step tensor name resolves, in order, to:
 //!
 //! 1. a resident tensor (weights, KV cache), shared by every program;
-//! 2. a step input the executor writes each step ([`ENGINE_INPUTS`], plus [`DERIVED_INPUTS`]
-//!    when the program declares `paged_kv`);
+//! 2. a step input the executor writes each step ([`ENGINE_INPUTS`], the image inputs
+//!    [`super::mm_io::MM_INPUTS`], plus [`DERIVED_INPUTS`] when the program declares `paged_kv`);
 //! 3. an activation: a device buffer of this program, created by the first call that writes it
 //!    and read by later calls. Reading one before any call writes it is a load error.
 //!
@@ -286,7 +286,10 @@ pub fn resolve(call: &CallSpec, base: &str, is_resident: impl Fn(&str) -> bool, 
     let name = call.bind.get(base).map(String::as_str).unwrap_or(base);
     if is_resident(name) {
         Target::Resident(name.to_string())
-    } else if ENGINE_INPUTS.contains(&name) || (paged && DERIVED_INPUTS.contains(&name)) {
+    } else if ENGINE_INPUTS.contains(&name)
+        || super::mm_io::MM_INPUTS.contains(&name)
+        || (paged && DERIVED_INPUTS.contains(&name))
+    {
         Target::Input(name.to_string())
     } else {
         Target::Activation(name.to_string())

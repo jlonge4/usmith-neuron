@@ -23,6 +23,14 @@
 //! * PLE (manifest `ple`): a NEFF input named `ple_rows` gets the step's `StepInputs::ple_rows`
 //!   (bf16 `[rows, ple_embed_dim]`, host-gathered n-gram table rows) every step, on every rank.
 //!   A program that reads `ple_rows` with no manifest `ple` is a load error.
+//! * Images (manifest `mm`, Qwen4 with `vision=True` step programs): the host gathers the step's
+//!   rotary rows (`rope_cos` / `rope_sin`, and the `_c` / `_d` halves of mixed steps) from rank 0's
+//!   `cos_table` / `sin_table` files at `StepInputs::rope_pos`, and writes `image_slots`
+//!   (`super::mm_io`). The resident `enc_cache` (kind `enc_cache`, zeroed at load) holds encoder rows.
+//! * Vision encoder (manifest `vision`, `engines/qwen4_35b_a3b/vision_export.py`): one NEFF on every
+//!   rank with its own resident weights (`rank{r}/vision/*.bin`). [`Executor::encode`] writes the
+//!   image's inputs on every rank, runs it, reads rank 0's `image_embeds` (every rank holds the same
+//!   rows) and writes them into every rank's `enc_cache` at the given row (a host bounce).
 //! * TP: rank r runs on NeuronCore `start_core + r`, loaded with
 //!   `nrt_load_collectives` (device id r of tp) when tp > 1. libnrt then needs
 //!   `NEURON_RT_ROOT_COMM_ID` (single node: `127.0.0.1:62182`, loopback only). Every rank executes
@@ -43,10 +51,12 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use super::mm_io::{self, MM_INPUTS, RopeTables};
 use super::pool::{Job, RankPool};
 use super::staged::{self, NEXT_TOKENS, Plan, ProgramSpec, Target};
 use super::{Executor, Phase, StepInputs};
-use crate::config::{Layout, ModelInfo};
+use crate::config::{Layout, MmSpec, ModelInfo};
+use crate::mm::EncoderInputs;
 use crate::ple::PLE_ROWS;
 
 /// NKI's suffix for the input half of an aliased (in-place) tensor.
@@ -398,8 +408,49 @@ struct Manifest {
     neffs: HashMap<String, String>,
     #[serde(default)]
     ple: Option<crate::config::PleSpec>,
+    #[serde(default)]
+    mm: Option<MmSpec>,
+    #[serde(default)]
+    vision: Option<VisionSection>,
     programs: HashMap<String, ProgramSpec>,
     resident: Vec<ResidentSpec>,
+}
+
+/// Manifest `vision` (`engines/qwen4_35b_a3b/vision_export.py`).
+#[derive(Deserialize)]
+struct VisionSection {
+    patches: usize,
+    image_tokens: usize,
+    tp: usize,
+    neff: String,
+    inputs: Vec<IoSpec>,
+    output: IoSpec,
+    resident: Vec<ResidentSpec>,
+}
+
+#[derive(Deserialize)]
+#[allow(dead_code)] // shape and dtype document the section; sizes come from the NEFF
+struct IoSpec {
+    name: String,
+    shape: Vec<usize>,
+    dtype: String,
+}
+
+/// The vision encoder loaded on every rank.
+struct Vision {
+    // field order = drop order: NEFFs before their resident weights
+    ranks: Vec<LoadedNeff>,
+    _resident: Vec<HashMap<String, DevTensor>>,
+    inputs: Vec<String>,
+    output: String,
+    image_tokens: usize,
+}
+
+/// The resident encoder cache: name, bytes per row, rows.
+struct EncCache {
+    name: String,
+    row_bytes: usize,
+    rows: usize,
 }
 
 struct SendPtr(*const LoadedNeff);
@@ -428,6 +479,10 @@ pub struct NrtExecutor {
     state_slots: usize,
     /// Zeros for `reset_state` (the largest per-slot row).
     zeros: Vec<u8>,
+    /// Images: the rotary tables the step's rotary rows are gathered from, the encoder cache, the encoder.
+    rope: Option<RopeTables>,
+    enc_cache: Option<EncCache>,
+    vision: Option<Vision>,
     _resident: Vec<HashMap<String, DevTensor>>,
 }
 
@@ -595,6 +650,30 @@ impl NrtExecutor {
             (Some(_), false) => eprintln!("usmith-serve: manifest has `ple` but no program reads {PLE_ROWS}"),
             _ => {}
         }
+        let reads_mm = programs
+            .iter()
+            .any(|p| MM_INPUTS.iter().any(|n| p.inputs[0].contains_key(*n)));
+        let (rope, enc_cache) = match &m.mm {
+            Some(mm) => {
+                let (rope, ec) = load_mm(mm, &m.resident, root)?;
+                (Some(rope), Some(ec))
+            }
+            None if reads_mm => bail!("a program reads the image inputs ({MM_INPUTS:?}) but the manifest has no `mm`"),
+            None => (None, None),
+        };
+        let vision = match (&m.vision, &enc_cache) {
+            (Some(sec), Some(ec)) => Some(load_vision(sec, root, m.tp, start_core, ec)?),
+            (Some(_), None) => bail!("the manifest has a `vision` encoder but no `mm` section"),
+            (None, Some(_)) => {
+                eprintln!("usmith-serve: manifest has `mm` but no `vision` encoder: image requests are rejected");
+                None
+            }
+            (None, None) => None,
+        };
+        let mm = m.mm.map(|mut s| {
+            s.encoder_patches = m.vision.as_ref().map(|v| vec![v.patches]).unwrap_or_default();
+            s
+        });
         let ple = m.ple.map(|mut s| {
             s.model_path = root.join(&s.model_path);
             s
@@ -630,6 +709,7 @@ impl NrtExecutor {
             mixed_prior,
             state_slots,
             ple,
+            mm,
         };
         Ok((
             NrtExecutor {
@@ -641,6 +721,9 @@ impl NrtExecutor {
                 seq_state,
                 state_slots: state_slots.unwrap_or(0),
                 zeros,
+                rope,
+                enc_cache,
+                vision,
                 _resident: resident,
             },
             info,
@@ -663,6 +746,35 @@ impl Executor for NrtExecutor {
                     res[name].write(&self.zeros[..*row], slot as usize * row)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn encode(&mut self, image: &EncoderInputs, cache_row: usize) -> Result<()> {
+        let v = self
+            .vision
+            .as_ref()
+            .context("no vision encoder loaded (manifest `vision`)")?;
+        let ec = self.enc_cache.as_ref().context("no encoder cache (manifest `mm`)")?;
+        if cache_row + v.image_tokens > ec.rows {
+            bail!(
+                "encoder-cache rows {cache_row}..{} out of {}",
+                cache_row + v.image_tokens,
+                ec.rows
+            );
+        }
+        for ln in &v.ranks {
+            for name in &v.inputs {
+                let t = &ln.owned[name];
+                t.write(&mm_io::encoder_input(image, name, t.size())?, 0)?;
+            }
+        }
+        self.exec_ranks(&v.ranks).context("vision encoder")?;
+        let out = &v.ranks[0].owned[&v.output];
+        let mut rows = vec![0u8; out.size()];
+        out.read(&mut rows, 0)?;
+        for res in &self._resident {
+            res[&ec.name].write(&rows, cache_row * ec.row_bytes)?;
         }
         Ok(())
     }
@@ -691,6 +803,16 @@ impl Executor for NrtExecutor {
         };
         let p = &self.programs[i];
         let bytes = staged::step_input_bytes(&inputs.named(phase), bucket, p.paged_kv.as_ref())?;
+        let mm_bytes = if MM_INPUTS.iter().any(|n| p.inputs[0].contains_key(*n)) {
+            let what = || format!("{}:{bucket} reads the image inputs", phase.as_str());
+            let rope_pos = inputs
+                .rope_pos
+                .with_context(|| format!("{}, the step has no rope_pos", what()))?;
+            let t = self.rope.as_ref().with_context(what)?;
+            mm_io::step_bytes(phase, bucket, rope_pos, inputs.image_slots, t).with_context(what)?
+        } else {
+            Vec::new()
+        };
         for ins in &p.inputs {
             for (name, b) in &bytes {
                 let key = staged::input_key(name, |n| ins.contains_key(n));
@@ -699,6 +821,19 @@ impl Executor for NrtExecutor {
                         bail!("step input {key}: {} bytes, NEFF expects {}", b.len(), t.size());
                     }
                     t.write(b, 0)?;
+                }
+            }
+            for (name, b) in &mm_bytes {
+                if let Some(t) = ins.get(*name) {
+                    if t.size() != b.len() {
+                        bail!("step input {name}: {} bytes, NEFF expects {}", b.len(), t.size());
+                    }
+                    t.write(b, 0)?;
+                }
+            }
+            for n in MM_INPUTS {
+                if ins.contains_key(n) && !mm_bytes.iter().any(|(k, _)| *k == n) {
+                    bail!("{}:{bucket} reads {n}, the step has none", phase.as_str());
                 }
             }
             if let Some(t) = ins.get(PLE_ROWS) {
@@ -714,48 +849,8 @@ impl Executor for NrtExecutor {
             }
         }
         for (ci, ranks) in p.calls.iter().enumerate() {
-            if self.nrta {
-                schedule_and_wait(ranks).with_context(|| format!("{}:{bucket} call {ci}", phase.as_str()))?;
-                continue;
-            }
-            if ranks.len() == 1 {
-                ranks[0]
-                    .execute()
-                    .with_context(|| format!("{}:{bucket} call {ci}", phase.as_str()))?;
-                continue;
-            }
-            let ptrs: Vec<SendPtr> = ranks.iter().map(|r| SendPtr(r as *const LoadedNeff)).collect();
-            let results: Vec<Result<()>> = if let Some(pool) = &self.pool {
-                // run() returns only after every job finished, so the pointers outlive their use
-                let jobs: Vec<Job> = ptrs
-                    .into_iter()
-                    .map(|p| {
-                        Box::new(move || {
-                            let p = p;
-                            unsafe { &*p.0 }.execute()
-                        }) as Job
-                    })
-                    .collect();
-                pool.run(jobs)
-            } else {
-                std::thread::scope(|s| {
-                    let hs: Vec<_> = ptrs
-                        .into_iter()
-                        .map(|p| {
-                            s.spawn(move || {
-                                let p = p;
-                                unsafe { &*p.0 }.execute()
-                            })
-                        })
-                        .collect();
-                    hs.into_iter()
-                        .map(|h| h.join().unwrap_or_else(|_| bail!("rank thread panicked")))
-                        .collect()
-                })
-            };
-            for (r, res) in results.into_iter().enumerate() {
-                res.with_context(|| format!("{}:{bucket} call {ci}, rank {r}", phase.as_str()))?;
-            }
+            self.exec_ranks(ranks)
+                .with_context(|| format!("{}:{bucket} call {ci}", phase.as_str()))?;
         }
         // Decode writes one token per row; a prefill NEFF may write only the last row's token (the engine
         // uses out[0] for prefill), so read what the tensor holds, up to one token per row.
@@ -766,6 +861,184 @@ impl Executor for NrtExecutor {
         out.read(buf, 0)?;
         Ok(v)
     }
+}
+
+impl NrtExecutor {
+    /// Run one NEFF on every rank (rank threads, nrta, or inline for one rank); errors carry the rank.
+    fn exec_ranks(&self, ranks: &[LoadedNeff]) -> Result<()> {
+        if self.nrta {
+            return schedule_and_wait(ranks);
+        }
+        if ranks.len() == 1 {
+            return ranks[0].execute();
+        }
+        let ptrs: Vec<SendPtr> = ranks.iter().map(|r| SendPtr(r as *const LoadedNeff)).collect();
+        let results: Vec<Result<()>> = if let Some(pool) = &self.pool {
+            // run() returns only after every job finished, so the pointers outlive their use
+            let jobs: Vec<Job> = ptrs
+                .into_iter()
+                .map(|p| {
+                    Box::new(move || {
+                        let p = p;
+                        unsafe { &*p.0 }.execute()
+                    }) as Job
+                })
+                .collect();
+            pool.run(jobs)
+        } else {
+            std::thread::scope(|s| {
+                let hs: Vec<_> = ptrs
+                    .into_iter()
+                    .map(|p| {
+                        s.spawn(move || {
+                            let p = p;
+                            unsafe { &*p.0 }.execute()
+                        })
+                    })
+                    .collect();
+                hs.into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| bail!("rank thread panicked")))
+                    .collect()
+            })
+        };
+        for (r, res) in results.into_iter().enumerate() {
+            res.with_context(|| format!("rank {r}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// Rank 0's rotary tables (`mm.rope_tables`, fp32 `[max_pos, n_freq]` weights) and the encoder cache.
+fn load_mm(mm: &MmSpec, resident: &[ResidentSpec], root: &Path) -> Result<(RopeTables, EncCache)> {
+    let find = |n: &str| {
+        resident
+            .iter()
+            .find(|s| s.name == n)
+            .with_context(|| format!("manifest `mm` names resident {n:?}, which the manifest does not have"))
+    };
+    if mm.rope_tables.len() != 2 {
+        bail!(
+            "mm.rope_tables must name the cos and sin tables, got {:?}",
+            mm.rope_tables
+        );
+    }
+    let mut tabs = Vec::with_capacity(2);
+    let mut n_freq = 0;
+    for n in &mm.rope_tables {
+        let spec = find(n)?;
+        let f = spec.files.first().with_context(|| format!("{n}: no files"))?;
+        let bytes = std::fs::read(root.join(f)).with_context(|| format!("reading {f}"))?;
+        n_freq = match spec.shape[..] {
+            [_, nf] => nf,
+            _ => bail!("{n}: shape {:?}, expected [max_pos, n_freq]", spec.shape),
+        };
+        tabs.push(mm_io::f32_values(&bytes).with_context(|| f.to_string())?);
+    }
+    let sin = tabs.pop().unwrap();
+    let cos = tabs.pop().unwrap();
+    let rope = RopeTables::new(cos, sin, n_freq, &mm.mrope_section)?;
+    let ec = find(&mm.enc_cache)?;
+    let (rows, hidden) = match ec.shape[..] {
+        [r, h] => (r, h),
+        _ => bail!("{}: shape {:?}, expected [rows, hidden]", ec.name, ec.shape),
+    };
+    if rows != mm.enc_cache_rows || ec.bytes != rows * hidden * 2 {
+        bail!(
+            "{}: shape {:?} ({} bytes) does not match mm.enc_cache_rows {} of bf16 rows",
+            ec.name,
+            ec.shape,
+            ec.bytes,
+            mm.enc_cache_rows
+        );
+    }
+    Ok((
+        rope,
+        EncCache {
+            name: ec.name.clone(),
+            row_bytes: hidden * 2,
+            rows,
+        },
+    ))
+}
+
+/// The vision encoder NEFF on every rank, bound to its own weights; inputs and output get owned buffers.
+fn load_vision(sec: &VisionSection, root: &Path, tp: usize, start_core: i32, ec: &EncCache) -> Result<Vision> {
+    if sec.tp != tp {
+        bail!("vision encoder tp {} differs from manifest tp {tp}", sec.tp);
+    }
+    let path = root.join(&sec.neff);
+    let neff = std::fs::read(&path).with_context(|| format!("reading vision NEFF {}", path.display()))?;
+    let inputs: Vec<String> = sec.inputs.iter().map(|i| i.name.clone()).collect();
+    let mut residents = Vec::with_capacity(tp);
+    let mut ranks = Vec::with_capacity(tp);
+    let mut output = String::new();
+    for r in 0..tp {
+        let vnc = start_core + r as i32;
+        let mut ts = HashMap::new();
+        for spec in &sec.resident {
+            if spec.kind != "weight" {
+                bail!("vision resident {}: kind {:?}, expected weight", spec.name, spec.kind);
+            }
+            let f = spec
+                .files
+                .get(r)
+                .with_context(|| format!("vision {}: no file for rank {r}", spec.name))?;
+            let bytes = std::fs::read(root.join(f)).with_context(|| format!("reading {f}"))?;
+            if bytes.len() != spec.bytes {
+                bail!("{f}: {} bytes, manifest says {}", bytes.len(), spec.bytes);
+            }
+            let t = DevTensor::alloc(vnc, spec.bytes, &spec.name)?;
+            t.write(&bytes, 0)?;
+            ts.insert(spec.name.clone(), t);
+        }
+        let ln = LoadedNeff::load(&neff, vnc, r, tp, &ts).with_context(|| format!("vision NEFF, rank {r}"))?;
+        for t in ln.tensors.iter().filter(|t| t.is_input && !ts.contains_key(&t.name)) {
+            if !inputs.contains(&t.name) {
+                bail!(
+                    "vision NEFF input {} is neither a vision weight nor an encoder input {inputs:?}",
+                    t.name
+                );
+            }
+        }
+        for n in &inputs {
+            if !ln.owned.contains_key(n) {
+                bail!("vision NEFF has no input {n}");
+            }
+        }
+        // the output by its program name, else the NEFF's only output (NKI names it output_0)
+        let outs: Vec<&TensorInfo> = ln.tensors.iter().filter(|t| !t.is_input).collect();
+        let out = match outs.iter().find(|t| t.name == sec.output.name) {
+            Some(t) => *t,
+            None if outs.len() == 1 => outs[0],
+            None => bail!(
+                "vision NEFF: no output {} among {:?}",
+                sec.output.name,
+                outs.iter().map(|t| &t.name).collect::<Vec<_>>()
+            ),
+        };
+        if out.size != sec.image_tokens * ec.row_bytes {
+            bail!(
+                "vision NEFF output {}: {} bytes, expected {} rows of {} bytes (enc_cache rows)",
+                out.name,
+                out.size,
+                sec.image_tokens,
+                ec.row_bytes
+            );
+        }
+        output = out.name.clone();
+        ranks.push(ln);
+        residents.push(ts);
+    }
+    if sec.image_tokens > ec.rows {
+        bail!("an image has {} rows, the encoder cache {}", sec.image_tokens, ec.rows);
+    }
+    Ok(Vision {
+        ranks,
+        _resident: residents,
+        inputs,
+        output,
+        image_tokens: sec.image_tokens,
+    })
 }
 
 /// Queue one call on every rank, then spin until all complete; each rank's completion status is checked.
@@ -817,6 +1090,7 @@ impl Drop for NrtExecutor {
     fn drop(&mut self) {
         self.pool = None; // join the rank threads before unloading
         self.programs.clear();
+        self.vision = None;
         self._resident.clear();
         close();
     }

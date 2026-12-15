@@ -1,5 +1,6 @@
 //! Step executors: run one bucket's step program and return its next tokens.
 
+pub mod mm_io;
 #[cfg(feature = "neuron")]
 pub mod nrt;
 pub mod pool;

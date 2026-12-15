@@ -78,13 +78,16 @@ pub fn image_hash(bytes: &[u8]) -> u64 {
 }
 
 /// Decode, preprocess and lay out one image for the encoder. Fails if no loaded encoder program takes
-/// the image's patch count (`MmSpec::encoder_patches`).
+/// the image's patch count (`MmSpec::encoder_patches`; empty: no encoder loaded).
 pub fn prepare_image(bytes: &[u8], spec: &MmSpec) -> Result<EncoderInputs> {
     let cfg = spec.vision_cfg();
     let img = vision::decode_image(bytes)?;
     let p = vision::preprocess(&img, &cfg)?;
     let n = p.n();
-    if !spec.encoder_patches.is_empty() && !spec.encoder_patches.contains(&n) {
+    if spec.encoder_patches.is_empty() {
+        bail!("this server has no vision encoder loaded (manifest `vision` section)");
+    }
+    if !spec.encoder_patches.contains(&n) {
         bail!(
             "image {}x{} resizes to a {}x{} patch grid ({n} patches); the loaded encoder takes {:?} patches \
              (448x448 is 784)",
