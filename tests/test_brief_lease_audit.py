@@ -116,3 +116,49 @@ def test_stop_rule_after_three_unkept(tmp_path):
     tactics.add(tmp_path, direction="e", category="kernel", outcome="kept", before=2.0, after=1.0,
                 correctness_only="test entry")
     assert tactics.stop_message(tmp_path) is None
+
+
+def _bench_json(path: Path, completed: int, total: int) -> None:
+    import json
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"completed": completed, "total_output_tokens": total, "output_throughput": 1.0}))
+
+
+def test_audit_bench_tokens_use_name_osl_then_campaign_osl(tmp_path):
+    import shutil
+    camp = tmp_path / "c"
+    camp.mkdir()
+    shutil.copy(CAMP / "campaign.yaml", camp / "campaign.yaml")
+    osl = load(CAMP).cfg["benchmark"]["osl"]
+    _bench_json(camp / "bench" / "ok.json", 8, 8 * osl)
+    _bench_json(camp / "bench" / "x" / "run_osl64.json", 4, 256)
+    assert audit.check_bench_tokens(camp) == []
+    _bench_json(camp / "bench" / "short.json", 8, 8 * osl - 6)
+    _bench_json(camp / "bench" / "x" / "short_osl64.json", 4, 250)
+    errs = audit.check_bench_tokens(camp)
+    assert len(errs) == 2
+    assert any("short.json" in e and f"= {8 * osl}" in e for e in errs)
+    assert any("short_osl64.json" in e and "= 256" in e for e in errs)
+
+
+def test_audit_bench_tokens_ignore_non_bench_json(tmp_path):
+    import json
+    camp = tmp_path / "c"
+    (camp / "bench").mkdir(parents=True)
+    (camp / "bench" / "other.json").write_text(json.dumps({"rows": [1, 2]}))
+    (camp / "bench" / "list.json").write_text("[1, 2]")
+    assert audit.check_bench_tokens(camp) == []
+
+
+def test_audit_bench_tokens_exemptions_are_frozen():
+    # Only the pre-#22 8B files may be exempt. New results must count exactly: rerun, do not exempt.
+    assert len(audit.TOKEN_COUNT_EXEMPT) == 8
+    assert all(k.startswith("qwen3-8b-latency/bench/vllmbench/") for k in audit.TOKEN_COUNT_EXEMPT)
+    assert all(v == "pre-#22 undercount" for v in audit.TOKEN_COUNT_EXEMPT.values())
+    for k in audit.TOKEN_COUNT_EXEMPT:
+        assert (ROOT / "campaigns" / k).exists(), k
+
+
+@pytest.mark.parametrize("camp", sorted(p.name for p in (ROOT / "campaigns").iterdir() if (p / "bench").is_dir()))
+def test_committed_bench_token_counts_are_exact(camp):
+    assert audit.check_bench_tokens(ROOT / "campaigns" / camp) == []

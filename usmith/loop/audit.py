@@ -11,12 +11,17 @@ Reports:
 * STATUS.md length: must stay a concise snapshot (<= ``--max-status-lines``, default 100).
 * Unmerged work: commits on other local branches and dirty worktrees that HEAD does not
   contain (fails); unmerged remote origin/* branches (warning).
+* Bench token accounting: every committed vllm bench JSON under ``bench/`` reports
+  ``total_output_tokens == completed * OSL`` (runs use ``--ignore-eos``). OSL comes from
+  ``osl<N>`` in the file name, else ``benchmark.osl`` in campaign.yaml. Issue #22: the
+  client re-tokenizes streamed text when the server sends no usage, and undercounts.
 * Stop rule & project-init references (warnings).
 Exit code 1 when any check fails.
 """
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import subprocess
 from pathlib import Path
@@ -136,6 +141,51 @@ def check_floors(paths: list, floors: dict) -> list[str]:
     return errs
 
 
+_OSL_IN_NAME = re.compile(r"osl(\d+)")
+
+# Files measured before the issue #22 fix. They are kept as TACTICS evidence for relative
+# comparisons and are not published results. Do not add new entries: rerun the bench instead.
+TOKEN_COUNT_EXEMPT = {
+    f"qwen3-8b-latency/bench/vllmbench/tp8_{k}_vllmbench_c{c}_osl256_r{r}.json": "pre-#22 undercount"
+    for k in ("dc", "pv") for c in (1, 8) for r in (1, 2)
+}
+
+
+def check_bench_tokens(campaign: str | Path) -> list[str]:
+    """Every vllm bench result JSON under ``<campaign>/bench`` must count exactly completed * OSL tokens."""
+    camp = Path(campaign)
+    bench = camp / "bench"
+    if not bench.is_dir():
+        return []
+    osl_cfg = None
+    try:
+        osl_cfg = CampaignConfig.from_yaml(camp / "campaign.yaml").benchmark.osl
+    except (OSError, ValueError, TypeError):
+        pass
+    errs = []
+    for f in sorted(bench.rglob("*.json")):
+        try:
+            d = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(d, dict) or "total_output_tokens" not in d or "completed" not in d:
+            continue
+        rel = f"{camp.name}/{f.relative_to(camp).as_posix()}"
+        if rel in TOKEN_COUNT_EXEMPT:
+            continue
+        m = _OSL_IN_NAME.search(f.name)
+        osl = int(m.group(1)) if m else osl_cfg
+        if not osl:
+            errs.append(f"{f}: no OSL (name has no osl<N> and campaign.yaml has no benchmark.osl)")
+            continue
+        want = int(d["completed"]) * int(osl)
+        got = int(d["total_output_tokens"])
+        if got != want:
+            errs.append(f"{f}: total_output_tokens {got} != completed {d['completed']} x osl {osl} = {want} "
+                        "(server usage missing or wrong, or run without --ignore-eos)")
+    return errs
+
+
 def unmerged(repo=".") -> list[str]:
     def git(*a):
         return subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, check=False).stdout
@@ -207,6 +257,7 @@ def main(argv=None):
     if floors:
         errs += check_floors(docs, floors)
     errs += check_tactics(a.campaign) + check_status_length(a.campaign, a.max_status_lines)
+    errs += check_bench_tokens(a.campaign)
     pending = unmerged(a.repo)
     for k, v in floors.items():
         disp = f"{v:.2f} ms" if v >= 0.1 else f"{v * 1e3:.2f} us"
