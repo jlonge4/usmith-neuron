@@ -26,8 +26,8 @@ step (4-5% of the step).
 
 Earlier runs on the same harness: 76.1 tok/s at c=1 and 3.40 at c=8 (`r1`), then 104.3 and 31.2 (`r2`).
 
-These runs predate the stacked decode build. With it (`vllm bench serve`, next section): 102 / 180 / 341
-output tok/s at c=1 / 4 / 8, TPOT p50 8.4 / 20.6 / 22.0 ms.
+These runs predate the stacked decode build. With it (`vllm bench serve`, next section): 105 / 193 / 363
+output tok/s at c=1 / 4 / 8, TPOT p50 8.2 / 19.2 / 20.6 ms.
 
 Comparison with upstream vllm-neuron on the same box: next section.
 
@@ -44,18 +44,18 @@ trn2.3xlarge, one at a time. Client: `vllm bench serve`, random prompts, ISL 102
 
 | ms unless noted | c=1 usmith | c=1 vllm-neuron | c=4 usmith | c=4 vllm-neuron | c=8 usmith | c=8 vllm-neuron |
 |---|---|---|---|---|---|---|
-| TTFT p50 | 184 | 252 | 388 | 613 | 390 | 1092 |
-| TTFT p90 | 184 | 253 | 391 | 972 | 393 | 1919 |
-| TPOT p50 | 8.4 | 61.8 | 20.6 | 75.6 | 22.0 | 95.1 |
-| TPOT p90 | 16.6 | 62.5 | 21.3 | 76.6 | 23.2 | 97.0 |
-| ITL p50 | 8.3 | 61.8 | 19.8 | 74.8 | 19.9 | 93.6 |
-| ITL p90 | 8.4 | 63.3 | 20.0 | 76.6 | 20.0 | 95.5 |
-| E2E p50 | 4467 | 31841 | 10891 | 39351 | 11596 | 49658 |
-| E2E p90 | 4478 | 32176 | 10928 | 39545 | 11631 | 50304 |
-| output tok/s | 102 | 16.1 | 180 | 52.2 | 341 | 82.4 |
+| TTFT p50 | 182 | 252 | 387 | 613 | 390 | 1092 |
+| TTFT p90 | 184 | 253 | 390 | 972 | 392 | 1919 |
+| TPOT p50 | 8.2 | 61.8 | 19.2 | 75.6 | 20.6 | 95.1 |
+| TPOT p90 | 16.1 | 62.5 | 19.9 | 76.6 | 21.7 | 97.0 |
+| ITL p50 | 8.1 | 61.8 | 18.4 | 74.8 | 18.4 | 93.6 |
+| ITL p90 | 8.1 | 63.3 | 18.5 | 76.6 | 18.6 | 95.5 |
+| E2E p50 | 4335 | 31841 | 10149 | 39351 | 10889 | 49658 |
+| E2E p90 | 4339 | 32176 | 10191 | 39545 | 10903 | 50304 |
+| output tok/s | 105 | 16.1 | 193 | 52.2 | 363 | 82.4 |
 
 usmith numbers are from the stacked decode build (one `attention_tkg` call for all rows, `gdn_tkg` over all
-heads at once; TACTICS T033, T034). Before it: TPOT p50 9.5 / 29.8 / 31.0 ms and 92 / 124 / 243 tok/s at
+heads at once, DeltaNet state loaded from its slot straight into SBUF; TACTICS T033, T034, T036). Before it: TPOT p50 9.5 / 29.8 / 31.0 ms and 92 / 124 / 243 tok/s at
 c=1 / 4 / 8. Our c=1 TPOT p90 comes from the first request after a server restart (8 samples). With
 `usmith bench` (120 s runs, same lengths) vllm-neuron gives 16.6 / 13.4 / 10.6 tok/s per user p50 at
 c=1 / 4 / 8 and TTFT p50 0.24 / 0.95 / 1.43 s (`vllm_compare/bench_vllm_tp4_c*.jsonl`). Our server sends
@@ -66,8 +66,8 @@ the first 80 characters, 3 differ at near-tie tokens (word order, one word late 
 
 | program | 2026-12-14 morning | before stacked decode | now | entitlement floor |
 |---|---|---|---|---|
-| decode:1 | 13.3 ms | 9.39 ms | 8.27 ms | 3.25 ms |
-| decode:8 | 57.9 ms | 28.8 ms | 19.8 ms | 9.40 ms |
+| decode:1 | 13.3 ms | 9.39 ms | 8.14 ms | 3.25 ms |
+| decode:8 | 57.9 ms | 28.8 ms | 18.3 ms | 9.40 ms |
 | prefill:1024 | 237 ms | 154 ms | 154 ms | 29.3 ms |
 | mixed:8 (1024-token chunk + 8 rows) | 286-370 ms | 175 ms | 173 ms | 38.7 ms |
 
@@ -77,7 +77,7 @@ static expert blocks at about 25% fill. Details: `campaigns/qwen3.6-35b-a3b/STAT
 
 ## Known issues
 
-* c=4 runs the 8-row decode NEFF (19.8 ms), so per-user speed at c=4 is close to c=8. A 4-row
+* c=4 runs the 8-row decode NEFF (18.3 ms), so per-user speed at c=4 is close to c=8. A 4-row
   bucket would help.
 * mixed:8 decode rows still use the per-row attention path.
 * No accuracy gate against the HF model yet (only the coherence check above and kernel-level
