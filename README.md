@@ -28,22 +28,23 @@ Each engine keeps its own results, raw bench links and known issues in its READM
 ## How the agents work
 
 ```mermaid
-flowchart LR
-    H([Human: goal, methodology, reviews]) --> C
-    subgraph C [CPU agent: Lightsail, no Trainium]
-        direction TB
-        C1[Golden reference from HF] --> C2[Write NKI kernel]
-        C2 --> C3[Simulate vs golden<br/>compile with neuronx-cc<br/>usmith lint]
-        C3 --> C4[Predict time vs<br/>entitlement floor]
+flowchart TD
+    subgraph SETUP ["Start of a campaign"]
+        direction LR
+        G["Goal, set by a human"] --> R["Read reference engines"] --> E["Best possible step time"]
     end
-    C -- push branch --> D
-    subgraph D [Device agent: trn2.3xlarge]
-        direction TB
-        D1[Device tests vs golden] --> D2[Measure vs prediction]
-        D2 --> D3[Serve end to end<br/>bench vs vllm-neuron]
+    subgraph CPU ["CPU machine"]
+        direction LR
+        K["Change one kernel"] --> S["Simulate vs HF golden"] --> P["Predict step time"]
     end
-    D -- TACTICS, STATUS, gaps --> H
-    D -. next directions .-> C
+    subgraph DEV ["trn2.3xlarge"]
+        direction LR
+        M["Measure and profile"] --> T["Log result in TACTICS"]
+    end
+    SETUP --> CPU --> DEV
+    DEV -- "gap left: next change" --> CPU
+    DEV -- "goal met" --> B["Serve and benchmark"]
+    DEV -. "new check or tool" .-> HN["Harness improves:<br/>the next model starts with it"]
 ```
 
 Every change is logged in the campaign's `TACTICS.md` with its prediction, floor and outcome (kept,
@@ -59,6 +60,20 @@ trn2.3xlarge.
 |---|---|---|---|
 | Qwen3-8B | none (started on device) | ~13.7 h | 2026-12-09 to 2026-12-12 |
 | Qwen3.6-35B-A3B | ~5.4 h | ~6.8 h | 2026-12-12 to 2026-12-14 |
+
+## The harness improves with each model
+
+Each campaign turns its slow spots and mistakes into tools, checks or rules in `usmith/` and
+`methodology/`, so the next model starts with them. Qwen3.6-35B-A3B (MoE + Gated DeltaNet, a harder model
+than Qwen3-8B) took about half the device-agent time (6.8 h against 13.7 h). It ran a CPU phase first (simulator and goldens), and
+the device phase reused the 8B tools.
+
+| campaign | added to the harness |
+|---|---|
+| Qwen3-8B | `usmith entitle` on the host you run on; `usmith attribute` and `usmith timeline` to map a device profile to step nodes; `usmith brief`, `lease` (HBM core pairs, ports, host memory) and `audit`; the stop rule after 3 directions in a row not kept; the rule that a process owns both cores of an HBM pair |
+| Qwen3.6-35B-A3B | a 256-step drift check for stateful kernels; a prediction against the floor for every kept change; `usmith lint` (LNC1 HBM pairs, DMA count and row size); Pydantic schemas for campaign files; hooks that block edits to the goal and the method; `usmith orient`; the project-init reference gate; the serving law and scheduler simulator (`usmith law`, `usmith sweep`) |
+| Serving fix (issue #22) | `usmith audit` fails any committed bench JSON whose output token count is not requests x OSL |
+| Qwen4-35B-A3B (in progress) | first campaign to start through the reference gate; the step test now fails on a buffer name created twice in one trace, which the device compiler rejects and the simulator accepts |
 
 ## How a decode step runs on device (Qwen3-8B)
 
