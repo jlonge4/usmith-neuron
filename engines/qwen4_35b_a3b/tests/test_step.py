@@ -8,9 +8,12 @@ from the state and KV the prefill wrote (nonzero DeltaNet, PLE and KV state). Th
 LM-head input x; x @ lm_head is compared with transformers' full-sequence logits at both positions
 (rel L2 <= 2e-2, every rank), and the next token with the golden argmax.
 
-Neuron host only (needs nki, nkilib, torch, transformers with Qwen4-MoE); about 8 simulated ranks at real
+Set USMITH_Q4_DEVICE=1 to run the same check on the NeuronCores (3 runs, bit-identical; lease the cores
+and hold the device lock). Neuron host only (needs nki, nkilib, torch, transformers with Qwen4-MoE); about 8 simulated ranks at real
 shapes, so run one case at a time.
 """
+import copy
+import os
 import warnings
 
 import numpy as np
@@ -118,9 +121,24 @@ def args_for(kernel, named):
     return tuple(named[n] for n in inspect.signature(fn).parameters)
 
 
+DEVICE = os.environ.get("USMITH_Q4_DEVICE") == "1"  # run on the NeuronCores (multi_rank_execute), 3 times
+DEVICE_RUNS = 3
+
+
 def run(kernel, per_rank):
-    return nki.multi_rank_simulate(kernel, world_size=TP,
-                                   per_rank_inputs=[(args_for(kernel, n), {}) for n in per_rank])
+    """Rank outputs. On the device the program runs DEVICE_RUNS times and every run must be bit-identical."""
+    ins = [(args_for(kernel, n), {}) for n in per_rank]
+    if not DEVICE:
+        return nki.multi_rank_simulate(kernel, world_size=TP, per_rank_inputs=ins)
+    # in-place states: every run starts from a copy of the same inputs
+    runs = [nki.multi_rank_execute(kernel, world_size=TP, per_rank_inputs=copy.deepcopy(ins))
+            for _ in range(DEVICE_RUNS)]
+    for k, other in enumerate(runs[1:], 1):
+        for r in range(TP):
+            for j, (a, b) in enumerate(zip(runs[0][r], other[r])):
+                assert np.array_equal(np.asarray(a), np.asarray(b)), f"run {k} rank {r} output {j} differs"
+    print(f"device: {DEVICE_RUNS} runs identical")
+    return runs[0]
 
 
 def state_names(kinds, ple):
