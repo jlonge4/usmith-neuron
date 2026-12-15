@@ -46,7 +46,11 @@ def _vision_program(a, c):
     the campaign's TP cores as ``cores / vision_tp`` replicas (``usmith.models.vision``)."""
     from .models.vision import VisionConfig, build_layout, images_per_replica
     if not a.vision_config:
-        sys.exit("--phase vision needs --vision-config (an HF config.json with vision_config)")
+        progs = c.programs()
+        if ("vision", a.bucket) in progs and a.images == 1 and a.vision_tp in (None, c.layout.tp):
+            return progs[("vision", a.bucket)]  # the engine's own vision program
+        sys.exit("--phase vision needs --vision-config (an HF config.json with vision_config), or an engine "
+                 "that builds ('vision', bucket) for one image at the campaign TP")
     cfg = VisionConfig.from_hf(a.vision_config)
     cores = c.layout.tp
     vt = a.vision_tp or cores

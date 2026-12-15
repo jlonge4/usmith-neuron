@@ -238,3 +238,24 @@ def test_entitle_cli_vision_phase(tmp_path, capsys):
     assert "4 replica(s) x TP1" in capsys.readouterr().out
     with pytest.raises(SystemExit):
         cli.main(["entitle", str(camp), "--phase", "vision", "--bucket", "16"])
+
+
+def test_brief_and_entitle_use_engine_vision_programs(monkeypatch, capsys):
+    from usmith import cli
+    from usmith.campaign import Campaign
+    from usmith.loop import brief
+
+    camp = Path(__file__).resolve().parents[1] / "campaigns" / "qwen3-8b-latency"  # TP4: hardware and cores only
+    cfg = VisionConfig.from_hf(_hf(hidden=64, heads=4, inter=96))
+    real = Campaign.programs
+    monkeypatch.setattr(Campaign, "programs", lambda self, m=None: {
+        **real(self, m), ("vision", 16): build_encoder(cfg, (16,), vision_tp=self.layout.tp)})
+    out = brief.render(camp, direction="d", klass="kernel", nodes=["v0.qkv", "v0.attn"], base="abc", host="h",
+                       cores="2-3", port=1, owns=["f"], phase="vision", hardware="trn2-lnc1")
+    assert "vision bucket 16" in out and "v0.attn [vit_attention]" in out and "ctx {}" in out
+    cli.main(["entitle", str(camp), "--phase", "vision", "--bucket", "16", "--hardware", "trn2-lnc1"])
+    assert "vision.N16.tp4x1" in capsys.readouterr().out
+    monkeypatch.setattr(Campaign, "programs", real)
+    with pytest.raises(ValueError):
+        brief.render(camp, direction="d", klass="kernel", nodes=["v0.qkv"], base="abc", host="h", cores="2-3",
+                     port=1, owns=["f"], phase="vision")
