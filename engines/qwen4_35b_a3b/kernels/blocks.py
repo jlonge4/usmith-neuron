@@ -34,14 +34,23 @@ def tiles(n):
 
 # ------------------------------------------------------------------ collectives
 def ar_rows(src, n, width, dtype, group, name, p0=0):
-    """Sum over ranks of src rows [p0, p0 + n) ([*, width] HBM) -> new private HBM [n, width]."""
+    """Sum over ranks of src rows [p0, p0 + n) ([*, width] HBM) -> new private HBM [n, width].
+
+    The add is elementwise, so when src is exactly [n, width] and n * width is a multiple of 128, the whole
+    message goes as one [128, n * width / 128] all-reduce instead of one per 128-row tile (vision 46f1ad7:
+    1.8 MB bf16 in 50 us vs 7 x 18.5 us tiled). Otherwise (row offset / wider src): 128-row tiles."""
     out = nl.ndarray((n, width), dtype=dtype, buffer=nl.hbm, name=name)
-    for q, (r0, tl) in enumerate(tiles(n)):
-        a = nl.ndarray((tl, width), dtype=dtype, buffer=nl.sbuf, name=f"{name}_a{q}")
-        nisa.dma_copy(dst=a, src=src[p0 + r0:p0 + r0 + tl, 0:width])
-        s = nl.ndarray((tl, width), dtype=dtype, buffer=nl.sbuf, name=f"{name}_s{q}")
+    if p0 == 0 and tuple(src.shape) == (n, width) and (n * width) % P == 0 and n > P:
+        w = n * width // P
+        views = [(src.reshape((P, w)), out.reshape((P, w)), 0, P, w, 0)]
+    else:
+        views = [(src, out, p0 + r0, tl, width, r0) for r0, tl in tiles(n)]
+    for q, (sv, ov, s0, tl, w, r0) in enumerate(views):
+        a = nl.ndarray((tl, w), dtype=dtype, buffer=nl.sbuf, name=f"{name}_a{q}")
+        nisa.dma_copy(dst=a, src=sv[s0:s0 + tl, 0:w])
+        s = nl.ndarray((tl, w), dtype=dtype, buffer=nl.sbuf, name=f"{name}_s{q}")
         ncc.all_reduce(srcs=[a], dsts=[s], replica_group=group, op=nl.add)
-        nisa.dma_copy(dst=out[r0:r0 + tl, 0:width], src=s)
+        nisa.dma_copy(dst=ov[r0:r0 + tl, 0:w], src=s)
     return out
 
 
