@@ -7,6 +7,21 @@ hardware: trn2-lnc1                 # usmith.hw name; the target is trn2.3xlarge
 roofs: roofs.json                   # measured on trn2.3xlarge (copied from qwen3.6-35b-a3b)
 engine: engines.qwen4_35b_a3b.engine
 
+references:                         # inspected during project init before editing engines/ (findings: REFERENCES.md)
+  - engines/qwen3_6_35b_a3b                                      # our DeltaNet/attention/MoE kernels (reused)
+  - usmith/models/qwen36_moe.py
+  - nkilib
+  - vllm-neuron:contrib/models/deepseek_v4                       # 4-stream hyper-connections, compressed sparse attention, 2048 cap
+  - vllm-neuron:contrib/models/qwen3_6_35b_a3b_fp8              # same backbone on vllm-neuron (our baseline)
+  - vllm-neuron:contrib/models/qwen3_5
+  - vllm-neuron:contrib/models/qwen3_next
+  - vllm-neuron:contrib/models/gemma4                            # per-layer embedding path, d256 attention_tkg fork
+  - vllm-neuron:docs/design/multimodal                           # M-RoPE, vision buckets, encoder cache
+  - vllm-neuron:docs/model-recipes/qwen3-vl.md
+  - neuronx-distributed-inference:models/llama4                  # vision encoder + MoE on Neuron
+  - sglang-neuron:docs/model-recipes                             # qwen35 recipes
+  - mimo-v2.6-flash-sglang-neuron                                # image/video/audio + MTP on sglang-neuron
+
 layout:                             # per TP rank
   tp: 8
   page_size: 32
