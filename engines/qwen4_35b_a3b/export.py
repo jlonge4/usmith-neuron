@@ -10,6 +10,13 @@ the layer norms (Qwen4 has none). New per-rank tensors (TACTICS T001: hidden sli
 
 The manifest's ``ple`` points the server at the HF checkpoint (n-gram table + hash config); every step then
 carries ``ple_rows``.
+
+Image prompts (``mm``, campaign qwen4-35b-a3b-vision): a resident ``enc_cache`` [rows, 2048] bf16 (kind
+``enc_cache``, zeroed at load; the server writes each encoded image's rows into it) and a manifest ``mm``
+section the server reads (``rust/usmith-serve/src/config.rs`` ``MmSpec``): token ids, M-RoPE section, cache
+rows, the image processor settings and the rotary tables' names. The step programs are then built with
+``vision=True`` (``build_neffs``). The encoder program itself is the manifest's ``vision`` section
+(``vision_export``).
 """
 from __future__ import annotations
 
@@ -123,7 +130,8 @@ def _dtype(base: str, a, dtype: str) -> str:
 
 def export_qwen4(ck: Checkpoint, cfg: Qwen4Config, out_dir, *, tp: int, layout: dict, decode_buckets,
                  prefill_buckets, mixed=None, state_slots=None, dtype="bf16", kv_dtype="bf16", vocab=None,
-                 eos_id=None, tokenizer=None, model_path=None, layers: int | None = None) -> dict:
+                 eos_id=None, tokenizer=None, model_path=None, layers: int | None = None,
+                 mm: dict | None = None) -> dict:
     """Write the manifest and every rank's tensors. ``layers`` exports only the first N layers (short builds)."""
     out = Path(out_dir)
     for r in range(tp):
@@ -167,12 +175,17 @@ def export_qwen4(ck: Checkpoint, cfg: Qwen4Config, out_dir, *, tp: int, layout: 
     for name, kind, shape, dt in states:
         resident.append({"name": name, "kind": kind, "shape": list(shape), "dtype": dt,
                          "bytes": int(np.prod(shape)) * DTYPE_BYTES[dt], "files": []})
+    if mm is not None:
+        resident.append({"name": "enc_cache", "kind": "enc_cache", "shape": [mm["enc_cache_rows"], cfg.hidden],
+                         "dtype": "bf16", "bytes": mm["enc_cache_rows"] * cfg.hidden * 2, "files": []})
     neffs, progs = programs(decode_buckets, prefill_buckets, mixed, layout["page_size"], max_pos)
     manifest = {"model": "qwen4_moe", "tp": tp, "layout": {"tp": tp, **layout},
                 "decode_buckets": list(decode_buckets), "prefill_buckets": list(prefill_buckets),
                 "vocab": vocab or cfg.vocab, "eos_id": eos_id, "tokenizer": tokenizer,
                 "prefill_back_pad": True, "mixed_chunk": mixed[1] if mixed else None,
                 "state_slots": slots, "neffs": neffs, "programs": progs, "resident": resident}
+    if mm is not None:
+        manifest["mm"] = mm
     if model_path is not None:
         manifest["ple"] = {"model_path": os.path.relpath(Path(model_path).resolve(), out.resolve()),
                            "ple_layer_index": 0}
@@ -185,6 +198,32 @@ def _first_layers(cfg: Qwen4Config, n: int) -> Qwen4Config:
     return replace(cfg, layers=n, layer_types=cfg.layer_types[:n])
 
 
+ENC_CACHE_ROWS = 4096  # 20 images of 196 rows; 16 MB per rank
+
+
+def mm_spec(model_path, cfg: Qwen4Config, enc_cache_rows: int = ENC_CACHE_ROWS) -> dict:
+    """The manifest ``mm`` section from the checkpoint's config.json and preprocessor_config.json."""
+    p = Path(model_path)
+    c = json.loads((p / "config.json").read_text())
+    v = c["vision_config"]
+    pp_path = p / "preprocessor_config.json"
+    pp = json.loads(pp_path.read_text()) if pp_path.exists() else {}
+    size = pp.get("size") or {}
+    return {"image_token_id": c.get("image_token_id", 248056),
+            "vision_start_token_id": c.get("vision_start_token_id", 248053),
+            "vision_end_token_id": c.get("vision_end_token_id", 248054),
+            "mrope_section": list(cfg.mrope_section), "rope_tables": ["cos_table", "sin_table"],
+            "enc_cache": "enc_cache", "enc_cache_rows": enc_cache_rows,
+            "patch_size": pp.get("patch_size", v["patch_size"]),
+            "temporal_patch_size": pp.get("temporal_patch_size", v.get("temporal_patch_size", 2)),
+            "merge_size": pp.get("merge_size", v["spatial_merge_size"]),
+            "min_pixels": size.get("shortest_edge", 65536), "max_pixels": size.get("longest_edge", 16777216),
+            "image_mean": pp.get("image_mean", [0.5] * 3), "image_std": pp.get("image_std", [0.5] * 3),
+            "num_position_embeddings": v["num_position_embeddings"],
+            "head_dim": v["hidden_size"] // v["num_heads"],
+            "rope_theta": float((v.get("rope_parameters") or {}).get("rope_theta", 10000.0))}
+
+
 def export_campaign(campaign, model_path, out_dir, state_slots=None, layers=None) -> dict:
     cfg = Qwen4Config.from_hf(model_path)
     lay = campaign.layout
@@ -193,8 +232,10 @@ def export_campaign(campaign, model_path, out_dir, state_slots=None, layers=None
     eos = cfgj.get("text_config", cfgj).get("eos_token_id")
     tok = Path(model_path) / "tokenizer.json"
     layout = {k: getattr(lay, k) for k in ("page_size", "num_pages", "max_pages_per_seq")}
+    vision = (Path(campaign.path) / "vision_config.json").exists() and "vision_config" in cfgj
     return export_qwen4(Checkpoint.from_dir(model_path), cfg, out_dir, tp=lay.tp, layout=layout,
                         decode_buckets=campaign.decode_buckets(), prefill_buckets=campaign.prefill_buckets(),
                         mixed=(int(mixed["batch"]), int(mixed["chunk"])) if mixed else None,
                         state_slots=state_slots, dtype=lay.dtype, kv_dtype=lay.kv_dtype, eos_id=eos,
-                        tokenizer=str(tok) if tok.exists() else None, model_path=model_path, layers=layers)
+                        tokenizer=str(tok) if tok.exists() else None, model_path=model_path, layers=layers,
+                        mm=mm_spec(model_path, cfg) if vision else None)
