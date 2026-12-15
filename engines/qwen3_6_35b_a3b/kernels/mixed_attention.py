@@ -167,7 +167,7 @@ def _op_name_scope(prefix: str):
                     if isinstance(k.get("name"), str) and k["name"]:
                         k["name"] = prefix + k["name"]
                     return f(*a, **k)
-                g._q36_scoped = True
+                g._q36_scoped = True  # ty: ignore[missing-attribute]
                 return g
             patched.append((mod, n, f))
             setattr(mod, n, wrap(f))
