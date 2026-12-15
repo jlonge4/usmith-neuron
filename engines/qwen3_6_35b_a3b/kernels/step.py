@@ -209,7 +209,6 @@ def gdn_layer(i, h, B, group, state_slots, ln1, w_in, conv_w, dt_bias, a_log, no
     for a real row). The host zeroes a slot before a request's first chunk."""
     t, s = f"L{i}", f"S{i}"  # t: the mixer bodies' names; s: this function's own
     conv_rows, cidx = slot_rows(conv_state, CONV_R, CONV_C, state_slots, B, f"{s}_cg")
-    rec_rows, ridx = slot_rows(rec_state, REC_R, REC_C, state_slots, B, f"{s}_rg")
     xn = rms1p(h, ln1, f"{s}_xn", B)
     p = gemv(xn, w_in, f"{s}_in", B, out_dtype=nl.float32, to_sbuf=True)
     qkv = cols(p, 0, CONV, nl.bfloat16, f"{s}_qkv", B)
@@ -217,11 +216,11 @@ def gdn_layer(i, h, B, group, state_slots, ln1, w_in, conv_w, dt_bias, a_log, no
     b = cols(p, CONV + ZW, CONV + ZW + HV, nl.float32, f"{s}_b", B)
     a = cols(p, CONV + ZW + HV, GDN_N, nl.float32, f"{s}_a", B)
     with private_shared_hbm():
-        y, conv_new, rec_new = gdn_decode_body(qkv, z, b, a, conv_w, dt_bias, a_log, norm_w,
-                                               conv_rows.reshape((B, CONV, 3)),
-                                               rec_rows.reshape((B * HV, DK, DV)), B, HK, HV, DK, DV, t)
+        # rec_state: each row's slot is read into SBUF and written back in place inside the body
+        y, conv_new, _ = gdn_decode_body(qkv, z, b, a, conv_w, dt_bias, a_log, norm_w,
+                                         conv_rows.reshape((B, CONV, 3)), rec_state, B, HK, HV, DK, DV, t,
+                                         state_slots=state_slots)
     slot_store(conv_state, CONV_R, CONV_C, conv_new.reshape((B * CONV_R, CONV_C)), cidx, B)
-    slot_store(rec_state, REC_R, REC_C, rec_new.reshape((B * REC_R, REC_C)), ridx, B)
     o = gemv(y, w_out, f"{s}_out", B, to_sbuf=True)
     return all_reduce_residual(o, h, group, f"{s}_mix", B, True)
 

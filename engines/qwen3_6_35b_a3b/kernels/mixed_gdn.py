@@ -89,13 +89,43 @@ def gdn_decode_mixer(qkv, z, b, a, conv_w, dt_bias, a_log, norm_w, conv_state, r
                            bsz, hk, hv, dk, dv, "d")
 
 
+def _slot_state_dma(rec_state, slot_sb, S_all, bsz, hv, dk, dv, store):
+    """Row b's recurrent state, slot slot_sb[0, b] of ``rec_state`` [S, Hv, Dk, Dv] (fp32 HBM), to or
+    from S_all[:, b * Hv * Dv:(b + 1) * Hv * Dv] in gdn_tkg_heads' layout (partition k, columns h * Dv
+    + v): one dynamic-offset DMA of Dk x Hv rows of Dv per row, in place in the slot tensor."""
+    n = hv * dk * dv
+    total = 1
+    for d in rec_state.shape:
+        total *= d
+    flat = rec_state.reshape((total // n, n))
+    for b in range(bsz):
+        hbm = flat.ap(pattern=[[dv, dk], [dk * dv, hv], [1, dv]], offset=0,
+                      scalar_offset=slot_sb.ap(pattern=[[bsz, 1], [1, 1]], offset=b))
+        sb = S_all[0:dk, b * hv * dv:(b + 1) * hv * dv].reshape_dim(1, (hv, dv))
+        if store:
+            nisa.dma_copy(dst=hbm, src=sb, dge_mode=nisa.dge_mode.hwdge)  # dma-lint: allowed (B x 256 KB)
+        else:
+            nisa.dma_copy(dst=sb, src=hbm, dge_mode=nisa.dge_mode.hwdge)  # dma-lint: allowed (B x 256 KB)
+
+
 def gdn_decode_body(qkv, z, b, a, conv_w, dt_bias, a_log, norm_w, conv_state, rec_state,
-                    bsz: int, hk: int, hv: int, dk: int, dv: int, tag: str):
+                    bsz: int, hk: int, hv: int, dk: int, dv: int, tag: str, state_slots=None):
     """The decode mixer as a traced body; ``tag`` prefixes its buffer names so a step program can
     call it once per layer. Called from a step kernel inside ``private_shared_hbm``, its outputs are
-    private HBM."""
+    private HBM.
+
+    With ``state_slots`` ([B] int32), ``rec_state`` is the whole slot tensor [S, Hv, Dk, Dv]: row b's
+    state is read from slot state_slots[b] straight into SBUF and written back there in place, and
+    the returned rec_state is None. Without it, ``rec_state`` is [B * Hv, Dk, Dv] and a new state is
+    returned."""
     cc = 2 * hk * dk + hv * dv
     rep = hv // hk
+
+    if state_slots is not None:  # start the 2 MB (B = 8) state load first; it needs only the slot ids
+        S_all = nl.ndarray((dk, bsz * hv * dv), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_S")
+        slot_sb = nl.ndarray((1, bsz), dtype=nl.int32, buffer=nl.sbuf, name=f"{tag}_slot")
+        nisa.dma_copy(dst=slot_sb, src=state_slots.reshape((1, bsz)))
+        _slot_state_dma(rec_state, slot_sb, S_all, bsz, hv, dk, dv, store=False)
 
     conv_new = nl.ndarray((bsz, cc, 3), dtype=qkv.dtype, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
     conv_out = _conv_decode_rows(qkv, conv_state, conv_w, bsz, cc, conv_new, tag)
@@ -104,6 +134,13 @@ def gdn_decode_body(qkv, z, b, a, conv_w, dt_bias, a_log, norm_w, conv_state, re
 
     # z [B, Hv*Dv], b/a [B, Hv] already are gdn_tkg's [B*Hv, Dv] / [B*Hv] in HBM: views, no DMAs
     zf, bf, af = z.reshape((bsz * hv, dv)), b.reshape((bsz * hv,)), a.reshape((bsz * hv,))
+
+    if state_slots is not None:
+        from engines.qwen3_6_35b_a3b.kernels.gdn_tkg import gdn_tkg_heads
+        y = nl.ndarray((bsz, hv * dv), dtype=nl.bfloat16, buffer=nl.shared_hbm)  # hbm-lint: allowed (private: called inside private_shared_hbm)
+        gdn_tkg_heads(S_all, q, k, v, bf, af, a_log, dt_bias, zf, norm_w, y.reshape((bsz * hv, dv)))
+        _slot_state_dma(rec_state, slot_sb, S_all, bsz, hv, dk, dv, store=True)
+        return y, conv_new, None
 
     out, rec_new = _gdn_tkg(q, k, v, bf, af, a_log, dt_bias, zf, norm_w,
                            rec_state.reshape((bsz * hv, dk, dv)))

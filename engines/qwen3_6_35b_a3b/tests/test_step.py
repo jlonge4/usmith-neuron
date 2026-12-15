@@ -274,7 +274,17 @@ def report(name, err, tol):
 
 @pytest.mark.parametrize("kinds", [("g",), ("a",), ("g", "a")])
 def test_decode_step_b1(kinds, tmp_path):
-    m = Model(list(kinds), bsz=1, prior=128)
+    check_decode_step(kinds, 1, tmp_path)
+
+
+def test_decode_step_gdn_slots_b4(tmp_path):
+    """Four rows in four distinct slots (not the row index): every row's DeltaNet state is read from
+    and written back to its own slot, and the other slots stay unchanged."""
+    check_decode_step(("g",), 4, tmp_path)
+
+
+def check_decode_step(kinds, bsz, tmp_path):
+    m = Model(list(kinds), bsz=bsz, prior=128)
     outs, (tokens, positions, slots) = run_step(m, tmp_path)
     logits, hs, states, rows = golden(m, tokens, positions, slots)
     r0 = outs[0]
@@ -289,7 +299,10 @@ def test_decode_step_b1(kinds, tmp_path):
                 sid = state_slot_ids(m.bsz)
                 gc = f32(np.asarray(got[0], np.float32)).reshape(STATE_SLOTS, CONV, 3)
                 gr = np.asarray(got[1], np.float32).reshape(STATE_SLOTS, HV, DK, DV)
-                assert np.array_equal(bf(gc[sid]), bf(conv)), f"L{li} r{r} conv"
+                if m.bsz == 1:
+                    assert np.array_equal(bf(gc[sid]), bf(conv)), f"L{li} r{r} conv"
+                else:  # more rows, more in-proj outputs near a bf16 tie (base code too: one bf16 step, r6)
+                    report(f"L{li} r{r} conv", rel_l2(gc[sid], conv), 1e-3)
                 report(f"L{li} r{r} rec", rel_l2(gr[sid], rec), STATE_TOL)
                 c0, r0_ = slot_states(m, r, *L["state"][r])
                 other = [j for j in range(STATE_SLOTS) if j not in set(sid.tolist())]
