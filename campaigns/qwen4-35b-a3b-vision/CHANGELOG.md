@@ -28,3 +28,17 @@ bf16 weights (`vit_golden.py`), with the residual rounded to bf16 between all-re
   are padded to a multiple of 128.
 - NEFF entry `vision_encode` (`kernels/vit_step.py`) traced whole for 2 blocks in the simulator (rank 0, other
   shards zeroed, collectives replaced): matches the reference. Remaining for goal 1: the 27-block compile.
+
+## 2026-12-15 Decisions 2-4, full text (condensed in STATUS)
+
+2. Python deps: the campaign venv stays as it is (it carries the renamed NKI simulator wheel). Goldens and
+   processor checks run in a separate venv with torch 2.15.0, torchvision 0.29.2 and transformers 5.27.1.
+   Tests that need torch skip cleanly without it. The processor reference is the torchvision backend.
+3. Checkpoint configs were fetched (configs only, not committed). The vision_config equals
+   `vision_config.json`. There is no vision rope_theta, so the transformers default 10000 applies.
+   Pixels: min 65536 (256 x 256) and max 16777216. mean = std = 0.5, not the CLIP class defaults.
+   The checkpoint's remote `Qwen4VLProcessor` was read, not run: it only expands each `<|image_pad|>` to
+   grid.prod() // 4 placeholder tokens. Pixels come from the in-library `Qwen2VLImageProcessor`.
+4. Merger MLP: two matmuls with the erf GELU between them (option b). An output-width option in the
+   vendored nkilib MLP would touch about 6 files and 3000 lines (tile info, projection, tensor IO,
+   allocation, validation), so the fallback was used. Details in engine NOTES.md.

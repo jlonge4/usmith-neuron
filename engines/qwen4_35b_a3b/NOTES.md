@@ -56,3 +56,7 @@
   `vit_device` (golden in the torch venv, device with `nrt_run_tp`) checks the NEFF on real weights. Both
   were run on the laptop against a small fake checkpoint with a stand-in for `nrt_run_tp`; neither has seen
   the real checkpoint or a NeuronCore.
+- Profiling: `profile_map.vision_block0` attributes a 1-block NEFF profile to program nodes for
+  `usmith attribute --phase vision` (shared nkilib kernels split by time anchors; untested on a device
+  profile yet). `vit_counts.py` counts NKI instructions and DMA bytes per node in the simulator with the
+  same rules (1 block: 2359 instructions; each block adds 1601, of which attention 644 and the MLP 574).
