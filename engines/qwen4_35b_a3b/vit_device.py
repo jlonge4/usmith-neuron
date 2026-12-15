@@ -96,10 +96,10 @@ def _from_bf16(path) -> np.ndarray:
     return (np.fromfile(path, np.uint16).astype(np.uint32) << 16).view(np.float32)
 
 
-def device(export_dir, gold, work, run_bin):
+def device(export_dir, gold, work, run_bin, neff=None):
     ex, work = Path(export_dir).resolve(), Path(work)
     sec = json.loads((ex / "manifest.json").read_text())["vision"]
-    neff = ex / sec["neff"]
+    neff = Path(neff) if neff else ex / sec["neff"]
     g = np.load(gold)
     ok = True
     for j in range(int(g["images"])):
@@ -154,11 +154,12 @@ def main(argv=None):
     b.add_argument("golden")
     b.add_argument("work_dir")
     b.add_argument("--run", required=True)
+    b.add_argument("--neff", help="NEFF to run (default: the manifest's vision neff)")
     o = ap.parse_args(argv)
     if o.cmd == "golden":
         golden(o.model_dir, o.out, o.images)
     else:
-        raise SystemExit(0 if device(o.export_dir, o.golden, o.work_dir, o.run) else 1)
+        raise SystemExit(0 if device(o.export_dir, o.golden, o.work_dir, o.run, o.neff) else 1)
 
 
 if __name__ == "__main__":
