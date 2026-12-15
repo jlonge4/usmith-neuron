@@ -71,14 +71,26 @@ Gate: rel L2 vs fp32 transformers over 196 rows, median / p90; all 8 ranks ident
 nkilib on PYTHONPATH: 45 passed, 5 skipped. Device: image-embedding gate PASS (above). `usmith gates` for a
 milestone has not been run (no speed claim yet).
 
-## Next directions (encoder; serving side is on branch qwen4-vision-serve)
+## Speedup plan (1 image, 14.22 ms now, floor 3.93 ms; device work waits for the box)
 
-- Profile the 2-block NEFF (`neuron-explorer capture -r 8`) and attribute the 499 us block against 145 us.
-- Cut the fp32 all-reduce cost while keeping the gate: bf16 all-reduce with an fp32 residual only, or
-  all-reduce in bf16 with fp32 accumulation; each candidate is re-gated on all 3 images.
-- Program and NEFF tensor names are fixed for the serving agent: inputs pixels, pos_idx, pos_w, cos, sin,
-  output image_embeds. The passing build takes cos/sin fp32 (`vision_export export --rope-dtype fp32`,
-  the manifest's `vision.inputs` says so); the code default is still bf16 until the coordinator agrees.
+Now = 0.74 ms fixed + 27 x (180 us fp32 all-reduces + 319 us everything else). The all-reduce share is the
+ring model at 78 GB/s for two 3.6 MB fp32 messages; the rest is the measured 499 us block minus that.
+
+| order | gap | now | target | predicted step | basis |
+|---|---|---|---|---|---|
+| 1 | block compute (LN, qkv, RoPE, attention, o-proj, MLP) | 27 x 319 us | 27 x 120 us | 8.9 ms | TE floor 44 us/block; narrow per-rank matmuls (N 432 / 538, 144 rows) run near 1/3 of peak |
+| 2 | fp32 all-reduce: bf16 partials and all-reduce, fp32 residual kept | 27 x 180 us | 27 x 110 us | 7.0 ms | bf16 ring 2 x 50 us plus casts; emulation shows bf16 partials do not move p90 |
+| 3 | fixed part (embed, merger, launch) | 0.74 ms | 0.50 ms | 6.8 ms | one-collective NEFF launch is about 0.42 ms (`methodology/hw/trn2-lnc1.md`) |
+
+- Gap 1 comes first: it is the largest (5.4 ms predicted). Its first step is a profile of the 2-block NEFF
+  (`neuron-explorer capture -r 8`, then `usmith attribute`) to split the 319 us by node before any edit.
+  CPU prep now: a `profile_map` for the vision block and per-kernel simulator instruction counts.
+- Gap 2 is CPU-ready: build bf16 all-reduces with the fp32 residual stream, check it in emulation, then
+  re-gate all 3 images on device. Any variant that fails the gate is dropped.
+- After 1-3 the step is about 6.8 ms, 1.7x the floor; the remainder is mostly all-reduce latency and
+  bytes (2.73 ms of the floor).
+- Interface for the serving agent: inputs pixels, pos_idx, pos_w, cos, sin (cos/sin fp32, the default
+  since 2026-12-15), output image_embeds. Name or dtype changes go through the coordinator first.
 
 ## Questions for the human
 

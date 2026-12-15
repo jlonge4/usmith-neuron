@@ -51,6 +51,7 @@ def test_export_writes_ranks_and_keeps_manifest(tmp_path):
     assert man["model"] == "qwen4_moe" and man["vision"] == sec
     assert sec["image_tokens"] == 4 and sec["output"]["shape"] == [4, 48]
     assert [i["name"] for i in sec["inputs"]] == ["pixels", "pos_idx", "pos_w", "cos", "sin"]
+    assert {i["name"]: i["dtype"] for i in sec["inputs"]}["cos"] == "fp32"  # the default that passes the gate
     for r in sec["resident"]:
         assert len(r["files"]) == TP
         for f in r["files"]:

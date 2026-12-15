@@ -61,10 +61,9 @@ def kernel_weights(cfg: VisionConfig, full: dict, tp: int, r: int, depth: int | 
     return out
 
 
-def io_specs(cfg: VisionConfig, n: int, rope_dtype: str = "bf16"):
-    """NEFF inputs and output. ``rope_dtype`` fp32 is what passes the image-embedding gate on device (image 2
-    p90 4.28e-2 vs bf16 transformers' 4.73e-2; bf16 cos/sin give 5.12e-2). bf16 stays the default until the
-    serving side takes fp32 cos/sin."""
+def io_specs(cfg: VisionConfig, n: int, rope_dtype: str = "fp32"):
+    """NEFF inputs and output. cos / sin are fp32 by default: that passes the image-embedding gate on device
+    (image 2 p90 4.28e-2 vs bf16 transformers' 4.73e-2); bf16 cos/sin give 5.12e-2 and fail."""
     d, m2 = cfg.head_dim, cfg.spatial_merge_size ** 2
     inputs = [{"name": "pixels", "shape": [n, cfg.patch_dim], "dtype": "bf16"},
               {"name": "pos_idx", "shape": [n, 4], "dtype": "int32"},
@@ -98,7 +97,7 @@ def read_visual(model_dir) -> dict:
 
 
 def export_vision(full: dict, cfg: VisionConfig, out_dir, *, tp: int = TP, patches: int = 784,
-                  rope_dtype: str = "bf16") -> dict:
+                  rope_dtype: str = "fp32") -> dict:
     """Write every rank's weights and the manifest's ``vision`` section; returns that section."""
     out = Path(out_dir)
     ranks = [kernel_weights(cfg, full, tp, r) for r in range(tp)]
@@ -165,8 +164,8 @@ def main(argv=None):
     e.add_argument("model_dir")
     e.add_argument("export_dir")
     e.add_argument("--patches", type=int, default=784)
-    e.add_argument("--rope-dtype", choices=("bf16", "fp32"), default="bf16",
-                   help="dtype of the cos / sin NEFF inputs (fp32 passes the device gate; default bf16)")
+    e.add_argument("--rope-dtype", choices=("fp32", "bf16"), default="fp32",
+                   help="dtype of the cos / sin NEFF inputs (default fp32; bf16 fails the device gate)")
     b = sub.add_parser("neff")
     b.add_argument("export_dir")
     b.add_argument("--blocks", type=int)

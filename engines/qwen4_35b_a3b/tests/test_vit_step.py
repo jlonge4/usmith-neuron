@@ -53,7 +53,7 @@ def _rank0_only(cfg, W):
     return W
 
 
-@pytest.mark.parametrize(("fp32_ar", "rope_dtype"), [(True, "fp32"), (True, "bf16"), (False, "bf16")])
+@pytest.mark.parametrize(("fp32_ar", "rope_dtype"), [(True, "fp32"), (True, "bf16"), (False, "fp32")])
 def test_vision_encode_entry_two_blocks(tmp_path, fp32_ar, rope_dtype):
     vc = dict(json.loads((ROOT / "campaigns/qwen4-35b-a3b-vision/vision_config.json").read_text())["vision_config"],
               depth=2)

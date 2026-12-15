@@ -1,7 +1,7 @@
 """Qwen4 vision encoder as one NEFF entry per TP rank (LNC1): ``vision_encode``, generated for a block count
 and a patch count (one image, no per-image bounds).
 
-    pixels [n, 1536] bf16, pos_idx [n, 4] int32, pos_w [n, 4] fp32, cos / sin [n, 72] bf16 or fp32 (host-built, the
+    pixels [n, 1536] bf16, pos_idx [n, 4] int32, pos_w [n, 4] fp32, cos / sin [n, 72] fp32 (bf16 accepted; host-built, the
     program inputs of ``usmith.models.vision.build_encoder``), then the rank's weights (``WEIGHT_NAMES``)
     -> image_embeds [n / 4, 2048] bf16 (the same on every rank)
 
