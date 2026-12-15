@@ -138,7 +138,7 @@ def _TableRows(table):
     return TableRows()
 
 
-def golden(model_dir, text_file, out, n):
+def golden(model_dir, text_file, out, n, fp32=False):
     """transformers' bf16 logits at every position of the first ``n`` tokens of ``text_file`` (one forward)."""
     import warnings
 
@@ -150,6 +150,8 @@ def golden(model_dir, text_file, out, n):
     if len(ids) < n:
         raise SystemExit(f"{text_file}: {len(ids)} tokens < {n}")
     model = mmap_model(model_dir)
+    if fp32:
+        _fp32_layerwise(model)
     with torch.no_grad():
         lg = model(torch.tensor([ids]), use_cache=False).logits[0].float().numpy()
     np.savez(out, prompt=np.array(ids, np.int32), logits=lg)
@@ -239,12 +241,71 @@ def _report(what, pos, dev, ref):
     return e, t1, mx
 
 
+def fp32_rule(dev, bf16, fp32):
+    """The gate's pass rule (logits rows [n, V] at the same positions): against the fp32 golden, the device's
+    median and p90 rel L2 are no worse than bf16 transformers', and its top-1 agreement is no lower.
+    Returns (passed, stats)."""
+    def rel(a, b):
+        return np.linalg.norm(a - b, axis=-1) / np.linalg.norm(b, axis=-1)
+    ed, eb = rel(dev, fp32), rel(bf16, fp32)
+    top = fp32.argmax(-1)
+    td, tb = dev.argmax(-1) == top, bf16.argmax(-1) == top
+    st = {"n": len(fp32), "worse": int((ed > eb).sum()), "rel_dev": ed, "rel_bf16": eb, "top1_dev": float(td.mean()),
+          "top1_bf16": float(tb.mean())}
+    for k, e in (("dev", ed), ("bf16", eb)):
+        st.update({f"{k}_median": float(np.median(e)), f"{k}_p90": float(np.quantile(e, 0.9)),
+                   f"{k}_p99": float(np.quantile(e, 0.99)), f"{k}_max": float(e.max())})
+    passed = (st["dev_median"] <= st["bf16_median"] and st["dev_p90"] <= st["bf16_p90"]
+              and st["top1_dev"] >= st["top1_bf16"])
+    return passed, st
+
+
+def _judge_path(what, pos, dev, bf16, fp32):
+    """Prints the rule's numbers for one path (and the device-vs-bf16 numbers); returns whether it passed."""
+    passed, st = fp32_rule(dev, bf16, fp32)
+    for k, name in (("dev", "device"), ("bf16", "bf16-HF")):
+        print(f"{what}: {name} vs fp32 rel L2 median {st[k + '_median']:.3e} p90 {st[k + '_p90']:.3e} p99 "
+              f"{st[k + '_p99']:.3e} max {st[k + '_max']:.3e}; top-1 agreement {st['top1_' + k]:.4f}")
+    e_db = np.linalg.norm(dev - bf16, axis=-1) / np.linalg.norm(bf16, axis=-1)
+    dt, bt, ft = dev.argmax(-1), bf16.argmax(-1), fp32.argmax(-1)
+    diff = dt != bt
+    print(f"{what}: device vs bf16-HF rel L2 median {np.median(e_db):.3e} p90 {np.quantile(e_db, 0.9):.3e} max "
+          f"{e_db.max():.3e}, top-1 agreement {1 - diff.mean():.4f}; of {int(diff.sum())} top-1 differences fp32 "
+          f"sides with the device at {int((diff & (dt == ft)).sum())}, bf16-HF at {int((diff & (bt == ft)).sum())}, "
+          f"neither at {int((diff & (dt != ft) & (bt != ft)).sum())}; device worse than bf16-HF at "
+          f"{st['worse']}/{st['n']} positions")
+    w = np.argsort(-st["rel_dev"])[:10]
+    print(f"{what}: 10 worst (position device/bf16-HF vs fp32): "
+          + ", ".join(f"{pos[i]} {st['rel_dev'][i]:.3f}/{st['rel_bf16'][i]:.3f}" for i in w))
+    print(f"{what}: {'PASS' if passed else 'FAIL'} (fp32 rule)")
+    return passed
+
+
+def judge(export_dir, gold, fp32_gold, work):
+    """The gate verdict from a ``device`` run's dumps in ``work``: paths A and B against the fp32 golden."""
+    export_dir, work = Path(export_dir).resolve(), Path(work)
+    lm = np.concatenate([_from_bf16(export_dir / f"rank{r}/lm_head.bin").reshape(D, -1) for r in range(TP)], axis=1)
+    b, f = np.load(gold)["logits"], np.load(fp32_gold)["logits"]
+    if np.load(gold)["prompt"].tolist() != np.load(fp32_gold)["prompt"].tolist():
+        raise SystemExit("the bf16 and fp32 goldens are on different tokens")
+    N = len(f)
+    xa = _from_bf16(work / "rows_out/rank0/output_2.bin").reshape(-1, D)[:N]
+    ok = _judge_path("A all-rows prefill", np.arange(N), xa @ lm, b, f)
+    nd = len(list(work.glob("dec*_out")))
+    xb = np.stack([_from_bf16(work / "prefill_out/rank0/output_1.bin").reshape(-1, D)[0]]
+                  + [_from_bf16(work / f"dec{k}_out/rank0/output_1.bin").reshape(-1, D)[0] for k in range(nd)])
+    pb = np.arange(N - nd - 1, N)
+    ok &= _judge_path("B prefill+decode", pb, xb @ lm, b[pb], f[pb])
+    print(f"GATE (fp32 rule): {'PASS' if ok else 'FAIL'}")
+    return ok
+
+
 def _ranks_equal(paths):
     a = [np.fromfile(p, np.uint16) for p in paths]
     return all(np.array_equal(a[0], b) for b in a[1:])
 
 
-def device(export_dir, gold, work, run_bin, n_dec=64):
+def device(export_dir, gold, work, run_bin, n_dec=64, fp32_gold=None):
     """Teacher-forced: (A) the all-rows prefill variant on all N tokens gives every position; (B) the serving
     programs, prefill:C on the first N - n_dec tokens then decode:1 on each remaining token from the dumped
     state, give positions N - n_dec - 1 .. N - 1."""
@@ -310,8 +371,11 @@ def device(export_dir, gold, work, run_bin, n_dec=64):
     print(f"A vs B x rel L2 at the shared positions: max {ab.max():.3e}")
     np.savez(work / "gate_stats.npz", pos_a=np.arange(N), rel_a=ea, top1_a=ta, maxabs_a=ma, pos_b=pb, rel_b=eb,
              top1_b=tb, maxabs_b=mb)
-    print(f"GATE: A {N} positions rel L2 max {ea.max():.3e}, top-1 {ta.mean():.4f}; B {len(pb)} positions rel L2 "
+    print(f"vs bf16 golden: A {N} positions rel L2 max {ea.max():.3e}, top-1 {ta.mean():.4f}; B {len(pb)} positions rel L2 "
           f"max {eb.max():.3e}, top-1 {tb.mean():.4f}")
+    if fp32_gold is not None:
+        return judge(export_dir, gold, fp32_gold, work)
+    return None
 
 
 
@@ -423,12 +487,19 @@ def main(argv=None):
     a.add_argument("text")
     a.add_argument("out")
     a.add_argument("--tokens", type=int, default=512)
+    a.add_argument("--fp32", action="store_true")
     b = sub.add_parser("device")
     b.add_argument("export_dir")
     b.add_argument("golden")
     b.add_argument("work")
     b.add_argument("--run", required=True)
     b.add_argument("--decode", type=int, default=64)
+    b.add_argument("--fp32-golden", help="the fp32 golden: apply the gate's pass rule (fp32_rule)")
+    j = sub.add_parser("judge")
+    j.add_argument("export_dir")
+    j.add_argument("golden")
+    j.add_argument("fp32_golden")
+    j.add_argument("work")
     h = sub.add_parser("handoff")
     h.add_argument("export_dir")
     h.add_argument("golden")
@@ -443,14 +514,18 @@ def main(argv=None):
     q.add_argument("--layers", type=int)
     q.add_argument("--fp32", action="store_true")
     o = ap.parse_args(argv)
+    if o.cmd == "judge":
+        raise SystemExit(0 if judge(o.export_dir, o.golden, o.fp32_golden, o.work) else 1)
     if o.cmd == "golden_short":
         golden_short(o.model_dir, o.golden, o.out, o.layers, o.fp32)
     elif o.cmd == "handoff":
         handoff(o.export_dir, o.golden, o.work, o.run, o.steps, o.neff_tag)
     elif o.cmd == "golden":
-        golden(o.model_dir, o.text, o.out, o.tokens)
+        golden(o.model_dir, o.text, o.out, o.tokens, o.fp32)
     else:
-        device(o.export_dir, o.golden, o.work, o.run, o.decode)
+        ok = device(o.export_dir, o.golden, o.work, o.run, o.decode, o.fp32_golden)
+        if ok is False:
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":
