@@ -228,3 +228,10 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - predicted: 26.0 ms vs floor 9.4 ms (2.77x the floor); basis: profile 2026-12-14 (4-layer ggga, B=8): gdn_tkg busy 413 us for 3 layers, all in the per-head loop (32 heads x 16 dependent small ops, ~4.3 us per head); batched: ~120 instructions per layer, ~25-30 us left (2 x 2 MB state DMA + ~10 us compute) -> ~108 us/layer x 30 DeltaNet layers = -3.2 ms; decode:1 4 heads ~17 -> ~8 us/layer
 - lesson: Measured -2.44 ms (-81 us per DeltaNet layer) vs -3.2 ms predicted: gdn_tkg busy 413 -> 126 us per 3 layers; the rest is now the state update (32 fused ops, 11 us/layer), 32+8 matmuls, and the state's HBM round trips outside the kernel (slot gather -> private HBM -> gdn_tkg load; gdn_tkg store -> rec_out copy -> slot_store). Simulator: decode y 2.65e-3 / rec 6.8e-4 (B=8); rollout 256 steps B=1 and B=8 bounded (rec last 3.8e-3 / 3.7e-3, growth 1.12x / 1.13x); test_step g/ga, mixed layer and mixed step pass
 - evidence: `engines/qwen3_6_35b_a3b/kernels/gdn_tkg.py`, `engines/qwen3_6_35b_a3b/tests/test_validate_gdn.py`
+
+## T035 [serving] serving with stacked decode (T033 attention_tkg + T034 batched gdn_tkg): vllm bench serve 0.32 client, ISL 1024 OSL 512, c=1/4/8 -- **kept**
+- when: 2026-12-15T00:17:28+00:00, commit `242776b`
+- c=8 output tok/s (vllm bench serve): 243.3 -> 340.5 (+40.0%)
+- predicted: 19.8 ms vs floor 9.4 ms (2.11x the floor); basis: c=8 per-token time is the decode:8 NEFF (19.8 ms nrt_time_tp, was 28.8) plus mixed steps for joins; decode:8 floor 9.40 ms
+- lesson: same-session A/B, same client: base TPOT p50 9.5/29.8/31.0 ms -> stacked 8.4/20.6/22.0 at c=1/4/8; tok/s 92/124/243 -> 102/180/341; TTFT unchanged (~184/388/390 ms); 0 failed steps. Device: decode:1 9.39->8.27, decode:8 28.8->19.8, mixed:8 175->173 ms. Greedy coherence vs base: 5/8 identical over 64 tokens, 3 split after 112-273 chars; parallel vs sequential differs on 4/8 (base also differs on 3/8), so batch-dependent bf16 near-ties predate this change
+- evidence: `campaigns/qwen3.6-35b-a3b/bench/vllm_compare/usmith_c8.json`

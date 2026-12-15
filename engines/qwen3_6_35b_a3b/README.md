@@ -26,6 +26,9 @@ step (4-5% of the step).
 
 Earlier runs on the same harness: 76.1 tok/s at c=1 and 3.40 at c=8 (`r1`), then 104.3 and 31.2 (`r2`).
 
+These runs predate the stacked decode build. With it (`vllm bench serve`, next section): 102 / 180 / 341
+output tok/s at c=1 / 4 / 8, TPOT p50 8.4 / 20.6 / 22.0 ms.
+
 Comparison with upstream vllm-neuron on the same box: next section.
 
 ## Against vllm-neuron (same box)
@@ -42,16 +45,18 @@ trn2.3xlarge, one at a time. Client: `vllm bench serve`, random prompts, ISL 102
 | ms unless noted | c=1 usmith | c=1 vllm-neuron | c=4 usmith | c=4 vllm-neuron | c=8 usmith | c=8 vllm-neuron |
 |---|---|---|---|---|---|---|
 | TTFT p50 | 184 | 252 | 388 | 613 | 390 | 1092 |
-| TTFT p90 | 382 | 253 | 393 | 972 | 393 | 1919 |
-| TPOT p50 | 9.5 | 61.8 | 29.7 | 75.6 | 31.0 | 95.1 |
-| TPOT p90 | 18.0 | 62.5 | 32.8 | 76.6 | 32.7 | 97.0 |
-| ITL p50 | 9.4 | 61.8 | 28.9 | 74.8 | 29.0 | 93.6 |
-| ITL p90 | 9.5 | 63.3 | 29.1 | 76.6 | 29.1 | 95.5 |
-| E2E p50 | 4992 | 31841 | 15520 | 39351 | 16184 | 49658 |
-| E2E p90 | 5209 | 32176 | 16082 | 39545 | 16234 | 50304 |
-| output tok/s | 91.1 | 16.1 | 123 | 52.2 | 244 | 82.4 |
+| TTFT p90 | 184 | 253 | 391 | 972 | 393 | 1919 |
+| TPOT p50 | 8.4 | 61.8 | 20.6 | 75.6 | 22.0 | 95.1 |
+| TPOT p90 | 16.6 | 62.5 | 21.3 | 76.6 | 23.2 | 97.0 |
+| ITL p50 | 8.3 | 61.8 | 19.8 | 74.8 | 19.9 | 93.6 |
+| ITL p90 | 8.4 | 63.3 | 20.0 | 76.6 | 20.0 | 95.5 |
+| E2E p50 | 4467 | 31841 | 10891 | 39351 | 11596 | 49658 |
+| E2E p90 | 4478 | 32176 | 10928 | 39545 | 11631 | 50304 |
+| output tok/s | 102 | 16.1 | 180 | 52.2 | 341 | 82.4 |
 
-Our c=1 TTFT p90 and TPOT p90 come from the first request after a server restart (8 samples). With
+usmith numbers are from the stacked decode build (one `attention_tkg` call for all rows, `gdn_tkg` over all
+heads at once; TACTICS T033, T034). Before it: TPOT p50 9.5 / 29.8 / 31.0 ms and 92 / 124 / 243 tok/s at
+c=1 / 4 / 8. Our c=1 TPOT p90 comes from the first request after a server restart (8 samples). With
 `usmith bench` (120 s runs, same lengths) vllm-neuron gives 16.6 / 13.4 / 10.6 tok/s per user p50 at
 c=1 / 4 / 8 and TTFT p50 0.24 / 0.95 / 1.43 s (`vllm_compare/bench_vllm_tp4_c*.jsonl`). Our server sends
 several tokens per SSE chunk at times, which can skew ITL. Greedy outputs on 8 short prompts: 5 identical over
@@ -59,12 +64,12 @@ the first 80 characters, 3 differ at near-tie tokens (word order, one word late 
 
 ## Device time per step (nrt_time_tp median, all 8 ranks)
 
-| program | 2026-12-14 morning | now | entitlement floor |
-|---|---|---|---|
-| decode:1 | 13.3 ms | 9.39 ms | 3.25 ms |
-| decode:8 | 57.9 ms | 28.8 ms | 9.40 ms |
-| prefill:1024 | 237 ms | 154 ms | 29.3 ms |
-| mixed:8 (1024-token chunk + 8 rows) | 286-370 ms | 175 ms | 38.7 ms |
+| program | 2026-12-14 morning | before stacked decode | now | entitlement floor |
+|---|---|---|---|---|
+| decode:1 | 13.3 ms | 9.39 ms | 8.27 ms | 3.25 ms |
+| decode:8 | 57.9 ms | 28.8 ms | 19.8 ms | 9.40 ms |
+| prefill:1024 | 237 ms | 154 ms | 154 ms | 29.3 ms |
+| mixed:8 (1024-token chunk + 8 rows) | 286-370 ms | 175 ms | 173 ms | 38.7 ms |
 
 Floors come from `usmith entitle` (weights and KV bytes at the measured 311 GB/s). Where the gap is:
 decode is chains of small dependent DMAs and per-row loops (latency, not bytes); prefill MoE runs 320
@@ -72,8 +77,9 @@ static expert blocks at about 25% fill. Details: `campaigns/qwen3.6-35b-a3b/STAT
 
 ## Known issues
 
-* c=4 runs the 8-row decode NEFF (28.8 ms), so per-user speed at c=4 is close to c=8. A 4-row
-  bucket, or a cheaper 8-row step, would help.
+* c=4 runs the 8-row decode NEFF (19.8 ms), so per-user speed at c=4 is close to c=8. A 4-row
+  bucket would help.
+* mixed:8 decode rows still use the per-row attention path.
 * No accuracy gate against the HF model yet (only the coherence check above and kernel-level
   simulator tests).
 * Attention-only layer error on device is 1.0e-2 to 1.1e-2 against a 1e-2 bound (open).
