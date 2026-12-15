@@ -69,11 +69,6 @@ def judge_path(what, pos, dev, bf16, fp32, worst=10):
 
 
 # ------------------------------------------------------------------ raw tensors
-def bf16_bytes(a) -> bytes:
-    import ml_dtypes
-    return np.ascontiguousarray(np.asarray(a, np.float32).astype(ml_dtypes.bfloat16)).tobytes()
-
-
 def from_bf16(path) -> np.ndarray:
     """A raw bf16 file as fp32."""
     return (np.fromfile(path, np.uint16).astype(np.uint32) << 16).view(np.float32)
