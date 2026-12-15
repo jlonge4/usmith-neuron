@@ -215,11 +215,44 @@ def _stage(work: Path, name: str, export_dir: Path, man: dict, inputs: dict, sta
     return d
 
 
-def _run(run_bin, neff, d: Path, out: Path):
+def cgroup_memory() -> str:
+    """The container's memory counters (cgroup v2): charged minus inactive file cache, and the cap, in GiB.
+    The pod is killed at the cap; ``free`` does not show it."""
+    try:
+        cg = Path("/sys/fs/cgroup")
+        cur = int((cg / "memory.current").read_text())
+        mx = (cg / "memory.max").read_text().strip()
+        st = dict(ln.split() for ln in (cg / "memory.stat").read_text().splitlines())
+        g = 2 ** 30
+        return (f"cgroup current {cur / g:.1f} GiB, minus inactive_file {(cur - int(st['inactive_file'])) / g:.1f} "
+                f"GiB, active_file {int(st['active_file']) / g:.1f} GiB, max {mx if mx == 'max' else f'{int(mx) / g:.1f}'}")
+    except (OSError, KeyError, ValueError) as e:
+        return f"cgroup memory unavailable ({e})"
+
+
+def drop_cache(*roots):
+    """Drop the page cache of every file under ``roots`` (posix_fadvise DONTNEED): the export's weights
+    that each nrt_run_tp run reads, and the checkpoint once the PLE rows are gathered."""
+    import os
+    for root in roots:
+        root = Path(root)
+        for f in ([root] if root.is_file() else root.rglob("*")):
+            if f.is_file() and not f.is_symlink():
+                fd = os.open(f, os.O_RDONLY)
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                finally:
+                    os.close(fd)
+
+
+def _run(run_bin, neff, d: Path, out: Path, drop=None):
     out.mkdir(parents=True, exist_ok=True)
     p = subprocess.run([str(run_bin), str(neff), str(d), str(out), str(TP), "0"], capture_output=True, text=True, check=False)
     if p.returncode:
         raise SystemExit(f"nrt_run_tp failed:\n{p.stdout[-3000:]}\n{p.stderr[-3000:]}")
+    if drop is not None:
+        drop_cache(drop)
+        print(f"  after run, cache dropped: {cgroup_memory()}", flush=True)
 
 
 def _stats(dev, ref):
@@ -313,10 +346,20 @@ def device(export_dir, gold, work, run_bin, n_dec=64, fp32_gold=None):
     import time
     export_dir, work = Path(export_dir).resolve(), Path(work)
     man = json.loads((export_dir / "manifest.json").read_text())
-    host = Host((export_dir / man["ple"]["model_path"]).resolve())
+    ckpt = (export_dir / man["ple"]["model_path"]).resolve()
     g = np.load(gold)
     prompt, ref = g["prompt"], g["logits"]
     N = len(prompt)
+    # PLE rows of every position (a token's row depends only on it and its previous tokens, so the rows of one
+    # pass over the prompt serve the prefill chunks and the decode steps), then the checkpoint is unmapped and
+    # its page cache dropped: nothing of it is held while nrt_run_tp runs
+    host = Host(ckpt)
+    ple_all = host.rows(prompt)
+    del host
+    import gc
+    gc.collect()
+    drop_cache(ckpt)
+    print(f"PLE rows gathered, checkpoint released: {cgroup_memory()}", flush=True)
     ps = man["layout"]["page_size"]
     P = ps * man["layout"]["max_pages_per_seq"]
     C = max(man["prefill_buckets"][:1] or [1024])
@@ -327,18 +370,17 @@ def device(export_dir, gold, work, run_bin, n_dec=64, fp32_gold=None):
         return ps + np.asarray(p)  # the sequence's pages are 1.. (page 0 is scratch)
 
     def prefill(name, n, key):
-        host.hist = None
         pos = np.arange(C)
         tok = np.zeros(C, np.int32)
         tok[:n] = prompt[:n]
         rows = np.zeros((C, 2048), np.float32)
-        rows[:n] = host.rows(prompt[:n])
+        rows[:n] = ple_all[:n]
         inputs = {"tokens": _i32(tok), "positions": _i32(pos), "chunk_len": _i32([[n]]),
                   "slots": _i32(np.where(pos < n, kv(pos), pos % ps)), "prior_rows": _i32(np.zeros(P)),
                   "prior_used": _i32([0]), "state_slot": _i32([1]), "ple_rows": _bf16(rows)}
         d = _stage(work, name, export_dir, man, inputs, None)
         t = time.time()
-        _run(run_bin, neff(key), d, work / f"{name}_out")
+        _run(run_bin, neff(key), d, work / f"{name}_out", drop=export_dir)
         print(f"{name}: nrt_run_tp {time.time() - t:.1f} s", flush=True)
         return work / f"{name}_out"
 
@@ -358,10 +400,10 @@ def device(export_dir, gold, work, run_bin, n_dec=64, fp32_gold=None):
         prior = np.where(np.arange(P) < p, kv(np.arange(P)), 0)
         inputs = {"tokens": _i32([prompt[p]]), "positions": _i32([p]), "slots": _i32([kv(p)]),
                   "prior_rows": _i32(prior[None]), "prior_used": _i32([p]), "state_slots": _i32([1]),
-                  "ple_rows": _bf16(host.rows([prompt[p]]))}
+                  "ple_rows": _bf16(ple_all[p:p + 1])}
         d = _stage(work, f"dec{k}", export_dir, man, inputs, prev)
         t = time.time()
-        _run(run_bin, neff("decode_1"), d, work / f"dec{k}_out")
+        _run(run_bin, neff("decode_1"), d, work / f"dec{k}_out", drop=export_dir)
         if k == 0:
             print(f"decode: nrt_run_tp {time.time() - t:.1f} s per step", flush=True)
         prev = work / f"dec{k}_out"

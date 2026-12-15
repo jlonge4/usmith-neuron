@@ -39,8 +39,18 @@ is no lower. Path A (all-rows prefill:1024) passes:
 | device | 0.110 | 0.193 | 0.329 | 0.432 | 0.959 |
 | bf16 transformers | 0.131 | 0.232 | 0.410 | 0.576 | 0.940 |
 
-Path B (serving prefill, then teacher-forced decode:1 steps) has not finished yet: the box running it
-was lost at 25 of 64 steps. It is being rerun.
+Path B (the serving programs: prefill:1024 on the first 496 tokens, then 16 teacher-forced
+decode:1 steps from the dumped state, 17 positions) passes:
+
+| vs fp32 | median | p90 | p99 | max | top-1 agreement |
+|---|---|---|---|---|---|
+| device | 0.150 | 0.253 | 0.409 | 0.437 | 1.000 |
+| bf16 transformers | 0.212 | 0.401 | 0.506 | 0.523 | 1.000 |
+
+The device is worse than bf16 transformers at 2 of 17 path B positions (106 of 512 in path A).
+Path A reproduced exactly on a second box. Each `nrt_run_tp` run reloads every weight (about
+106 s per decode step), so the gate drops the page cache of the export after each run and
+gathers the PLE rows before the first run, with the checkpoint unmapped while the device runs.
 
 Use the checkpoint's `tokenizer-compat/tokenizer.json`: the file transformers writes with
 `save_pretrained` gives wrong ids on Hindi and Thai (`tokenizer_check.py`).
