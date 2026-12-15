@@ -183,6 +183,28 @@ def _diagnose_node(span_s: float, floor_s: float, bound: str) -> str:
     return "memory-bound: fix Q (fusion, residency, fewer bytes) or DMA efficiency"
 
 
+def _group_floor(by_node: dict, g: str, program: str) -> NodeFloor:
+    """The floor of profile group ``g``: one node, or nodes joined by ``+`` for a fused kernel that covers
+    several program nodes (W, Q and floors summed; the binding roof is the largest member's). Collective
+    nodes cannot be fused with others: their bytes cross the link, not HBM."""
+    if g in by_node:
+        return by_node[g]
+    parts = g.split("+")
+    missing = [x for x in parts if x not in by_node]
+    if len(parts) == 1 or missing:
+        raise KeyError(f"profile group {g!r} is not a node of {program}" + (f" (unknown: {missing})" if missing
+                                                                            else ""))
+    ns = [by_node[x] for x in parts]
+    if any(x.cost.engine == "cc" for x in ns):
+        raise KeyError(f"profile group {g!r} fuses a collective node with others")
+    main = max(ns, key=lambda x: x.t_best)
+    te = [x for x in ns if x.cost.engine == "te" and x.cost.flops > 0]
+    cost = OpCost(g, sum(x.cost.flops for x in ns), [t for x in ns for t in x.cost.transfers],
+                  te[0].cost.dtype if te else main.cost.dtype, engine="te" if te else main.cost.engine)
+    return NodeFloor(g, "+".join(x.kernel for x in ns), cost, sum(x.t_best for x in ns),
+                     sum(x.t_compute for x in ns), sum(x.t_memory for x in ns), main.bound)
+
+
 def attribute(ent: Entitlement, groups: dict, hw, measured_step: float,
               total_hbm_read_bytes: float | None = None) -> dict:
     """Compare a profile grouped by node (``profile.neuron.group_rows``) with each node's roofline.
@@ -195,9 +217,7 @@ def attribute(ent: Entitlement, groups: dict, hw, measured_step: float,
     by_node = {n.node: n for n in ent.nodes}
     rows, attributed = [], 0.0
     for g, d in groups.items():
-        n = by_node.get(g)
-        if n is None:
-            raise KeyError(f"profile group {g!r} is not a node of {ent.program}")
+        n = _group_floor(by_node, g, ent.program)
         q = n.cost.q_bytes(hw.lnc)
         span_s = d["span_s"]
         hbm_r = d.get("hbm_read_bytes", 0.0)

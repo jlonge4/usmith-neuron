@@ -23,14 +23,19 @@ class SimCost:
     law: ServingLaw
     decode_buckets: tuple[int, ...] = (1, 8)
     prefill_buckets: tuple[int, ...] = DEFAULT_PREFILL_BUCKETS
+    # Decode-row buckets of the deployed mixed NEFFs; None = one mixed NEFF at the largest decode bucket
+    mixed_buckets: tuple[int, ...] | None = None
 
     def decode(self, rows: int) -> float:
         b = next((b for b in self.decode_buckets if b >= rows), self.decode_buckets[-1])
         return self.law.t(b)
 
-    def mixed(self, chunk: int, prior: int) -> float:
-        # Decode rows are padded to the largest decode bucket; step pays E_active(B_max + chunk) once
-        return self.law.step_mixed_ms(self.decode_buckets[-1], chunk, prior)
+    def mixed(self, chunk: int, prior: int, rows: int | None = None) -> float:
+        # Decode rows are padded to the smallest mixed bucket that holds them (the largest decode bucket
+        # when only one mixed NEFF is deployed); the step pays E_active(B + chunk) once
+        buckets = self.mixed_buckets or (self.decode_buckets[-1],)
+        b = next((b for b in buckets if rows is not None and b >= rows), buckets[-1])
+        return self.law.step_mixed_ms(b, chunk, prior)
 
     def prefill(self, bucket: int, prior: int) -> float:
         # Prefill-only step (b=0): base dense weights (alpha) + E_active(bucket) + chunk cost
@@ -83,7 +88,7 @@ def simulate(reqs: list[Req], *, chunk: int = 256, multi_prefill: bool = False,
                     picks.append((r, n))
                     budget -= n
                 total = sum(n for _, n in picks)
-                dt = cost.mixed(total, picks[0][0].prefilled)
+                dt = cost.mixed(total, picks[0][0].prefilled, rows=len(running))
                 kind = "mixed"
             else:
                 total = 0
@@ -146,6 +151,7 @@ def summarize(done: list[Req]) -> dict[str, float]:
         "ttft_p90_ms": round(pct(ttft, 90), 2),
         "tpot_p50_ms": round(statistics.median(tpot), 2),
         "tpot_p90_ms": round(pct(tpot, 90), 2),
+        "itl_p90_ms": round(pct(itl, 90), 2),
         "itl_p99_ms": round(pct(itl, 99), 2),
         "output_tok_s": round(sum(len(r.tokens) for r in done) / span, 2),
     }
@@ -185,6 +191,10 @@ def main(argv=None):
     ap.add_argument("--chunk-fixed-ms", type=float, default=None)
     ap.add_argument("--range-ratio", type=float, default=0.0,
                     help="prompt/output length spread, as in `vllm bench serve --random-range-ratio` (default 0)")
+    ap.add_argument("--decode-buckets", type=int, nargs="+", default=None,
+                    help="decode buckets the deployed manifest serves (default: 1 and --max-running)")
+    ap.add_argument("--mixed-buckets", type=int, nargs="+", default=None,
+                    help="decode-row buckets of the deployed mixed NEFFs (default: the largest decode bucket)")
     ap.add_argument("--prefill-buckets", type=int, nargs="+", default=list(DEFAULT_PREFILL_BUCKETS),
                     help="prefill-only buckets the deployed manifest serves")
     a = ap.parse_args(argv)
@@ -195,7 +205,10 @@ def main(argv=None):
     for mr in a.max_running:
         for ch in a.chunks:
             reqs = closed_loop(a.requests, a.isl, a.osl, range_ratio=a.range_ratio)
-            cost = SimCost(law, decode_buckets=(1, mr), prefill_buckets=tuple(sorted(a.prefill_buckets)))
+            dec = tuple(sorted(a.decode_buckets)) if a.decode_buckets else (1, mr)
+            mix = tuple(sorted(a.mixed_buckets)) if a.mixed_buckets else None
+            cost = SimCost(law, decode_buckets=dec, prefill_buckets=tuple(sorted(a.prefill_buckets)),
+                           mixed_buckets=mix)
             done, _ = simulate(reqs, chunk=ch, max_running=mr, cost=cost, concurrency=a.concurrency)
             rows.append({"max_running": mr, "chunk": ch, **summarize(done)})
     print(json.dumps(rows, indent=2))

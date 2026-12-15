@@ -35,7 +35,7 @@ allowed-unresolved-imports = [
     "nki", "nki.**", "nkilib", "nkilib.**",
     "ml_dtypes",
     "torch", "torch.**", "tokenizers", "safetensors", "safetensors.**",
-    "transformers", "transformers.**", "datasets", "matplotlib", "matplotlib.**",
+    "transformers", "transformers.**", "tiktoken", "tiktoken.**", "PIL", "PIL.**", "torchvision", "torchvision.**", "datasets", "matplotlib", "matplotlib.**",
 ]
 
 [tool.ty.rules]

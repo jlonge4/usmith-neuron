@@ -1,0 +1,10 @@
+{
+  "hardware": "trn2-lnc1",
+  "hbm_bw": 3.11e11,
+  "note": "scripts/probe/hbm_roof.py copy kernel, 512 MiB HBM->HBM per core, all 8 NeuronCores at once (nrt_time_tp tp=8), median 3.447 ms over 20 runs, trn2.3xlarge, 2026-12-11: 311 GB/s per core, 2.49 TB/s for the chip, counting read + write bytes. One core alone measures 622 GB/s (1.724 ms) and two cores of an HBM pair 320 GB/s each (3.358 ms), so a core's bandwidth halves when its pair neighbor is busy; TP8 decode keeps every core busy. Replaces 648 GB/s (one core, neighbor idle, 2026-12-09). Added 2026-12-12: all_reduce latency 8 us from methodology/DEVICE.md (8-rank all-reduce of 8 KB, 8-11 us, 4-layer TP8 decode profile, 2026-12-11). Updated 2026-12-15: collective_latency from in-kernel TP8 LNC1 chains (engines/qwen4_35b_a3b/cc_latency.py, methodology/hw/trn2-lnc1.md): all_reduce [1,260] fp32 9.45 us, all_gather [1,256]->[1,2048] bf16 4.75 us per op, idle link. This is the fixed latency per op; the vision payloads (784 x 1152 bf16 per all_reduce) add a byte term at the link bandwidth. Updated 2026-12-15 (later): link_bw 78 GB/s per rank, measured with engines/qwen4_35b_a3b/vit_cc.py: an 8-rank bf16 all_reduce of [128, 7056] (1.8 MB) costs 49.7 us per op in a 16-op chain; the ring model alpha + 2 (p-1)/p S / bw with alpha 9.45 us gives 78 GB/s (all_gather at 1.8 and 3.6 MB gives 86 and 90 GB/s; methodology/hw/trn2-lnc1.md). Replaces the 640 GB/s spec value.",
+  "link_bw": 7.8e10,
+  "collective_latency": {
+    "all_reduce": 9.45e-06,
+    "all_gather": 4.75e-06
+  }
+}

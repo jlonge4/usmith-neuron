@@ -236,8 +236,9 @@ def _gdn_norm_ref(a, ins, outs):
     hv, dv = a["hv"], a["dv"]
     o = o.reshape(n, hv, dv).astype(F32)
     z = z.reshape(n, hv, dv).astype(F32)
+    gz = 1.0 / (1.0 + np.exp(-z)) if a.get("gate", "silu") == "sigmoid" else _silu(z)
     return [(o * (1.0 / np.sqrt(np.mean(o * o, axis=-1, keepdims=True) + a.get("eps", 1e-6)))
-             * w.astype(F32) * _silu(z)).reshape(n, hv * dv)]
+             * w.astype(F32) * gz).reshape(n, hv * dv)]
 
 
 def _gdn_norm_cost(a, ins, outs):
@@ -251,7 +252,7 @@ def _gdn_norm_cost(a, ins, outs):
 
 
 register("gdn_gated_norm", infer=_gdn_norm_infer, ref=_gdn_norm_ref, cost=_gdn_norm_cost,
-         doc="per-value-head RMSNorm (no weight offset) times silu(z)")
+         doc="per-value-head RMSNorm (no weight offset) times silu(z), or sigmoid(z) with gate=\"sigmoid\" (Qwen4)")
 
 
 # ------------------------------------------------------------------ full attention
@@ -273,13 +274,26 @@ def _qkn_gated_ref(a, ins, outs):
     q = _rms(q, qn, a.get("eps", 1e-6))
     k = _rms(k, kn, a.get("eps", 1e-6))
     inv = 1.0 / (a.get("rope_theta", 1e7) ** (np.arange(0, rot, 2, dtype=np.float64) / rot))
-    f = pos.astype(np.float64)[:, None] * inv[None, :]
+    if pos.ndim == 2:  # M-RoPE [3, n]: frequency j rotates by the position on axis freq_axis[j]
+        ax = _mrope_axis(len(inv), a["mrope_section"])
+        f = pos.astype(np.float64)[ax].T * inv[None, :]
+    else:
+        f = pos.astype(np.float64)[:, None] * inv[None, :]
     cos, sin = np.cos(f), np.sin(f)
     cos, sin = np.concatenate([cos, cos], -1), np.concatenate([sin, sin], -1)  # transformers' text rotary
     cos, sin = cos[:, None, :], sin[:, None, :]
     q = np.concatenate([q[..., :rot] * cos + _rotate_half(q[..., :rot]) * sin, q[..., rot:]], axis=-1)
     k = np.concatenate([k[..., :rot] * cos + _rotate_half(k[..., :rot]) * sin, k[..., rot:]], axis=-1)
     return [q, k, gate]
+
+
+def _mrope_axis(n_freq, section):
+    """transformers' interleaved M-RoPE layout: H on j % 3 == 1 (j < 3 * section[1]), W on j % 3 == 2
+    (j < 3 * section[2]), T elsewhere."""
+    ax = np.zeros(n_freq, np.int64)
+    for dim in (1, 2):
+        ax[dim:section[dim] * 3:3] = dim
+    return ax
 
 
 def _qkn_gated_cost(a, ins, outs):

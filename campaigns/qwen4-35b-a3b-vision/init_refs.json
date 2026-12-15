@@ -1,0 +1,12 @@
+{
+  "reviewed": {
+    "engines/qwen4_35b_a3b": "2026-12-15T18:41:39+00:00 (read by the coordinator: engine.py build_programs, hf_map.py, kernels/step.py prep() (1-D positions, embed gather), export.py header; no vision code; REFERENCES.md section 1)",
+    "nkilib": "2026-12-15T18:41:39+00:00 (read by the coordinator in aws-neuron/nki-library 7c9c5314a9: attention_cte signature and docs (non-causal, bound_min/bound_max, d<=128), qkv fused LAYER_NORM+bias, mlp_cte skip_gate_proj/LAYER_NORM/GELU_Tanh_Approx/fused add, output_projection, layernorm_tkg only; REFERENCES.md section 2)",
+    "vllm-neuron:docs/design/multimodal": "2026-12-15T18:41:39+00:00 (read by a reading subagent at vllm-neuron 31403d81b8 (all 6 docs + vllm_neuron/model/qwen3_vl + merge_multimodal_embeddings.py); erf GELU and DP default spot-checked in source by the coordinator; REFERENCES.md section 3)",
+    "vllm-neuron:docs/model-recipes/qwen3-vl.md": "2026-12-15T18:41:40+00:00 (read by a reading subagent at vllm-neuron 31403d81b8 with the qwen3-vl-32b tutorial; config only, no encoder timings; REFERENCES.md section 4)",
+    "neuronx-distributed-inference:models/qwen3_vl": "2026-12-15T18:41:40+00:00 (read by a reading subagent at NxDI 5b509a8996 (src/neuronx_distributed_inference/models/qwen3_vl, unit tests, Qwen3.5-2B contrib README); kernel-disable list and TP1/2/4 timing table spot-checked by the coordinator; REFERENCES.md section 5)",
+    "neuronx-distributed-inference:models/llama4": "2026-12-15T18:41:40+00:00 (read by a reading subagent at NxDI 5b509a8996 (models/llama4 vision encoder, encoder_utils splice, example config); not spot-checked; REFERENCES.md section 6)",
+    "sglang-neuron:docs/model-recipes": "2026-12-15T18:41:40+00:00 (read by a reading subagent at sglang-neuron 4e2432622b (all recipes): no LLM recipe serves images; MiniMax-H3 Qwen3-VL ViT encoders.py read; REFERENCES.md section 7)",
+    "mimo-v2.6-flash-sglang-neuron": "2026-12-15T18:41:41+00:00 (read by a reading subagent at c7c8655d12 (README, docs, results, sglang-neuron patch vision path); limitations.md DP-equivalence spot-checked by the coordinator; REFERENCES.md section 8)"
+  }
+}

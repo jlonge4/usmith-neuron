@@ -6,6 +6,9 @@
 //!   # Neuron host (build with --features neuron), after `usmith lower` + compile + `usmith export`:
 //!   usmith-serve --executor nrt --manifest build/manifest.json
 //!
+//! Qwen4 manifests also serve /v1/chat/completions; with an `mm` section and a vision encoder, chat
+//! messages can carry image_url parts.
+//!
 //! Binds loopback only. To reach it from another machine use an SSH tunnel:
 //!   ssh -L 8000:127.0.0.1:8000 <host>
 
@@ -20,6 +23,7 @@ use usmith_serve::config::ModelInfo;
 use usmith_serve::engine::{Cmd, Engine};
 use usmith_serve::executor::Executor;
 use usmith_serve::executor::pyref::PyRefExecutor;
+use usmith_serve::ple::Ple;
 use usmith_serve::server::{AppState, router};
 use usmith_serve::tokenizer::{ByteTokenizer, HfTokenizer, Tokenizer};
 
@@ -116,6 +120,25 @@ async fn main() -> Result<()> {
             vocab: info.vocab.context("model info has no vocab")?,
         }),
     };
+    let ple = match &info.ple {
+        Some(spec) => {
+            let t = std::time::Instant::now();
+            let p = Ple::load(&spec.model_path, spec.ple_layer_index)
+                .with_context(|| format!("loading PLE from {}", spec.model_path.display()))?;
+            let bytes = p.table.prefault();
+            eprintln!(
+                "usmith-serve: PLE layer {}: {} rows x {} bf16 in {} shards ({:.1} GB) mapped and read in {:.1} s",
+                p.layer_idx,
+                p.table.rows,
+                p.table.head_dim,
+                p.table.shard_count(),
+                bytes as f64 / 1e9,
+                t.elapsed().as_secs_f64()
+            );
+            Some(p)
+        }
+        None => None,
+    };
     let engine = Engine::new(
         ex,
         info.layout.clone(),
@@ -128,7 +151,9 @@ async fn main() -> Result<()> {
     .with_mixed(info.mixed_chunk)
     .with_prefill_prior(info.prefill_prior.clone())
     .with_mixed_prior(info.mixed_prior)
-    .with_state_slots(info.state_slots);
+    .with_state_slots(info.state_slots)
+    .with_ple(ple)
+    .with_mm(info.mm.as_ref());
     let log = engine.log.clone();
     let (tx, rx) = mpsc::channel::<Cmd>();
     let worker = std::thread::Builder::new()
@@ -141,6 +166,12 @@ async fn main() -> Result<()> {
         log,
         tokenizer,
         model_name: a.served_name.clone(),
+        chat: match info.chat_format.as_deref() {
+            Some("qwen4") => true,
+            None => false,
+            Some(f) => bail!("unknown chat format {f:?} (qwen4)"),
+        },
+        mm: info.mm.clone().map(Arc::new),
     };
     let addr = SocketAddr::new(a.host, a.port);
     let listener = tokio::net::TcpListener::bind(addr)

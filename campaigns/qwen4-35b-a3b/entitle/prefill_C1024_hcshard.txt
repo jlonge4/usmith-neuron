@@ -1,0 +1,26 @@
+trn2-lnc1 (LNC=1, per logical core)
+  P[bf16] = 78.60 TFLOP/s (spec) ridge=253
+  P[fp8] = 158.00 TFLOP/s (spec) ridge=508
+  P[fp32] = 20.00 TFLOP/s (spec) ridge=64
+  BW = 311.0 GB/s (measured)
+  link = 640 GB/s (spec)
+Entitlement of qwen4.prefill.C1024 on trn2-lnc1  context={'prefix': 0}
+  WARNING: no measured all_gather latency on trn2-lnc1: collective floors are link bandwidth only
+  roofs: {'P[bf16]': '78.60T spec', 'P[fp8]': '158.00T spec', 'P[fp32]': '20.00T spec', 'BW': '311G measured'}
+  floor_ideal          30925.4 us   (W=796.553 GFLOP, mandatory Q=8.707 GB, collectives 2928.9 us)
+  floor_as_written     61950.1 us   (sum of node floors, no cross-node overlap)
+  structure headroom   31024.7 us   (fix Q: fuse / keep resident)
+  by kernel (sum of node floors):
+    moe_experts_tp      26973.0 us   43.5%
+    hc_inject            9710.3 us   15.7%
+    linear               7463.0 us   12.0%
+    hc_mix               4861.6 us    7.8%
+    hc_pre               4728.9 us    7.6%
+    all_reduce           2446.6 us    3.9%
+    add                  1618.4 us    2.6%
+    sigmoid_mul          1180.3 us    1.9%
+    moe_router            676.4 us    1.1%
+    all_gather            482.4 us    0.8%
+    gdn_conv              407.8 us    0.7%
+    gdn_delta             355.6 us    0.6%
+

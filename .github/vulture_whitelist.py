@@ -35,3 +35,24 @@ moe_layer_mixed  # type: ignore[name-defined]
 prep_mixed  # type: ignore[name-defined]
 head_rows  # type: ignore[name-defined]
 logger  # type: ignore[name-defined]
+
+# Qwen4 campaign: the registry side-effect import in engines/qwen4_35b_a3b/engine.py, and the HF n-gram
+# module buffers the n-gram test replaces (engines/qwen4_35b_a3b/tests/test_ngram.py).
+qwen4_ref  # type: ignore[name-defined]
+ngram_heads_vocab_sizes  # type: ignore[name-defined]
+ngram_heads_offsets  # type: ignore[name-defined]
+# Qwen4 step kernels called from generated trace source (engines/qwen4_35b_a3b/kernels/step.py), and the
+# HF config field the logits gate truncates.
+last_hyper  # type: ignore[name-defined]
+head4  # type: ignore[name-defined]
+dec_layer  # type: ignore[name-defined]
+chunk_layer  # type: ignore[name-defined]
+mixed_layer  # type: ignore[name-defined]
+prep  # type: ignore[name-defined]
+head_rows4  # type: ignore[name-defined]
+num_hidden_layers  # type: ignore[name-defined]
+VISION_START  # type: ignore[name-defined]
+VISION_END  # type: ignore[name-defined]
+_attn_implementation  # type: ignore[name-defined]
+time_map  # type: ignore[name-defined]
+vision_weights  # type: ignore[name-defined]

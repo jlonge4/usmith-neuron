@@ -73,6 +73,7 @@ def gdn_tkg(
     z: nl.NkiTensor,
     norm_weight: nl.NkiTensor,
     state_in: nl.NkiTensor,
+    gate: str = "silu",
 ) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Fused single-token gated delta-rule decode step.
@@ -146,15 +147,16 @@ def gdn_tkg(
     # State in one transposed DMA: S_all[k, h * V + v] = state_in[h, k, v].
     S_all = nl.ndarray((K, BH * V), dtype=nl.float32, buffer=nl.sbuf)
     nisa.dma_copy(dst=S_all, src=state_in.ap(pattern=[[V, K], [K * V, BH], [1, V]], offset=0))
-    gdn_tkg_heads(S_all, q, k, v, b, a, A_log, dt_bias, z, norm_weight, out)
+    gdn_tkg_heads(S_all, q, k, v, b, a, A_log, dt_bias, z, norm_weight, out, gate=gate)
     nisa.dma_copy(dst=state_out.ap(pattern=[[V, K], [K * V, BH], [1, V]], offset=0), src=S_all)
     return out, state_out
 
 
-def gdn_tkg_heads(S_all, q, k, v, b, a, A_log, dt_bias, z, norm_weight, out):
+def gdn_tkg_heads(S_all, q, k, v, b, a, A_log, dt_bias, z, norm_weight, out, gate: str = "silu"):
     """gdn_tkg's compute as a traced body (no state DMAs): ``S_all`` [K, BH * V] fp32 SBUF holds the
     incoming state as S_all[k, h * V + v] = S[h, k, v] and is updated in place; the gated-norm output
-    [BH, V] is written to ``out`` (HBM). A step kernel loads each row's slot straight into ``S_all``
+    [BH, V] is written to ``out`` (HBM). ``gate`` is the output-norm activation of z: "silu" (Qwen3.5/3.6)
+    or "sigmoid" (Qwen4). A step kernel loads each row's slot straight into ``S_all``
     and stores it back (mixed_gdn.gdn_decode_body), with no HBM copies of the state in between.
 
     All heads at once (one core). The upstream kernel ran a Python-unrolled loop of ~16 dependent
@@ -281,7 +283,7 @@ def gdn_tkg_heads(S_all, q, k, v, b, a, A_log, dt_bias, z, norm_weight, out):
     y = nl.ndarray((V, H), dtype=f32, buffer=nl.sbuf)
     nisa.scalar_tensor_tensor(dst=y, data=o, op0=nl.multiply, operand0=nw, op1=nl.multiply, operand1=rs)
     sz = nl.ndarray((V, H), dtype=f32, buffer=nl.sbuf)
-    nisa.activation(dst=sz, data=zT, op=nl.silu)
+    nisa.activation(dst=sz, data=zT, op=nl.sigmoid if gate == "sigmoid" else nl.silu)
     yb = nl.ndarray((V, H), dtype=bf16, buffer=nl.sbuf)
     nisa.tensor_tensor(dst=yb, data1=y, data2=sz, op=nl.multiply)
 

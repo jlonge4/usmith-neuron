@@ -187,8 +187,8 @@ def _kvw_infer(a, k, v, slots, kc, vc):
 def _kvw_ref(a, ins, outs):
     k, v, slots, kc, vc = ins
     s = slots.astype(np.int64)
-    kc[s] = k
-    vc[s] = v
+    kc[s] = k.reshape(kc[s].shape)
+    vc[s] = v.reshape(vc[s].shape)  # v may come straight from a linear: [n, h*d]
     return [kc, vc]
 
 

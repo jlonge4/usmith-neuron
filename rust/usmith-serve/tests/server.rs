@@ -48,6 +48,8 @@ fn app() -> (axum::Router, mpsc::Sender<Cmd>) {
         log,
         tokenizer: Arc::new(ByteTokenizer { vocab: 512 }),
         model_name: "usmith".into(),
+        chat: false,
+        mm: None,
     };
     (router(state), tx)
 }
@@ -86,17 +88,48 @@ async fn completion_non_streaming() {
 #[tokio::test]
 async fn completion_streaming_ends_with_usage_and_done() {
     let (app, _tx) = app();
-    let (st, body) = post(
+    let req = serde_json::json!({"prompt": "ab", "max_tokens": 3, "stream": true,
+                                 "stream_options": {"include_usage": true}});
+    let (st, body) = post(&app, req).await;
+    assert_eq!(st, StatusCode::OK);
+    let data: Vec<&str> = body.lines().filter_map(|l| l.strip_prefix("data: ")).collect();
+    // 3 token chunks, finish_reason chunk, usage chunk, [DONE]
+    assert_eq!(data.len(), 3 + 3, "{body}");
+    assert_eq!(*data.last().unwrap(), "[DONE]");
+    let fin: serde_json::Value = serde_json::from_str(data[3]).unwrap();
+    assert_eq!(fin["choices"][0]["finish_reason"], "length");
+    assert!(fin.get("usage").is_none(), "{fin}");
+    // vllm bench reads usage only from a chunk without choices
+    let usage: serde_json::Value = serde_json::from_str(data[4]).unwrap();
+    assert_eq!(usage["choices"], serde_json::json!([]));
+    assert_eq!(usage["usage"]["completion_tokens"], 3);
+    assert_eq!(usage["usage"]["prompt_tokens"], 2);
+    // streamed text equals the non-streaming text
+    let streamed: String = data[..4]
+        .iter()
+        .map(|d| {
+            serde_json::from_str::<serde_json::Value>(d).unwrap()["choices"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    let (_, whole) = post(&app, serde_json::json!({"prompt": "ab", "max_tokens": 3})).await;
+    let whole: serde_json::Value = serde_json::from_str(&whole).unwrap();
+    assert_eq!(streamed, whole["choices"][0]["text"].as_str().unwrap());
+}
+
+#[tokio::test]
+async fn completion_streaming_without_include_usage_has_no_usage_chunk() {
+    let (app, _tx) = app();
+    let (_, body) = post(
         &app,
         serde_json::json!({"prompt": "ab", "max_tokens": 3, "stream": true}),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
     let data: Vec<&str> = body.lines().filter_map(|l| l.strip_prefix("data: ")).collect();
-    assert_eq!(data.len(), 3 + 2, "{body}"); // 3 tokens, final usage chunk, [DONE]
-    assert_eq!(*data.last().unwrap(), "[DONE]");
-    let fin: serde_json::Value = serde_json::from_str(data[3]).unwrap();
-    assert_eq!(fin["usage"]["completion_tokens"], 3);
+    assert_eq!(data.len(), 3 + 2, "{body}"); // 3 tokens, finish_reason chunk, [DONE]
+    assert!(!body.contains("\"usage\""), "{body}");
 }
 
 #[tokio::test]

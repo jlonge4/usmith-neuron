@@ -8,26 +8,30 @@ Qwen3-8B bf16 on one trn2.3xlarge. The whole forward pass runs on device, served
 Rust engine over its OpenAI-compatible API. Raw results: `campaigns/qwen3-8b-latency/bench/`; details,
 correctness checks and next steps: `campaigns/qwen3-8b-latency/STATUS.md`; everything tried: `TACTICS.md`.
 
-| workload (ISL / OSL, concurrency) | time per output token | TTFT p90 | output tok/s (all users) | runs |
+| workload (ISL / OSL, concurrency) | TPOT p90 | TTFT p90 | E2E p90 | output tok/s (all users) |
 |---|---|---|---|---|
-| 1024 / 512, c=1 | 8.04 ms (124 tok/s) | 0.065 s | 123 | 1 |
-| 1024 / 512, c=8, continuous batching | 10.6 ms (94.0 tok/s per user) | 0.130 s | 735 | 2 |
-| 3500 / 512, c=1 | 9.19 ms (108 tok/s) | 0.215 s | 108 | 1 |
+| 1024 / 512, c=1 | 8.0 ms | 78.1 ms | 4.18 s | 123 |
+| 1024 / 512, c=4, continuous batching | 10.2 ms | 152 ms | 5.37 s | 383 |
+| 1024 / 512, c=8, continuous batching | 10.9 ms | 169 ms | 5.70 s | 720 |
+| 3500 / 512, c=1 | 8.2 ms | 310 ms | 4.52 s | 115 |
 
 Config: TP8 at LNC1 (all 8 physical cores of a trn2.3xlarge), the whole decode step in one NEFF, 4096-token
-context, with a second decode NEFF that reads only the first 2048 positions of the KV cache while every row fits. At c=8, prefill runs in 512-token chunks inside the same step as the running decodes, and new
-requests join as slots free; a lone prompt of up to 1024 tokens prefills in one step. Every run is a ~300 s `usmith bench` run (`campaigns/qwen3-8b-latency/bench/`).
+context, with a second decode NEFF that reads only the first 2048 positions of the KV cache while every row fits. With
+running requests, prefill runs in 512-token chunks inside the same step as the running decodes, and new
+requests join as slots free; a lone prompt of up to 1024 tokens prefills in one step. Client: `vllm bench serve`
+from vllm-neuron 0.32.0.1.3.0, random prompts, `--ignore-eos`, 8 prompts per concurrency level; every request
+counts exactly 512 output tokens (`total_output_tokens`, checked by `usmith audit`). With 8 prompts, p90 is close
+to the slowest request: the 3500-token TTFT p90 (310 ms) is set by the slowest of the 8 prefills. Raw:
+`campaigns/qwen3-8b-latency/bench/vllm_compare/usmith8bbest_*`.
 
-Measured on the previous build (T033) with vLLM's own client (`vllm bench serve`, random 1024 in / 256 out, 2 runs each): median TPOT
-8.68 ms and median TTFT 69 ms at c=1, 12.3 ms and 150 ms at c=8, 605 tok/s (`bench/vllmbench/tp8_dc_*`).
-vLLM PR #64979 reports 6.01 ms (c=1) and 6.40 ms (c=8) median TPOT on one H200 at the same lengths (stock
-vLLM nightly, bf16).
+vLLM PR #64979 reports 6.01 ms (c=1) and 6.40 ms (c=8) TPOT on one H200 at 1024 in / 256 out (stock vLLM
+nightly, bf16; the PR gives medians only, no p90).
 
 For reference, vllm-neuron 0.24 (TP4, LNC2, 8 physical cores, older SDK) at 3500 / 512, c=1: 70.9 ms per
-output token p50, TTFT p50 242 ms.
+output token and TTFT 242 ms (medians; no p90 was recorded for that run).
 
 Decode step floor at TP8, B=1: 6.18 ms (`usmith entitle`; 1.92 GB of weights per core at 311 GB/s, the
-bandwidth measured with all 8 cores copying at once). Measured: 8.04 ms server step p50 (1.30x the floor). History of every change and
+bandwidth measured with all 8 cores copying at once). Measured: TPOT p90 8.0 ms at c=1 (1.29x the floor). History of every change and
 its numbers: `campaigns/qwen3-8b-latency/CHANGELOG.md`.
 
 ## Against vllm-neuron (same box, 2026-12-14)
@@ -39,30 +43,26 @@ Both servers on the same trn2.3xlarge type, one at a time. Client for both: `vll
 0.32.0.1.3.0, random prompts, OSL 512, `--ignore-eos`, 8 prompts per concurrency level. Raw:
 [`vllm_compare/`](../../campaigns/qwen3-8b-latency/bench/vllm_compare/) (`usmith8bbest_*`, `vllm8b_*`).
 
-ISL 1024 / OSL 512:
+ISL 1024 / OSL 512 (all p90):
 
 | ms unless noted | c=1 usmith | c=1 vllm-neuron | c=4 usmith | c=4 vllm-neuron | c=8 usmith | c=8 vllm-neuron |
 |---|---|---|---|---|---|---|
-| TTFT p50 | 81.6 | 69.9 | 153 | 138 | 204 | 239 |
-| TTFT p90 | 83.6 | 71.4 | 204 | 235 | 205 | 400 |
-| TPOT p50 | 8.1 | 10.4 | 10.2 | 11.8 | 10.8 | 13.3 |
-| TPOT p90 | 8.1 | 10.4 | 10.4 | 12.0 | 11.0 | 13.7 |
-| ITL p50 | 8.1 | 10.4 | 9.8 | 11.6 | 9.8 | 13.0 |
-| ITL p90 | 8.1 | 10.6 | 9.9 | 11.8 | 10.0 | 13.3 |
-| E2E p50 | 4209 | 5409 | 5374 | 6182 | 5723 | 7068 |
-| E2E p90 | 4216 | 5411 | 5424 | 6186 | 5761 | 7116 |
-| output tok/s | 121 | 94.6 | 373 | 332 | 706 | 580 |
+| TTFT p90 | 78.1 | 71.4 | 152 | 235 | 169 | 400 |
+| TPOT p90 | 8.0 | 10.4 | 10.2 | 12.0 | 10.9 | 13.7 |
+| ITL p90 | 8.1 | 10.6 | 9.8 | 11.8 | 9.9 | 13.3 |
+| E2E p90 | 4178 | 5411 | 5372 | 6186 | 5697 | 7116 |
+| output tok/s | 123 | 94.6 | 383 | 332 | 720 | 580 |
 
-ISL 3500 / OSL 512, c=1:
+ISL 3500 / OSL 512, c=1 (all p90):
 
 | ms unless noted | usmith | vllm-neuron |
 |---|---|---|
-| TTFT p50 / p90 | 229 / 230 | 209 / 209 |
-| TPOT p50 / p90 | 8.3 / 10.8 | 10.4 / 10.4 |
-| ITL p50 / p90 | 8.3 / 8.3 | 10.4 / 10.6 |
-| E2E p50 / p90 | 4465 / 4468 | 5546 / 5548 |
-| output tok/s | 107 | 92.3 |
+| TTFT p90 | 310 | 209 |
+| TPOT p90 | 8.2 | 10.4 |
+| ITL p90 | 8.3 | 10.6 |
+| E2E p90 | 4522 | 5548 |
+| output tok/s | 115 | 92.3 |
 
-Decode is faster at every concurrency (TPOT p50 22% lower at c=1, 19% at c=8) and output tok/s is 12 to 28% higher.
-vllm-neuron has the lower TTFT at c=1 (69.9 vs 81.6 ms), at c=4 p50 (138 vs 153 ms) and on the 3500-token prompt
-(209 vs 229 ms); ours is lower at c=8 (204 vs 239 ms p50, 205 vs 400 ms p90).
+TPOT p90 is lower at every point (23% at c=1, 15% at c=4, 20% at c=8, 21% at 3500 tokens) and output tok/s is
+15 to 30% higher. vllm-neuron has the lower TTFT p90 at c=1 (71.4 vs 78.1 ms) and on the 3500-token prompt
+(209 vs 310 ms); ours is lower at c=4 (152 vs 235 ms) and c=8 (169 vs 400 ms).
