@@ -53,8 +53,8 @@ def _rank0_only(cfg, W):
     return W
 
 
-@pytest.mark.parametrize("fp32_ar", [True, False])
-def test_vision_encode_entry_two_blocks(tmp_path, fp32_ar):
+@pytest.mark.parametrize(("fp32_ar", "rope_dtype"), [(True, "fp32"), (True, "bf16"), (False, "bf16")])
+def test_vision_encode_entry_two_blocks(tmp_path, fp32_ar, rope_dtype):
     vc = dict(json.loads((ROOT / "campaigns/qwen4-35b-a3b-vision/vision_config.json").read_text())["vision_config"],
               depth=2)
     cfg = VisionConfig.from_hf({"vision_config": vc})
@@ -82,7 +82,7 @@ def test_vision_encode_entry_two_blocks(tmp_path, fp32_ar):
     ins = {"pixels": pix, "pos_idx": idx, "pos_w": pw, "cos": cos, "sin": sin}
     want = CpuExecutor({"v": prog}, W).run("v", ins)["image_embeds"]
 
-    specs, out_spec = io_specs(cfg, n)
+    specs, out_spec = io_specs(cfg, n, rope_dtype)
     dt = {"bf16": BF, "fp32": np.float32, "int32": np.int32}
     args = [np.ascontiguousarray(np.asarray(ins[s["name"]]).astype(dt[s["dtype"]])) for s in specs]
     kw = kernel_weights(cfg, W, TP, 0)

@@ -24,8 +24,14 @@
   multiple of 128 or the kernel reads out of bounds; pad rows get bounds [0, 0), cos 1 and sin 0, and are
   dropped. One unpadded image (784) runs without bounds; the simulator warns of a divide by zero there,
   but the output has no NaN.
-- nkilib `qkv` fused RoPE takes cos/sin [B, S, d_head] and applies rotate_half over the full head, which
-  equals the HF 2D RoPE when the host passes the [h | w | h | w] frequency layout (`rope_cos_sin`).
+- RoPE: nkilib `qkv` fused RoPE matches the HF 2D RoPE with the host's [h | w | h | w] cos/sin layout
+  (`rope_cos_sin`), but it rotates in the bf16 matmul dtype. HF rotates q and k in fp32. On device that
+  put image 2's p90 over bf16 transformers'. `attn_partial` now runs `qkv` without RoPE and rotates q and
+  k in fp32 while splitting them out (`_rope_rows`). With fp32 cos/sin NEFF inputs all 3 images pass the
+  gate; with bf16 cos/sin image 2 still fails (p90 5.12e-2 vs 4.73e-2).
+- Numerics history on device (27 blocks, 3 images, gate = Decision 6 in STATUS): bf16 128-row all-reduces
+  fail all 3 images; fp32 partials and whole-message fp32 all-reduces pass 2 of 3; an fp32 residual stream
+  between all-reduces, no q-scale fold, fp32 RoPE and fp32 cos/sin pass all 3.
 - On the laptop, nkilib is used from a public clone via `PYTHONPATH=<clone>/src/nkilib_src`; nothing is
   installed into the venv.
 - Patch embed runs on nkilib `qkv` as a GEMM (K 1536, N 1152, bias). The position embedding

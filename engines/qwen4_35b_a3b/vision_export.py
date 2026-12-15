@@ -61,13 +61,16 @@ def kernel_weights(cfg: VisionConfig, full: dict, tp: int, r: int, depth: int | 
     return out
 
 
-def io_specs(cfg: VisionConfig, n: int):
+def io_specs(cfg: VisionConfig, n: int, rope_dtype: str = "bf16"):
+    """NEFF inputs and output. ``rope_dtype`` fp32 is what passes the image-embedding gate on device (image 2
+    p90 4.28e-2 vs bf16 transformers' 4.73e-2; bf16 cos/sin give 5.12e-2). bf16 stays the default until the
+    serving side takes fp32 cos/sin."""
     d, m2 = cfg.head_dim, cfg.spatial_merge_size ** 2
     inputs = [{"name": "pixels", "shape": [n, cfg.patch_dim], "dtype": "bf16"},
               {"name": "pos_idx", "shape": [n, 4], "dtype": "int32"},
               {"name": "pos_w", "shape": [n, 4], "dtype": "fp32"},
-              {"name": "cos", "shape": [n, d], "dtype": "bf16"},
-              {"name": "sin", "shape": [n, d], "dtype": "bf16"}]
+              {"name": "cos", "shape": [n, d], "dtype": rope_dtype},
+              {"name": "sin", "shape": [n, d], "dtype": rope_dtype}]
     assert tuple(i["name"] for i in inputs) == INPUTS
     return inputs, {"name": "image_embeds", "shape": [n // m2, cfg.out_hidden], "dtype": "bf16"}
 
@@ -94,7 +97,8 @@ def read_visual(model_dir) -> dict:
     return sd
 
 
-def export_vision(full: dict, cfg: VisionConfig, out_dir, *, tp: int = TP, patches: int = 784) -> dict:
+def export_vision(full: dict, cfg: VisionConfig, out_dir, *, tp: int = TP, patches: int = 784,
+                  rope_dtype: str = "bf16") -> dict:
     """Write every rank's weights and the manifest's ``vision`` section; returns that section."""
     out = Path(out_dir)
     ranks = [kernel_weights(cfg, full, tp, r) for r in range(tp)]
@@ -109,7 +113,7 @@ def export_vision(full: dict, cfg: VisionConfig, out_dir, *, tp: int = TP, patch
         shape = list(ranks[0][name].shape)
         resident.append({"name": name, "kind": "weight", "shape": shape, "dtype": "bf16",
                          "bytes": int(np.prod(shape)) * 2, "files": files})
-    inputs, output = io_specs(cfg, patches)
+    inputs, output = io_specs(cfg, patches, rope_dtype)
     sec = {"patches": patches, "image_tokens": patches // cfg.spatial_merge_size ** 2, "tp": tp,
            "neff": f"neff/vision_{patches}.neff", "inputs": inputs, "output": output, "resident": resident}
     mp = out / "manifest.json"
@@ -161,6 +165,8 @@ def main(argv=None):
     e.add_argument("model_dir")
     e.add_argument("export_dir")
     e.add_argument("--patches", type=int, default=784)
+    e.add_argument("--rope-dtype", choices=("bf16", "fp32"), default="bf16",
+                   help="dtype of the cos / sin NEFF inputs (fp32 passes the device gate; default bf16)")
     b = sub.add_parser("neff")
     b.add_argument("export_dir")
     b.add_argument("--blocks", type=int)
@@ -171,7 +177,7 @@ def main(argv=None):
         from engines.qwen4_35b_a3b.hf_map import vision_full_weights
         cfg = VisionConfig.from_hf(checkpoint_vision_config(a.model_dir))
         full = vision_full_weights(read_visual(a.model_dir), cfg)
-        sec = export_vision(full, cfg, a.export_dir, patches=a.patches)
+        sec = export_vision(full, cfg, a.export_dir, patches=a.patches, rope_dtype=a.rope_dtype)
         print("vision export:", len(sec["resident"]), "tensors per rank,",
               sum(r["bytes"] for r in sec["resident"]) / 1e6, "MB per rank")
     else:
