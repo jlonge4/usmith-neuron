@@ -13,8 +13,10 @@ Two phases, run in different environments:
         ``nrt_run_tp`` on 8 ranks, and reports per image: rel L2 vs fp32, the bf16-vs-fp32 rel L2 for scale,
         and whether the 8 ranks returned identical rows.
 
-The gate (goal 2, first half): device rel L2 vs fp32 no worse than 1.5 x the bf16 transformers rel L2 for
-every image.
+The gate (goal 2, first half; the text gate's rule, ``usmith.logits_gate.fp32_rule``): per image, over the
+196 embedding rows, the device's median and p90 rel L2 vs fp32 transformers are no worse than bf16
+transformers', and all 8 ranks return identical rows. (``fp32_rule``'s top-1 term is for logits and is not
+used here.)
 """
 from __future__ import annotations
 
@@ -72,21 +74,40 @@ def golden(model_dir, out, images):
         cos, sin = rope_cos_sin(cfg, gh, gw)
         z |= {f"{j}.pixels": pix.numpy().astype(ml_dtypes.bfloat16).view(np.uint16), f"{j}.grid": np.array([gh, gw]),
               f"{j}.pos_idx": idx.astype(np.int32), f"{j}.pos_w": w.astype(np.float32),
-              f"{j}.cos": cos.astype(ml_dtypes.bfloat16).view(np.uint16),
-              f"{j}.sin": sin.astype(ml_dtypes.bfloat16).view(np.uint16), f"{j}.fp32": f32, f"{j}.bf16": b16}
+              f"{j}.cos": cos.astype(np.float32), f"{j}.sin": sin.astype(np.float32), f"{j}.fp32": f32, f"{j}.bf16": b16}
         print(f"image {j} {path}: grid {gh}x{gw}, {gh * gw} patches, {f32.shape[0]} tokens")
     z["images"] = np.array(len(images))
     np.savez(out, **z)
+
+
+def embedding_gate(dev, bf16, fp32, ranks_same: bool):
+    """(passed, stats) for one image's embeddings [rows, 2048]."""
+    from usmith.logits_gate import fp32_rule
+    _, st = fp32_rule(dev, bf16, fp32)
+    st["ranks_same"] = bool(ranks_same)
+    st["nan"] = bool(np.isnan(dev).any())
+    passed = (st["dev_median"] <= st["bf16_median"] and st["dev_p90"] <= st["bf16_p90"] and ranks_same
+              and not st["nan"])
+    return passed, st
 
 
 def _from_bf16(path) -> np.ndarray:
     return (np.fromfile(path, np.uint16).astype(np.uint32) << 16).view(np.float32)
 
 
-def device(export_dir, gold, work, run_bin):
+def _as_spec(a: np.ndarray, dtype: str) -> np.ndarray:
+    """A golden input in the NEFF's dtype. The golden stores bf16 as uint16 bits."""
+    import ml_dtypes
+    if a.dtype == np.uint16:
+        a = (a.astype(np.uint32) << 16).view(np.float32)
+    t = {"bf16": ml_dtypes.bfloat16, "fp32": np.float32, "int32": np.int32}[dtype]
+    return a.astype(t)
+
+
+def device(export_dir, gold, work, run_bin, neff=None):
     ex, work = Path(export_dir).resolve(), Path(work)
     sec = json.loads((ex / "manifest.json").read_text())["vision"]
-    neff = ex / sec["neff"]
+    neff = Path(neff) if neff else ex / sec["neff"]
     g = np.load(gold)
     ok = True
     for j in range(int(g["images"])):
@@ -103,7 +124,7 @@ def device(export_dir, gold, work, run_bin):
             a = g[f"{j}.{spec['name']}"]
             if list(a.shape) != spec["shape"]:
                 raise SystemExit(f"image {j}: {spec['name']} {list(a.shape)}, the NEFF takes {spec['shape']}")
-            (d / f"{spec['name']}.bin").write_bytes(np.ascontiguousarray(a).tobytes())
+            (d / f"{spec['name']}.bin").write_bytes(np.ascontiguousarray(_as_spec(a, spec['dtype'])).tobytes())
         out = work / f"img{j}_out"
         out.mkdir(parents=True, exist_ok=True)
         t = time.time()
@@ -119,13 +140,12 @@ def device(export_dir, gold, work, run_bin):
         rows = [np.fromfile(o[0], np.uint16) for o in outs]
         same = all(np.array_equal(rows[0], x) for x in rows[1:])
         dev = _from_bf16(outs[0][0]).reshape(sec["output"]["shape"])
-        ref, b16 = g[f"{j}.fp32"], g[f"{j}.bf16"]
-        rel = float(np.linalg.norm(dev - ref) / np.linalg.norm(ref))
-        relb = float(np.linalg.norm(b16 - ref) / np.linalg.norm(ref))
-        good = rel <= 1.5 * relb and same and not np.isnan(dev).any()
+        good, st = embedding_gate(dev, g[f"{j}.bf16"], g[f"{j}.fp32"], same)
         ok &= good
-        print(f"image {j}: rel L2 vs fp32 {rel:.3e} (bf16 HF {relb:.3e}), ranks identical {same}, "
-              f"nrt_run_tp {dt:.1f} s: {'PASS' if good else 'FAIL'}")
+        print(f"image {j}: rel L2 vs fp32 over {st['n']} rows: device median {st['dev_median']:.3e} p90 "
+              f"{st['dev_p90']:.3e} max {st['dev_max']:.3e} | bf16 HF median {st['bf16_median']:.3e} p90 "
+              f"{st['bf16_p90']:.3e} max {st['bf16_max']:.3e}; rows worse than bf16 {st['worse']}; ranks identical "
+              f"{same}; nrt_run_tp {dt:.1f} s: {'PASS' if good else 'FAIL'}")
     print(f"GATE (image embeddings): {'PASS' if ok else 'FAIL'}")
     return ok
 
@@ -142,11 +162,12 @@ def main(argv=None):
     b.add_argument("golden")
     b.add_argument("work_dir")
     b.add_argument("--run", required=True)
+    b.add_argument("--neff", help="NEFF to run (default: the manifest's vision neff)")
     o = ap.parse_args(argv)
     if o.cmd == "golden":
         golden(o.model_dir, o.out, o.images)
     else:
-        raise SystemExit(0 if device(o.export_dir, o.golden, o.work_dir, o.run) else 1)
+        raise SystemExit(0 if device(o.export_dir, o.golden, o.work_dir, o.run, o.neff) else 1)
 
 
 if __name__ == "__main__":

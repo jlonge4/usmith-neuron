@@ -4,20 +4,20 @@ trn2-lnc1 (LNC=1, per logical core)
   P[fp8] = 158.00 TFLOP/s (spec) ridge=508
   P[fp32] = 20.00 TFLOP/s (spec) ridge=64
   BW = 311.0 GB/s (measured)
-  link = 640 GB/s (spec)
+  link = 78 GB/s (measured)
 Entitlement of vision.N1568.tp4x2 on trn2-lnc1  context={}
   roofs: {'P[bf16]': '78.60T spec', 'P[fp8]': '158.00T spec', 'P[fp32]': '20.00T spec', 'BW': '311G measured'}
-  floor_ideal           5721.8 us   (W=372.076 GFLOP, mandatory Q=0.230 GB, collectives 988.0 us)
-  floor_as_written      9025.7 us   (sum of node floors, no cross-node overlap)
+  floor_ideal           9061.4 us   (W=372.076 GFLOP, mandatory Q=0.230 GB, collectives 4327.6 us)
+  floor_as_written     12365.3 us   (sum of node floors, no cross-node overlap)
   structure headroom    3303.9 us   (fix Q: fuse / keep resident)
   by kernel (sum of node floors):
-    linear_bias          2531.1 us   28.0%
-    bias_residual        1892.6 us   21.0%
-    linear               1808.5 us   20.0%
-    layernorm            1278.6 us   14.2%
-    all_reduce            980.7 us   10.9%
-    vit_attention         486.5 us    5.4%
-    pos_embed_add          40.5 us    0.4%
-    all_gather              7.3 us    0.1%
+    all_reduce           4302.2 us   34.8%
+    linear_bias          2531.1 us   20.5%
+    bias_residual        1892.6 us   15.3%
+    linear               1808.5 us   14.6%
+    layernorm            1278.6 us   10.3%
+    vit_attention         486.5 us    3.9%
+    pos_embed_add          40.5 us    0.3%
+    all_gather             25.3 us    0.2%
     merge_rows              0.0 us    0.0%
 

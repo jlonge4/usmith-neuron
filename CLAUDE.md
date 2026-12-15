@@ -32,6 +32,7 @@ usmith law       --campaign campaigns/<c> [--stats-c1 ... --stats-cb ...] [--chu
 usmith sweep     --preset qwen3-8b-dc --chunks 256 512 --max-running 8 16
 usmith brief     campaigns/<c> --direction ... --class kernel --nodes ... --base <sha> --host ... --cores ... --port ... --owns ...
 usmith lease     acquire|check|release|show --cores <pair> --port <p> --owner <name> [--mem-gb N]
+usmith memguard  status|drop|watch|wait [DIRS] [--high-gib 80]   # pod memory cap: drop file page cache on device hosts
 usmith bench     --url ... --label usmith --cores 8 --concurrency 1 --isl 1024 --osl 512
 usmith pareto    results.jsonl --engine usmith --baselines vllm-neuron sglang-neuron
 usmith gates     campaigns/<c> [--milestone] [--review-passed yes --review-notes "..."]

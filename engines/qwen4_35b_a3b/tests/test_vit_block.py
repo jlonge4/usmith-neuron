@@ -14,7 +14,6 @@ pytest.importorskip("nkilib.core.attention.attention_cte", reason="needs nkilib"
 import ml_dtypes
 
 from engines.qwen4_35b_a3b.kernels.vit import (
-    fold_q_scale,
     k_attn,
     k_embed,
     k_merger,
@@ -101,11 +100,11 @@ def test_vit_attention_ranks_sum_to_tp1(lens):
     total = np.zeros((S, D), np.float32)
     for r in range(TP):
         s = shard_weights(CFG, w, TP, r)
-        wq, bq = fold_q_scale(s["v0.qkv_w"], s["v0.qkv_b"], hr, d)
+        wq, bq = s["v0.qkv_w"], s["v0.qkv_b"]
         bo = w["v0.proj_b"] if r == 0 else np.zeros(D)
         out = nki.simulate(k_attn)(
             xp[None], bf(wq), bf(bq)[None], w["v0.norm1_w"][None], w["v0.norm1_b"][None],
-            bf(cp)[None], bf(sp)[None], bmin, bmax, np.ascontiguousarray(s["v0.proj_w"]), bf(bo)[None],
+            cp[None], sp[None], bmin, bmax, np.ascontiguousarray(s["v0.proj_w"]), bf(bo)[None],
             heads=hr, d=d, packed=packed)
         total += f32(out)[0]
     got = total[:n] + f32(x)

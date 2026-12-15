@@ -2,10 +2,9 @@
 
 ## Phase
 
-Step 0 done on CPU, 2026-12-15: all 8 references inspected (REFERENCES.md, `init_refs.json`) and the
-encoder entitled at every layout. The human answered the step 0 questions the same day (Decisions below).
-Main (with PR #26's measured collective latency) is merged in. The 27-block TP8 encoder matches
-transformers in `nki.simulate` within bf16 rounding; NEFF build and device tools are ready. No device work yet.
+Device phase on trn2.3xlarge, TP8 LNC1, 2026-12-15. The 27-block encoder NEFF passes the image-embedding
+gate (Decision 6) on all 3 test images. It runs one 784-patch image in 14.22 ms against a 3.93 ms floor.
+Step 0 and the CPU phase are done (CPU history in `CHANGELOG.md`). Next: profile and speed.
 
 ## Decisions (human, 2026-12-15)
 
@@ -22,79 +21,78 @@ transformers in `nki.simulate` within bf16 rounding; NEFF build and device tools
 4. Merger MLP: two matmuls with the erf GELU between them (option b). An output-width option in the
    vendored nkilib MLP would touch about 6 files and 3000 lines (tile info, projection, tensor IO,
    allocation, validation), so the fallback was used. Details in engine NOTES.md.
-5. Link bandwidth: measure it in the next device session (plan below).
+5. Link bandwidth: measured 2026-12-15, 78 GB/s per rank (Device results).
+6. Image-embedding gate (goal 2): the text rule (`usmith.logits_gate.fp32_rule`) per image over its 196 rows:
+   device median and p90 rel L2 vs fp32 HF no worse than bf16 HF's, and all 8 ranks identical.
 
 ## Entitlement (trn2-lnc1; `usmith entitle --phase vision`, outputs in `entitle/`)
 
 One image is 448x448 = 784 patches (196 tokens). Floors are for the busiest core. Roofs: BW 311 GB/s
-measured, P 78.6 TF/s spec, link 640 GB/s spec, collective latency measured in-kernel at TP8 LNC1
-(all_reduce 9.45 us, all_gather 4.75 us per op, `methodology/hw/trn2-lnc1.md`). Rerun 2026-12-15.
+measured, P 78.6 TF/s spec, link 78 GB/s measured (ring model, bf16 all-reduce of 1.8 MB), collective
+latency all_reduce 9.45 us, all_gather 4.75 us (`methodology/hw/trn2-lnc1.md`). Rerun 2026-12-15.
 
-| layout | images | floor_ideal | W/core | Q mandatory/core | collectives | was (8 us AR) |
+| layout | images | floor_ideal | W/core | Q mandatory/core | collectives | at 640 GB/s spec |
 |---|---|---|---|---|---|---|
-| TP8 (2 heads/rank) | 1 | **1.99 ms** | 94.4 GFLOP | 120 MB | 0.79 ms (55 all-reduce) | 1.91 ms |
-| replicated (TP1 x 8) | 1 | 9.38 ms | 735.8 GFLOP | 893 MB | 0.01 ms | 9.37 ms |
-| TP8 | 4 | **6.40 ms** | 377.6 GFLOP | 120 MB | 1.60 ms | 6.32 ms |
-| replicated (1 image/core) | 4 | 9.38 ms | 735.8 GFLOP | 893 MB | 0.01 ms | 9.37 ms |
-| TP4 x 2 | 4 | 5.72 ms | 372.1 GFLOP | 230 MB | 0.99 ms | 5.64 ms |
-| TP2 x 4 (out of scope) | 4 | 5.38 ms | 369.3 GFLOP | 451 MB | 0.68 ms | 5.30 ms |
+| TP8 (2 heads/rank) | 1 | **3.93 ms** | 94.4 GFLOP | 120 MB | 2.73 ms | 1.99 ms |
+| TP4 x 2 | 1 | 4.79 ms | 186.0 GFLOP | 230 MB | 2.43 ms | |
+| replicated (TP1 x 8) | 1 | 9.44 ms | 735.8 GFLOP | 893 MB | 0.08 ms | 9.38 ms |
+| TP8 | 4 | 14.15 ms | 377.6 GFLOP | 120 MB | 9.35 ms | 6.40 ms |
+| TP4 x 2 | 4 | 9.06 ms | 372.1 GFLOP | 230 MB | 4.33 ms | 5.72 ms |
+| TP2 x 4 (out of scope) | 4 | 6.51 ms | 369.3 GFLOP | 451 MB | 1.82 ms | 5.38 ms |
 
-- TP8 at 1 image: TE 1.20 ms plus collectives 0.79 ms. Collectives are 40% of it, and their byte term
-  still uses the spec link bandwidth.
-- Replicated beats TP8 only at 6 or more simultaneous images. The ranking of layouts did not change.
-- Risks: per-rank matmuls are narrow (qkv 432 columns, fc1 538, proj 144 rows); 784 is not a multiple of 128.
+- TP8 still wins at 1 image, but collectives are now 70% of its floor.
+- At 4 images TP8 is now the worst layout and TP2 x 4 the best (question below).
 
-## CPU kernel phase (details in CHANGELOG.md)
+## Device results (2026-12-15, `vit_device.py`, 3 synthetic 448x448 images, fp32 cos/sin build)
 
-The 27-block TP8 encoder (`kernels/vit.py`, nkilib kernels) matches transformers fp32 in `nki.simulate` at
-1.13e-2 rel err (transformers bf16: 1.14e-2). NEFF entry `vision_encode` is in `kernels/vit_step.py`.
+Gate: rel L2 vs fp32 transformers over 196 rows, median / p90; all 8 ranks identical on every image.
+
+| image | device | bf16 transformers | result |
+|---|---|---|---|
+| 0 shapes | 2.09e-2 / 1.067e-1 | 2.72e-2 / 1.282e-1 | PASS |
+| 1 checker + text | 1.59e-2 / 6.27e-2 | 2.27e-2 / 7.74e-2 | PASS |
+| 2 texture | 1.95e-2 / 4.28e-2 | 2.11e-2 / 4.73e-2 | PASS |
+
+- Numerics needed: fp32 row-parallel partials and all-reduces (one message per [784, 1152]), an fp32 residual
+  stream, no q-scale fold, RoPE in fp32 outside nkilib `qkv`, and fp32 cos/sin inputs. With bf16 cos/sin
+  image 2 fails (p90 5.12e-2). History in `TACTICS.md` and engine NOTES.md.
+- Time (`nrt_time_tp`, 50 runs): 27 blocks 14.22 ms median; per block 499 us ((L8 - L4) / 4: 1.24, 1.73,
+  2.74, 4.73 ms at 1, 2, 4, 8 blocks); fixed part (embed, merger, launch) about 0.74 ms. With bf16
+  all-reduces a block is about 370 us (4 blocks 2.22 ms), but that build fails the gate.
+- Per-block floor is about 145 us (TE 44 us, two bf16 all-reduces 100 us). The fp32 all-reduces alone
+  price at about 180 us per block on the measured link.
+- Link (`vit_cc.py`, chains of 16 vs 1): bf16 all_reduce 295 KB 18.5 us, 1.8 MB 49.7 us; all_gather 1.8 MB
+  23.1 us, 3.6 MB 39.7 us; the 7.2 MB all_gather NEFF fails at run time (NRT_STATUS 2).
+- Compile: 27 blocks about 25 s, NEFF 1.9 MB.
 
 ## Gates
 
-`pytest -q tests` 155 passed, 6 skipped; `ruff check .` and `usmith lint` (kernels) clean. Engine tests with
-nkilib on PYTHONPATH: 39 passed, 5 skipped. Golden venv: `test_vision_golden.py`, `test_vision_encoder.py` and
-`test_vision_export.py` pass. The campaign gates have not been run.
-
-## Next device session plan (encoder; tools on this branch, all untested on device)
-
-1. Lease the 8 cores and a port. Text export first, then
-   `python -m engines.qwen4_35b_a3b.vision_export export <model> <ex>` (adds `rank*/vision/`, manifest `vision`).
-2. `vision_export neff <ex> --blocks 2`, then the 27-block NEFF. Record compile time, NEFF size and memory.
-3. `vit_device golden <model> g.npz <3 images, 448x448>` in the torch venv, then
-   `vit_device device <ex> g.npz <work> --run <nrt_run_tp>`. Proposed gate (Question 1): rel L2 vs fp32
-   HF <= 1.5 x bf16 HF vs fp32, all 8 ranks identical.
-4. Profile one 784-patch image against the 1.99 ms entitlement; measure all-reduce at 1.8 MB and the link
-   bandwidth (all-gather 7.2 MB) and write them to `roofs.json`.
-
-## Serving (branch qwen4-vision-serve, CPU only, untested on device)
-
-Done: Rust preprocessing (bit-exact with HF on PNG and JPEG, libjpeg-turbo), M-RoPE, `vision=True` step
-programs, chat API (text-only Qwen4 manifests too) with image_url data: URLs, encoder cache keyed by image
-hash, nrt encoder call. 448x448 only. Bench recipe:
-
-1. Text export with `mm` (campaign has `vision_config.json`): `usmith export campaigns/qwen4-35b-a3b-vision
-   --model-path <model> -o <ex>`, then `vision_export export <model> <ex>` and `vision_export neff <ex>`.
-2. Step NEFFs (vision sources follow from manifest `mm`): `python -m engines.qwen4_35b_a3b.build_neffs <ex>
-   decode1|decode8|prefill1024|mixed8`, each copied to `<ex>/neff/`.
-3. Lease 8 cores and a port. `NEURON_RT_ROOT_COMM_ID=127.0.0.1:62182 usmith-serve --executor nrt
-   --manifest <ex>/manifest.json --host 127.0.0.1 --port <p>` (`--features neuron`; cmake builds libjpeg-turbo).
-4. Client (vllm 0.32; flags read from vllm source, confirm with `vllm bench serve --help`), for c in 1 4 8:
-   `vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --host 127.0.0.1 --port <p>
-   --model Qwen/Qwen4-35B-A3B --tokenizer <model> --dataset-name random-mm --random-input-len 128
-   --random-output-len 256 --random-range-ratio 0 --random-mm-base-items-per-request 1
-   --random-mm-num-mm-items-range-ratio 0 --random-mm-limit-mm-per-prompt '{"image": 1, "video": 0}'
-   --random-mm-bucket-config '{(448, 448, 1): 1.0}' --ignore-eos --max-concurrency $c
-   --num-prompts $((c * 16)) --save-result --result-filename usmith_c$c.json`
-   The prompt is 128 text + 196 image tokens plus the chat format (~25 tokens); usage reports the exact
-   count. Run the same command against the vllm-neuron baseline.
+`pytest -q tests` 165 passed, 8 skipped; `ruff check .` and `usmith lint` (kernels) clean. Engine tests with
+nkilib on PYTHONPATH: 45 passed, 5 skipped. Device: image-embedding gate PASS (above). `usmith gates` for a
+milestone has not been run (no speed claim yet).
 
 ## Next directions (encoder; serving side is on branch qwen4-vision-serve)
 
-- Program and NEFF tensor names are fixed for the serving agent: inputs pixels, pos_idx, pos_w, cos, sin
-  (cos/sin bf16 in the NEFF), output image_embeds. Changes go through the coordinator first.
-- After the device check: specialize the encoder against its profile (largest loss first).
+- Profile the 2-block NEFF (`neuron-explorer capture -r 8`) and attribute the 499 us block against 145 us.
+- Cut the fp32 all-reduce cost while keeping the gate: bf16 all-reduce with an fp32 residual only, or
+  all-reduce in bf16 with fp32 accumulation; each candidate is re-gated on all 3 images.
+- Program and NEFF tensor names are fixed for the serving agent: inputs pixels, pos_idx, pos_w, cos, sin,
+  output image_embeds. The passing build takes cos/sin fp32 (`vision_export export --rope-dtype fp32`,
+  the manifest's `vision.inputs` says so); the code default is still bf16 until the coordinator agrees.
+
+## Serving (branch qwen4-vision-serve)
+
+Done on CPU: Rust preprocessing bit-exact with HF on PNG and JPEG (libjpeg-turbo), M-RoPE, `vision=True`
+step programs, chat API (text-only Qwen4 manifests too) with image_url data: URLs, encoder cache keyed by
+image hash, nrt encoder call. 448x448 only. Device: in progress on the single-request image chat.
+Bench recipe (vllm 0.32 flags read from source; confirm with `--help`), c in 1 4 8:
+`vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --host 127.0.0.1 --port <p>
+--model Qwen/Qwen4-35B-A3B --tokenizer <model> --dataset-name random-mm --random-input-len 128
+--random-output-len 256 --random-range-ratio 0 --random-mm-base-items-per-request 1
+--random-mm-num-mm-items-range-ratio 0 --random-mm-limit-mm-per-prompt '{"image": 1, "video": 0}'
+--random-mm-bucket-config '{(448, 448, 1): 1.0}' --ignore-eos --max-concurrency $c --num-prompts $((c*16))`
 
 ## Questions for the human
 
-1. Image-embedding gate for goal 2 is not defined. Proposed: device rel L2 vs fp32 HF no worse than
-   1.5 x the bf16 HF vs fp32 rel L2, per image (the logits gate keeps its own rule).
+1. Batched images: with the measured link, TP2 x 4 (6.51 ms) beats TP8 (14.15 ms) at 4 images. Decision 1
+   keeps TP8 for 1 image; should multi-image requests get a TP2 x 4 encoder later?

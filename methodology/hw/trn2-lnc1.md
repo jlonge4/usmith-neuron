@@ -28,3 +28,43 @@ Notes:
 * At decode sizes (1-8 rows), all_reduce costs about twice what all_gather costs.
 * At LNC1 TP8 the latency is above the trn2-lnc2 TP4 nccom-test records in `usmith/hw.py` (all_reduce 8.0 us, all_gather 3.3 us).
 * Campaign `roofs.json` uses the 1-row values (all_reduce 9.45e-6 s, all_gather 4.75e-6 s) as the decode latency floor.
+
+## Collective bandwidth at MB sizes (2026-12-15)
+
+`engines/qwen4_35b_a3b/vit_cc.py` builds the same kind of chain (bf16 SBUF tiles, two ping-pong buffers) at
+the vision encoder's message sizes. Per-op time = (median at N=16 minus median at N=1) / 15, `nrt_time_tp
+NEFF 8 50 1 0`, 3 repeats. The ring model fits time = alpha + 2 (p-1)/p S / bw for all_reduce and
+alpha + (p-1)/p S / bw for all_gather, with p = 8, S the full message, alpha from the table above.
+
+| op | message | per op | S / time | ring-model link bw |
+|---|---|---|---|---|
+| all_reduce [128, 1152] | 295 KB | 18.5 us | 16 GB/s | 57 GB/s |
+| all_reduce [128, 7056] | 1.8 MB | 49.7 us | 36 GB/s | 78 GB/s |
+| all_gather to [128, 7056] | 1.8 MB gathered | 23.1 us | 78 GB/s | 86 GB/s |
+| all_gather to [128, 14112] | 3.6 MB gathered | 39.7 us | 91 GB/s | 90 GB/s |
+| all_gather to [128, 28224] | 7.2 MB gathered | failed at run time (`NRT_STATUS` 2) | | |
+
+Notes:
+
+* The measured link is 80 to 90 GB/s per rank, about 1/7 of the 640 GB/s spec value in `usmith/hw.py`.
+* An 8-rank all_reduce of a 1.8 MB message costs about twice an all_gather of the same gathered size, as the
+  ring model predicts.
+* The 7.2 MB all_gather NEFF compiled but failed at run time with `NRT_STATUS` 2. Its gather target is
+  56 KB per partition, which fits in SBUF, so the cause is not known yet.
+
+## Host memory: file page cache counts against the pod cap (2026-12-15)
+
+The trn2.3xlarge device hosts run in a pod with a memory cap of about 118 GiB. Two hosts were killed
+on 2026-12-15 during logits-gate runs: one reported `WorkloadInterrupted-143-TerminationByKubelet`,
+and an earlier one `MemoryCapExceeded`. A watcher on the next host logged the cgroup v2 counter
+(`/sys/fs/cgroup/memory.current`) during the same job:
+
+- each `nrt_run_tp` run re-reads the 70 GB weight export, and the counter climbed to 96 to 102 GiB
+  with only a few GiB of process memory; almost all of it was file page cache;
+- evicting the export's files from the page cache (`posix_fadvise(..., POSIX_FADV_DONTNEED)`) brought
+  it back to 55 to 67 GiB, and to about 6.5 GiB when the whole work directory was evicted;
+- the cgroup's own `memory.max` reads `max` inside the container, so the cap is not visible there,
+  and `free -g` "available" counts page cache as free, so a guard on it does not see the risk.
+
+Rule: on device hosts, run `usmith memguard watch <work dirs> --high-gib 80` for the whole session, and
+gate heavy steps (goldens, compiles, `nrt_run_tp`) with `usmith memguard wait`.

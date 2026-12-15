@@ -6,11 +6,12 @@ runs on nkilib kernels; the step all-reduces each returned partial and adds the 
 * ``embed`` (replicated): nkilib ``qkv`` (no norm, BSD) as the patch-embed GEMM + bias [1536 -> 1152], then
   ``pos_embed_rows`` (new): 4 bilinear taps of the position table per patch, gathered by indirect DMA.
 
-* ``attn_partial``: nkilib ``qkv`` (LayerNorm fused, bias, 2D RoPE fused from host cos/sin [1, S, 72]) ->
-  split into q / k / v [2, S, 72] -> nkilib ``attention_cte`` (non-causal, per-image ``bound_min`` /
-  ``bound_max``) -> nkilib ``output_projection_cte`` (BNSd) + proj bias. The 72^-0.5 score scale is folded
-  into the q columns of the qkv weight and bias (``attention_cte`` with bounds requires scale 1.0;
-  ``fold_q_scale``).
+* ``attn_partial``: nkilib ``qkv`` (LayerNorm fused, bias) -> split into q / k / v [2, S, 72] with the 2D
+  RoPE applied in fp32 from host cos/sin [S, 72] -> nkilib ``attention_cte`` (non-causal, per-image ``bound_min`` /
+  ``bound_max``) -> nkilib ``output_projection_cte`` (BNSd) + proj bias. The weights are the checkpoint's
+  (no scale folded in: re-rounding the scaled q weights to bf16 raised the 27-block p90 error from 3.7e-2 to
+  4.5e-2 on real weights). One image: ``attention_cte(scale=72^-0.5)``. Packed with bounds, which requires
+  scale 1.0: q is scaled in SBUF while it is split out.
 * the MLP: the vendored nkilib CTE MLP (``vit_mlp.mlp``), non-gated, LayerNorm fused, tanh GELU.
 * ``merger_partial``: ``layernorm_rows`` (1152 per patch; new), a free [n, 1152] -> [n/4, 4608] view,
   nkilib ``qkv`` (no norm, BSD) as fc1 + bias, ``gelu_rows`` (erf GELU; new), ``output_projection_cte``
@@ -19,7 +20,8 @@ runs on nkilib kernels; the step all-reduces each returned partial and adds the 
 
 Row-parallel bias (proj, fc2, merger fc2) is the real bias on rank 0 and zeros elsewhere, so the
 all-reduce adds it once. Packed lengths with bounds are padded to a multiple of 128 (``pad_len``); pad
-rows get bounds [0, 0) and are dropped. Neuron host only: imports nki.
+rows get bounds [0, 0) and are dropped. Row-parallel partials can come out in fp32 (``out_dtype``) so the
+all-reduce sums unrounded partials. Neuron host only: imports nki.
 """
 from __future__ import annotations
 
@@ -62,15 +64,6 @@ def pad_len(n: int) -> int:
     return -(-n // P) * P
 
 
-def fold_q_scale(w_qkv, b_qkv, heads: int, d: int):
-    """Host: multiply the q columns of a rank's [H, 3*h*d] qkv weight and [3*h*d] bias by d^-0.5."""
-    w, b = w_qkv.astype("float32").copy(), b_qkv.astype("float32").copy()
-    s = d ** -0.5
-    w[:, :heads * d] *= s
-    b[..., :heads * d] *= s
-    return w, b
-
-
 def layernorm_rows(x, g, b, out, n, H, name):
     """out[r] = (x[r] - mean) / sqrt(var + eps) * g + b over H, rows tiled by 128. x, out [n, H] HBM; g, b [1, H]."""
     gt = nl.ndarray((P, H), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_g")
@@ -106,42 +99,83 @@ def gelu_rows(x, out, n, F, name):
         nisa.dma_copy(dst=out[r0:r0 + tt, 0:F], src=ot)
 
 
-def attn_partial(x, w_qkv, b_qkv, g1, b1, cos, sin, bmin, bmax, w_o, b_o, heads, d, packed: bool, name="attn"):
+def _rope_rows(src, c0, r0, tl, d, cs, sn, scale, dst, dt, tag):
+    """dst[r0:r0+tl] = rope(src[r0:r0+tl, c0:c0+d]) * scale, in fp32, rounded once to ``dt`` (as HF's vision
+    RoPE: q and k upcast, rotated with fp32 cos/sin, cast back). cs, sn: fp32 SBUF [tl, d] for these rows."""
+    h = d // 2
+    xb = nl.ndarray((tl, d), dtype=dt, buffer=nl.sbuf, name=f"{tag}_xb")
+    nisa.dma_copy(dst=xb, src=src[r0:r0 + tl, c0:c0 + d])
+    x = nl.ndarray((tl, d), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_x")
+    nisa.tensor_copy(dst=x, src=xb)
+    y = nl.ndarray((tl, d), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_y")
+    nisa.tensor_tensor(y, x, cs, nl.multiply)
+    r = nl.ndarray((tl, d), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_r")
+    nisa.tensor_tensor(r[0:tl, 0:h], x[0:tl, h:d], sn[0:tl, 0:h], nl.multiply)   # rotate_half: [-x2, x1]
+    nisa.tensor_tensor(r[0:tl, h:d], x[0:tl, 0:h], sn[0:tl, h:d], nl.multiply)
+    nisa.tensor_tensor(y[0:tl, h:d], y[0:tl, h:d], r[0:tl, h:d], nl.add)
+    nisa.tensor_tensor(y[0:tl, 0:h], y[0:tl, 0:h], r[0:tl, 0:h], nl.subtract)
+    o = nl.ndarray((tl, d), dtype=dt, buffer=nl.sbuf, name=f"{tag}_o")
+    nisa.tensor_scalar(o, y, op0=nl.multiply, operand0=scale)
+    nisa.dma_copy(dst=dst, src=o)
+
+
+def attn_partial(x, w_qkv, b_qkv, g1, b1, cos, sin, bmin, bmax, w_o, b_o, heads, d, packed: bool, name="attn",
+                 out_dtype=None):
     """One rank's attention-branch partial [1, S, H] (before the all-reduce and residual).
 
-    x [1, S, H] bf16; w_qkv [H, 3*h*d] (q columns pre-scaled); b_qkv [1, 3*h*d]; g1, b1 [1, H];
-    cos, sin [1, S, d]; bmin, bmax [h, S, 1] int32 (used when ``packed``); w_o [h*d, H]; b_o [1, H]."""
+    x [1, S, H] bf16; w_qkv [H, 3*h*d]; b_qkv [1, 3*h*d]; g1, b1 [1, H]; cos, sin [1, S, d] (fp32 for the
+    fp32 RoPE); bmin, bmax [h, S, 1] int32 (used when ``packed``); w_o [h*d, H]; b_o [1, H].
+
+    nkilib ``qkv`` does LN + projection + bias only; RoPE runs here in fp32 while q and k are split out
+    (nkilib's fused RoPE rotates in bf16, which put the 27-block p90 error over bf16 transformers')."""
     _, S, _ = x.shape
     with lib(f"{name}_qkv"):
         qkv_o = qkv(x, w_qkv, output_layout=QKVOutputLayout.BSD, bias=b_qkv, fused_norm_type=NormType.LAYER_NORM,
-                    gamma_norm_weights=g1, layer_norm_bias=b1, norm_eps=EPS, fused_rope=True, cos_cache=cos,
-                    sin_cache=sin, d_head=d, num_q_heads=heads, num_kv_heads=heads)
+                    gamma_norm_weights=g1, layer_norm_bias=b1, norm_eps=EPS)
     qkv2 = qkv_o.reshape((S, 3 * heads * d))
-    parts = []
-    for j, nm in enumerate(("q", "k", "v")):
-        t = nl.ndarray((heads, S, d), dtype=x.dtype, buffer=nl.hbm, name=f"{name}_{nm}")
+    cos2, sin2 = cos.reshape((S, d)), sin.reshape((S, d))
+    sc = d ** -0.5
+    q, k, v = (nl.ndarray((heads, S, d), dtype=x.dtype, buffer=nl.hbm, name=f"{name}_{nm}") for nm in "qkv")
+    for hh in range(heads):
+        nisa.dma_copy(dst=v[hh, 0:S, 0:d], src=qkv2[0:S, (2 * heads + hh) * d:(2 * heads + hh + 1) * d])
+    for t_, r0 in enumerate(range(0, S, P)):
+        tl = min(P, S - r0)
+        cs = nl.ndarray((tl, d), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_cs{t_}")
+        sn = nl.ndarray((tl, d), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_sn{t_}")
+        if cos.dtype == nl.float32:
+            nisa.dma_copy(dst=cs, src=cos2[r0:r0 + tl, 0:d])
+            nisa.dma_copy(dst=sn, src=sin2[r0:r0 + tl, 0:d])
+        else:
+            cb = nl.ndarray((tl, d), dtype=cos.dtype, buffer=nl.sbuf, name=f"{name}_cb{t_}")
+            sb = nl.ndarray((tl, d), dtype=cos.dtype, buffer=nl.sbuf, name=f"{name}_sb{t_}")
+            nisa.dma_copy(dst=cb, src=cos2[r0:r0 + tl, 0:d])
+            nisa.dma_copy(dst=sb, src=sin2[r0:r0 + tl, 0:d])
+            nisa.tensor_copy(dst=cs, src=cb)
+            nisa.tensor_copy(dst=sn, src=sb)
         for hh in range(heads):
-            c0 = (j * heads + hh) * d
-            nisa.dma_copy(dst=t[hh, 0:S, 0:d], src=qkv2[0:S, c0:c0 + d])
-        parts.append(t)
-    q, k, v = parts
+            # the bounds path needs attention scale 1.0, so q carries the 72^-0.5 there
+            _rope_rows(qkv2, hh * d, r0, tl, d, cs, sn, sc if packed else 1.0, q[hh, r0:r0 + tl, 0:d], x.dtype,
+                       f"{name}_q{hh}_{t_}")
+            _rope_rows(qkv2, (heads + hh) * d, r0, tl, d, cs, sn, 1.0, k[hh, r0:r0 + tl, 0:d], x.dtype,
+                       f"{name}_k{hh}_{t_}")
     with lib(f"{name}_fa"):
-        o = attention_cte(q, k, v, scale=1.0, causal_mask=False, tp_q=True, tp_k=True,
+        o = attention_cte(q, k, v, scale=1.0 if packed else sc, causal_mask=False, tp_q=True, tp_k=True,
                           bound_min=bmin if packed else None, bound_max=bmax if packed else None)
     with lib(f"{name}_o"):
-        return output_projection_cte(o.reshape((1, heads, S, d)), w_o, b_o,
+        return output_projection_cte(o.reshape((1, heads, S, d)), w_o, b_o, output_dtype=out_dtype,
                                      attention_layout=OProjAttentionLayout.BNSd)
 
 
-def mlp_partial(x, g2, b2, w1, b1, w2, b2_fc, name="mlp"):
+def mlp_partial(x, g2, b2, w1, b1, w2, b2_fc, name="mlp", out_dtype=None):
     """One rank's MLP-branch partial [1, S, H]: LN2 + fc1 + bias + tanh GELU + fc2 + bias (rank-0 bias)."""
     with lib(name):
         return mlp(x, w1, w1, w2, normalization_weights_tensor=g2, normalization_bias_tensor=b2, up_proj_bias_tensor=b1,
                    down_proj_bias_tensor=b2_fc, activation_fn=ActFnType.GELU_Tanh_Approx,
-                   normalization_type=NormType.LAYER_NORM, skip_gate_proj=True, force_cte_mode=True, eps=EPS)[0]
+                   normalization_type=NormType.LAYER_NORM, skip_gate_proj=True, force_cte_mode=True, eps=EPS,
+                   output_dtype=out_dtype)[0]
 
 
-def merger_partial(x, g, b, w1, b1, w2, b2, merge: int = 2, name="merger"):
+def merger_partial(x, g, b, w1, b1, w2, b2, merge: int = 2, name="merger", out_dtype=None):
     """One rank's merger partial [1, n/m^2, out]: LN(1152) per patch, 2x2 view, fc1 + bias, erf GELU, fc2 + bias.
 
     x [n, H] bf16 (the residual after the last block); g, b [1, H]; w1 [m^2*H, F]; b1 [1, F]; w2 [F, out];
@@ -160,7 +194,7 @@ def merger_partial(x, g, b, w1, b1, w2, b2, merge: int = 2, name="merger"):
     gelu_rows(u.reshape((rows, F)), a, rows, F, f"{name}_gelu")
     d2 = _head_split(F)
     with lib(f"{name}_fc2"):
-        return output_projection_cte(a.reshape((1, rows, F // d2, d2)), w2, b2,
+        return output_projection_cte(a.reshape((1, rows, F // d2, d2)), w2, b2, output_dtype=out_dtype,
                                      attention_layout=OProjAttentionLayout.BSNd)
 
 

@@ -32,10 +32,8 @@ def test_kernel_weights_layout():
     assert set(ks[0]) == set(weight_names(cfg.depth))
     hd = cfg.shard(TP)["h"] * cfg.head_dim
     f = lambda a: np.asarray(a, np.float32)
-    # q columns pre-scaled by head_dim^-0.5, k and v unchanged
-    q = f(ks[0]["v0_qkv_w"])[:, :hd]
-    np.testing.assert_allclose(q, f(W["v0.qkv_w"][:, :hd].astype(ml_dtypes.bfloat16)) * cfg.head_dim ** -0.5,
-                               rtol=1e-2, atol=1e-2)
+    # the rank's q heads then k heads, the checkpoint's values (no scale folded in)
+    np.testing.assert_array_equal(ks[0]["v0_qkv_w"][:, :hd], W["v0.qkv_w"][:, :hd].astype(ml_dtypes.bfloat16))
     np.testing.assert_array_equal(ks[0]["v0_qkv_w"][:, hd:2 * hd],
                                   W["v0.qkv_w"][:, cfg.hidden:cfg.hidden + hd].astype(ml_dtypes.bfloat16))
     # row-parallel biases: rank 0 only, so the all-reduce adds them once

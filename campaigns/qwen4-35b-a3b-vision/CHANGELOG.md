@@ -1,8 +1,8 @@
-# CHANGELOG: qwen4-35b-a3b-vision
+# Qwen4-35B-A3B vision campaign: changelog
 
-History moved out of STATUS.md (the 100-line limit), verbatim.
+History moved out of STATUS.md (the 100-line limit), verbatim. Reasons for each change are in `TACTICS.md`.
 
-## 2026-12-15: encoder CPU kernel phase
+## 2026-12-15 CPU kernel phase (moved from STATUS)
 
 `usmith brief --phase vision` generated at 1b8a268. Kernels in `engines/qwen4_35b_a3b/kernels/vit.py`
 (nkilib from nki-library 7c9c5314a9 on PYTHONPATH), NKI 0.7.0b1 simulator, bf16, TP8 ranks summed:

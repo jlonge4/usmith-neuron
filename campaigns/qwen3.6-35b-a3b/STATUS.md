@@ -38,7 +38,14 @@ nrt_time_tp zero-fills inputs (all tokens to the same experts): serve-test every
 ISL 1024 / OSL 512, 120 s (`bench/*_r3.jsonl`, T032; results table in the engine README):
 c=1 106.8 tok/s per user p50, TTFT p50 0.176 s; c=4 33.8, TTFT p50 0.39 s; c=8 32.4, TTFT p50 0.39 /
 p90 0.78 s, 253 tok/s total. Host 4.3 us per decode step, 8.5 ms per prefill/mixed step. Coherence:
-8/8 prompts identical seq vs concurrent. No HF accuracy gate, no baseline.
+8/8 prompts identical seq vs concurrent. No baseline.
+
+Logits gate (`engines/qwen3_6_35b_a3b/logits_gate.py`, rule in `usmith/logits_gate.py`): 512
+teacher-forced tokens of the checkpoint's README.md; path A prefill:1024 all rows, path B prefill:1024 on
+448 tokens then 64 decode:1 steps. Rule: device median and p90 logits rel L2 vs a layer-wise fp32 forward
+no worse than bf16 transformers', top-1 agreement with fp32 no lower. Not yet judged: the bf16 golden ran
+(67 s; text top-1 0.620) and A's prefill ran (h equal on all ranks), then the box was terminated by the
+platform during B's decode loop (2026-12-15). Each nrt_run_tp run reloads the 70 GB export (96-142 s).
 
 ## Kernels (engines/qwen3_6_35b_a3b/kernels)
 
@@ -83,8 +90,10 @@ length (`test_chunk_state_error_over_gdn_cte_floor`). The chunk rec state is in/
 2. Decode: keep activations/state in SBUF across a layer (vendored nkilib kernels, Apache header kept).
 3. A 4-row decode bucket (c=4 runs decode:8 today) or a cheaper decode:8.
 4. Decode attention: one attention call for all B rows (nkilib attention_tkg block-KV; d=256 check).
-5. Accuracy gates vs HF; a tuned vllm-neuron baseline for this model; prefill:2048/3072 builds.
+5. Run the logits gate to a verdict; a tuned vllm-neuron baseline for this model; prefill:2048/3072 builds.
 
 ## Questions for the human
 
-None.
+* `campaign.yaml` gate `gdn-golden` runs `engines/qwen38_27b/tests`, not the Qwen3.6 tests
+  (`qwen36-golden` runs those). Should it point at the Qwen3.6 DeltaNet tests
+  (`engines/qwen3_6_35b_a3b/tests/test_validate_gdn.py`) instead?
