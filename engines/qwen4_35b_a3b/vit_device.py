@@ -74,8 +74,7 @@ def golden(model_dir, out, images):
         cos, sin = rope_cos_sin(cfg, gh, gw)
         z |= {f"{j}.pixels": pix.numpy().astype(ml_dtypes.bfloat16).view(np.uint16), f"{j}.grid": np.array([gh, gw]),
               f"{j}.pos_idx": idx.astype(np.int32), f"{j}.pos_w": w.astype(np.float32),
-              f"{j}.cos": cos.astype(ml_dtypes.bfloat16).view(np.uint16),
-              f"{j}.sin": sin.astype(ml_dtypes.bfloat16).view(np.uint16), f"{j}.fp32": f32, f"{j}.bf16": b16}
+              f"{j}.cos": cos.astype(np.float32), f"{j}.sin": sin.astype(np.float32), f"{j}.fp32": f32, f"{j}.bf16": b16}
         print(f"image {j} {path}: grid {gh}x{gw}, {gh * gw} patches, {f32.shape[0]} tokens")
     z["images"] = np.array(len(images))
     np.savez(out, **z)
@@ -94,6 +93,15 @@ def embedding_gate(dev, bf16, fp32, ranks_same: bool):
 
 def _from_bf16(path) -> np.ndarray:
     return (np.fromfile(path, np.uint16).astype(np.uint32) << 16).view(np.float32)
+
+
+def _as_spec(a: np.ndarray, dtype: str) -> np.ndarray:
+    """A golden input in the NEFF's dtype. The golden stores bf16 as uint16 bits."""
+    import ml_dtypes
+    if a.dtype == np.uint16:
+        a = (a.astype(np.uint32) << 16).view(np.float32)
+    t = {"bf16": ml_dtypes.bfloat16, "fp32": np.float32, "int32": np.int32}[dtype]
+    return a.astype(t)
 
 
 def device(export_dir, gold, work, run_bin, neff=None):
@@ -116,7 +124,7 @@ def device(export_dir, gold, work, run_bin, neff=None):
             a = g[f"{j}.{spec['name']}"]
             if list(a.shape) != spec["shape"]:
                 raise SystemExit(f"image {j}: {spec['name']} {list(a.shape)}, the NEFF takes {spec['shape']}")
-            (d / f"{spec['name']}.bin").write_bytes(np.ascontiguousarray(a).tobytes())
+            (d / f"{spec['name']}.bin").write_bytes(np.ascontiguousarray(_as_spec(a, spec['dtype'])).tobytes())
         out = work / f"img{j}_out"
         out.mkdir(parents=True, exist_ok=True)
         t = time.time()

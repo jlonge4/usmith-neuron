@@ -31,3 +31,14 @@ def test_gate_fails_when_ranks_differ_or_nan():
     dev, bf16, fp32 = _case(0.5e-2)
     dev[3, 7] = np.nan
     assert not embedding_gate(dev, bf16, fp32, ranks_same=True)[0]
+
+
+def test_golden_inputs_cast_to_the_neff_dtype():
+    import ml_dtypes
+
+    from engines.qwen4_35b_a3b.vit_device import _as_spec
+    x = np.array([[0.1, -2.5]], np.float32)
+    bits = x.astype(ml_dtypes.bfloat16).view(np.uint16)
+    assert _as_spec(x, "fp32").dtype == np.float32
+    assert np.array_equal(_as_spec(bits, "fp32"), x.astype(ml_dtypes.bfloat16).astype(np.float32))
+    assert _as_spec(x, "bf16").dtype == ml_dtypes.bfloat16
