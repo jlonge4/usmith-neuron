@@ -13,8 +13,10 @@ Two phases, run in different environments:
         ``nrt_run_tp`` on 8 ranks, and reports per image: rel L2 vs fp32, the bf16-vs-fp32 rel L2 for scale,
         and whether the 8 ranks returned identical rows.
 
-The gate (goal 2, first half): device rel L2 vs fp32 no worse than 1.5 x the bf16 transformers rel L2 for
-every image.
+The gate (goal 2, first half; the text gate's rule, ``usmith.logits_gate.fp32_rule``): per image, over the
+196 embedding rows, the device's median and p90 rel L2 vs fp32 transformers are no worse than bf16
+transformers', and all 8 ranks return identical rows. (``fp32_rule``'s top-1 term is for logits and is not
+used here.)
 """
 from __future__ import annotations
 
@@ -79,6 +81,17 @@ def golden(model_dir, out, images):
     np.savez(out, **z)
 
 
+def embedding_gate(dev, bf16, fp32, ranks_same: bool):
+    """(passed, stats) for one image's embeddings [rows, 2048]."""
+    from usmith.logits_gate import fp32_rule
+    _, st = fp32_rule(dev, bf16, fp32)
+    st["ranks_same"] = bool(ranks_same)
+    st["nan"] = bool(np.isnan(dev).any())
+    passed = (st["dev_median"] <= st["bf16_median"] and st["dev_p90"] <= st["bf16_p90"] and ranks_same
+              and not st["nan"])
+    return passed, st
+
+
 def _from_bf16(path) -> np.ndarray:
     return (np.fromfile(path, np.uint16).astype(np.uint32) << 16).view(np.float32)
 
@@ -119,13 +132,12 @@ def device(export_dir, gold, work, run_bin):
         rows = [np.fromfile(o[0], np.uint16) for o in outs]
         same = all(np.array_equal(rows[0], x) for x in rows[1:])
         dev = _from_bf16(outs[0][0]).reshape(sec["output"]["shape"])
-        ref, b16 = g[f"{j}.fp32"], g[f"{j}.bf16"]
-        rel = float(np.linalg.norm(dev - ref) / np.linalg.norm(ref))
-        relb = float(np.linalg.norm(b16 - ref) / np.linalg.norm(ref))
-        good = rel <= 1.5 * relb and same and not np.isnan(dev).any()
+        good, st = embedding_gate(dev, g[f"{j}.bf16"], g[f"{j}.fp32"], same)
         ok &= good
-        print(f"image {j}: rel L2 vs fp32 {rel:.3e} (bf16 HF {relb:.3e}), ranks identical {same}, "
-              f"nrt_run_tp {dt:.1f} s: {'PASS' if good else 'FAIL'}")
+        print(f"image {j}: rel L2 vs fp32 over {st['n']} rows: device median {st['dev_median']:.3e} p90 "
+              f"{st['dev_p90']:.3e} max {st['dev_max']:.3e} | bf16 HF median {st['bf16_median']:.3e} p90 "
+              f"{st['bf16_p90']:.3e} max {st['bf16_max']:.3e}; rows worse than bf16 {st['worse']}; ranks identical "
+              f"{same}; nrt_run_tp {dt:.1f} s: {'PASS' if good else 'FAIL'}")
     print(f"GATE (image embeddings): {'PASS' if ok else 'FAIL'}")
     return ok
 

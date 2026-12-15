@@ -23,6 +23,8 @@ transformers in `nki.simulate` within bf16 rounding; NEFF build and device tools
    vendored nkilib MLP would touch about 6 files and 3000 lines (tile info, projection, tensor IO,
    allocation, validation), so the fallback was used. Details in engine NOTES.md.
 5. Link bandwidth: measure it in the next device session (plan below).
+6. Image-embedding gate (goal 2): the text rule (`usmith.logits_gate.fp32_rule`) per image over its 196 rows:
+   device median and p90 rel L2 vs fp32 HF no worse than bf16 HF's, and all 8 ranks identical.
 
 ## Entitlement (trn2-lnc1; `usmith entitle --phase vision`, outputs in `entitle/`)
 
@@ -83,8 +85,7 @@ nkilib on PYTHONPATH: 39 passed, 5 skipped. Golden venv: `test_vision_golden.py`
    `python -m engines.qwen4_35b_a3b.vision_export export <model> <ex>` (adds `rank*/vision/`, manifest `vision`).
 2. `vision_export neff <ex> --blocks 2`, then the 27-block NEFF. Record compile time, NEFF size and memory.
 3. `vit_device golden <model> g.npz <3 images, 448x448>` in the torch venv, then
-   `vit_device device <ex> g.npz <work> --run <nrt_run_tp>`. Proposed gate (Question 1): rel L2 vs fp32
-   HF <= 1.5 x bf16 HF vs fp32, all 8 ranks identical.
+   `vit_device device <ex> g.npz <work> --run <nrt_run_tp>` with the image-embedding gate (Decision 6).
 4. Profile one 784-patch image against the 1.99 ms entitlement; measure all-reduce at 1.8 MB and the link
    bandwidth (all-gather 7.2 MB) and write them to `roofs.json`.
 
@@ -96,5 +97,4 @@ nkilib on PYTHONPATH: 39 passed, 5 skipped. Golden venv: `test_vision_golden.py`
 
 ## Questions for the human
 
-1. Image-embedding gate for goal 2 is not defined. Proposed: device rel L2 vs fp32 HF no worse than
-   1.5 x the bf16 HF vs fp32 rel L2, per image (the logits gate keeps its own rule).
+None open.
