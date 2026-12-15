@@ -86,12 +86,13 @@ per block from `vit_counts.py` (simulator, NKI instructions and DMA bytes per pr
 
 ## Serving (branch qwen4-vision-serve)
 
-usmith-serve takes image chats (`/v1/chat/completions`, image_url data: URLs, 448x448 only): Rust preprocessing
-bit-exact with HF (PNG and JPEG), M-RoPE, `vision=True` step programs, encoder cache keyed by image hash.
-Device, 1 request (stop-sign test image described correctly): TTFT 0.272 s with encode, decode 76.4 tok/s,
-encode 53.6 ms per image in the server (the NEFF alone is 14.2 ms; the rest is host input writes and the
-host bounce of image_embeds). Bench: `vllm bench serve --backend openai-chat --dataset-name random-mm`, one
-448x448 image + 128 text tokens, OSL 256, c = 1/4/8; exact flags and results in `bench/`.
+usmith-serve takes image chats (image_url data: URLs, 448x448 only); preprocessing bit-exact with HF.
+Device bench 2026-12-15 (`bench/`; vllm 0.32 random-mm, 1 image + 128 text tokens, OSL 256, ignore_eos,
+tokens = completed x 256, 0 failed), p90 TTFT / TPOT / ITL / E2E, output tok/s:
+c=1 268.8 / 13.2 / 13.1 / 3631 ms, 70.7; c=4 564.4 / 27.2 / 24.1 / 7238 ms, 141.6;
+c=8 566.8 / 31.1 / 24.1 / 8254 ms, 248.0. Encode 18.9 ms per image in the server (NEFF 14.2 ms).
+Coherence (8 images): usage exact, streamed = non-streamed; ids equal sequential vs c=8 for 4 to 6 of 8,
+the rest diverge at token 12 to 58 (batch-1 vs decode_8 / mixed_8 programs).
 
 ## Questions for the human
 
