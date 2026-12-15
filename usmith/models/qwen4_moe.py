@@ -19,6 +19,14 @@ token and one all-gather of its output. ``hc_shard=False`` replicates them (no c
 
 Mixed programs take one packed ``ple_rows`` [chunk + B, 2048] (chunk rows first, as the engine packs
 ``tokens``).
+
+Image prompts (``enc_rows`` > 0, campaign qwen4-35b-a3b-vision): the programs also read the encoder cache
+``enc_cache`` [enc_rows, D] (the vision encoder's merged rows, written before the prompt's prefill) and
+take ``image_slots`` [n] (the cache row of each image placeholder position, ``enc_rows`` elsewhere) and
+``rope_positions`` [3, n] (M-RoPE T/H/W positions, ``engines.qwen4_35b_a3b.mrope``). ``embed_splice``
+replaces the embedding of every image position with its cache row before ``hc_expand``, and attention
+rotates by ``rope_positions``. ``positions`` keeps the KV positions. PLE hashes the placeholder token
+ids, as transformers does (``ple_input_ids = input_ids``).
 """
 from __future__ import annotations
 
@@ -43,6 +51,7 @@ class Qwen4Config(Qwen36Config):
     ple_dilation: int = 3               # = ngram_size
     output_gate: str = "sigmoid"
     hc_shard: bool = True
+    mrope_section: tuple[int, ...] = (11, 11, 10)  # interleaved T/H/W rotary frequencies (image prompts)
 
     @property
     def ple_state(self) -> int:
@@ -68,6 +77,7 @@ class Qwen4Config(Qwen36Config):
             ple_dim=data.get("ple_embed_dim") or data["hidden_size"],
             ple_conv_k=data.get("ple_conv_kernel_size", 4), ple_dilation=data.get("ngram_size", 3),
             output_gate=data.get("output_gate_type") or data.get("hidden_act", "silu"),
+            mrope_section=tuple((data.get("rope_parameters") or {}).get("mrope_section") or (11, 11, 10)),
         )
         kw.update(over)
         return cls(**kw)
@@ -151,7 +161,7 @@ def _ple(p: Program, cfg: Qwen4Config, lay: Layout, i: int, hyper: str, rows: st
 
 def _layer(p: Program, cfg: Qwen4Config, lay: Layout, i: int, hyper: str, n: int, *, decode: bool,
            pos: str, slots: str, tables: str, lengths: str | None, rows: str, rank: int = 0,
-           tag: str = "") -> str:
+           tag: str = "", rope_pos: str | None = None) -> str:
     L = f"l{i}"
 
     def N(s):
@@ -164,7 +174,7 @@ def _layer(p: Program, cfg: Qwen4Config, lay: Layout, i: int, hyper: str, n: int
         y = _gdn(p, cfg, lay, i, x, n, n if decode else None, tag=tag, gate=cfg.output_gate)
     else:
         y = _attention(p, cfg, lay, i, x, n, decode=decode, pos=pos, slots=slots, tables=tables,
-                       lengths=lengths, tag=tag)
+                       lengths=lengths, tag=tag, rope_pos=rope_pos, mrope_section=cfg.mrope_section)
     if lay.tp > 1:
         (y,) = p.call("all_reduce", [y], name=N("ar_attn"), world=lay.tp)
     (hyper,) = p.call("hc_inject", [hyper, y, inj], name=N("inj_attn"))
@@ -189,15 +199,32 @@ def _head(p: Program, cfg: Qwen4Config, lay: Layout, hyper: str, rank: int, name
            out_kinds=["output"])
 
 
-def _embed(p: Program, cfg: Qwen4Config, lay: Layout, tokens: str, name: str) -> str:
-    (h,) = p.call("embed", [tokens, "embed"], name=name, act_dtype=lay.dtype)
+def _embed(p: Program, cfg: Qwen4Config, lay: Layout, tokens: str, name: str, image_slots: str | None = None) -> str:
+    if image_slots:
+        (h,) = p.call("embed_splice", [tokens, "embed", image_slots, "enc_cache"], name=name, act_dtype=lay.dtype)
+    else:
+        (h,) = p.call("embed", [tokens, "embed"], name=name, act_dtype=lay.dtype)
     (hyper,) = p.call("hc_expand", [h], name=f"{name}_hc", streams=cfg.hc_count)
     return hyper
 
 
-def build_decode(cfg: Qwen4Config, lay: Layout, batch: int, rank: int = 0) -> Program:
+def _vision_inputs(p: Program, cfg: Qwen4Config, enc_rows: int, *rows: tuple[str, int, bool]):
+    """``enc_cache`` and, per (suffix, rows, has images), ``rope_positions<sfx>`` [3, rows] and
+    ``image_slots<sfx>`` [rows]."""
+    if enc_rows:
+        p.state("enc_cache", (enc_rows, cfg.hidden), "bf16")
+    for sfx, n, img in rows:
+        if enc_rows:
+            p.input(f"rope_positions{sfx}", (3, n), "int32")
+            if img:
+                p.input(f"image_slots{sfx}", (n,), "int32")
+    return (lambda s: f"rope_positions{s}" if enc_rows else None), (lambda s: f"image_slots{s}" if enc_rows else None)
+
+
+def build_decode(cfg: Qwen4Config, lay: Layout, batch: int, rank: int = 0, enc_rows: int = 0) -> Program:
     p = Program(f"qwen4.decode.B{batch}", "decode", {"batch": batch, "tp": lay.tp, "moe_layout": lay.moe_layout})
     _declare(p, cfg, lay, batches=(batch,))
+    rp, _ = _vision_inputs(p, cfg, enc_rows, ("", batch, False))
     p.input("tokens", (batch,), "int32")
     p.input("ple_rows", (batch, cfg.ple_dim), lay.dtype)
     p.input("positions", (batch,), "int32")
@@ -207,33 +234,35 @@ def build_decode(cfg: Qwen4Config, lay: Layout, batch: int, rank: int = 0) -> Pr
     h = _embed(p, cfg, lay, "tokens", "embed")
     for i in range(cfg.layers):
         h = _layer(p, cfg, lay, i, h, batch, decode=True, pos="positions", slots="slots",
-                   tables="block_tables", lengths="seq_lens", rows="ple_rows", rank=rank)
+                   tables="block_tables", lengths="seq_lens", rows="ple_rows", rank=rank, rope_pos=rp(""))
     _head(p, cfg, lay, h, rank)
     return p
 
 
-def build_prefill(cfg: Qwen4Config, lay: Layout, chunk: int, rank: int = 0) -> Program:
+def build_prefill(cfg: Qwen4Config, lay: Layout, chunk: int, rank: int = 0, enc_rows: int = 0) -> Program:
     p = Program(f"qwen4.prefill.C{chunk}", "prefill", {"chunk": chunk, "tp": lay.tp, "moe_layout": lay.moe_layout})
     _declare(p, cfg, lay, batches=(0,))
+    rp, isl = _vision_inputs(p, cfg, enc_rows, ("", chunk, True))
     p.input("tokens", (chunk,), "int32")
     p.input("ple_rows", (chunk, cfg.ple_dim), lay.dtype)
     p.input("positions", (chunk,), "int32")
     p.input("slots", (chunk,), "int32")
     p.input("block_table", (lay.max_pages_per_seq,), "int32")
-    h = _embed(p, cfg, lay, "tokens", "embed")
+    h = _embed(p, cfg, lay, "tokens", "embed", isl(""))
     for i in range(cfg.layers):
         h = _layer(p, cfg, lay, i, h, chunk, decode=False, pos="positions", slots="slots",
-                   tables="block_table", lengths=None, rows="ple_rows", rank=rank)
+                   tables="block_table", lengths=None, rows="ple_rows", rank=rank, rope_pos=rp(""))
     (last,) = p.call("take_last", [h], name="take_last")
     _head(p, cfg, lay, last, rank)
     return p
 
 
-def build_mixed(cfg: Qwen4Config, lay: Layout, batch: int, chunk: int, rank: int = 0) -> Program:
+def build_mixed(cfg: Qwen4Config, lay: Layout, batch: int, chunk: int, rank: int = 0, enc_rows: int = 0) -> Program:
     """B decode rows and one prefill chunk in one program (two paths, as Qwen3.6's)."""
     p = Program(f"qwen4.mixed.B{batch}C{chunk}", "mixed", {"batch": batch, "chunk": chunk, "tp": lay.tp,
                                                           "moe_layout": lay.moe_layout})
     _declare(p, cfg, lay, batches=(batch, 0))
+    rp, isl = _vision_inputs(p, cfg, enc_rows, ("_dec", batch, False), ("_chunk", chunk, True))
     p.input("tokens_dec", (batch,), "int32")
     p.input("positions_dec", (batch,), "int32")
     p.input("slots_dec", (batch,), "int32")
@@ -248,12 +277,14 @@ def build_mixed(cfg: Qwen4Config, lay: Layout, batch: int, chunk: int, rank: int
     (rows_c,) = p.call("take_rows", ["ple_rows"], name="ple_rows_chunk", start=0, count=chunk)
     (rows_d,) = p.call("take_rows", ["ple_rows"], name="ple_rows_dec", start=chunk, count=batch)
     hd = _embed(p, cfg, lay, "tokens_dec", "embed_dec")
-    hc = _embed(p, cfg, lay, "tokens_chunk", "embed_chunk")
+    hc = _embed(p, cfg, lay, "tokens_chunk", "embed_chunk", isl("_chunk"))
     for i in range(cfg.layers):
         hd = _layer(p, cfg, lay, i, hd, batch, decode=True, pos="positions_dec", slots="slots_dec",
-                    tables="block_tables_dec", lengths="seq_lens_dec", rows=rows_d, rank=rank)
+                    tables="block_tables_dec", lengths="seq_lens_dec", rows=rows_d, rank=rank,
+                    rope_pos=rp("_dec"))
         hc = _layer(p, cfg, lay, i, hc, chunk, decode=False, pos="positions_chunk", slots="slots_chunk",
-                    tables="block_table_chunk", lengths=None, rows=rows_c, rank=rank, tag="c")
+                    tables="block_table_chunk", lengths=None, rows=rows_c, rank=rank, tag="c",
+                    rope_pos=rp("_chunk"))
     _head(p, cfg, lay, hd, rank, name="logits_dec")
     (last,) = p.call("take_last", [hc], name="take_last_chunk")
     _head(p, cfg, lay, last, rank, name="logits_chunk", tag="c")
