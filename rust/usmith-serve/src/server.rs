@@ -198,6 +198,7 @@ async fn completions(
         max_tokens: req.max_tokens,
         return_ids: req.return_token_ids,
         include_usage: req.stream_options.unwrap_or_default().include_usage,
+        think: false,
     };
     submit(s, ids, None, req.ignore_eos, req.stream, opts).await
 }
@@ -210,6 +211,20 @@ struct Out {
     max_tokens: usize,
     return_ids: bool,
     include_usage: bool,
+    /// Chat with thinking on: the prompt ends in `<think>`, so the text up to the first `</think>` is
+    /// returned as `reasoning_content` and the rest as `content` (vLLM's reasoning-parser fields).
+    think: bool,
+}
+
+const THINK_END: &str = "</think>";
+
+/// Split generated text into (reasoning, content) at the first `</think>`. Without one, all of it is
+/// reasoning (the request ran out of tokens while thinking).
+pub fn split_reasoning(text: &str) -> (String, String) {
+    match text.split_once(THINK_END) {
+        Some((r, c)) => (r.trim().to_string(), c.trim_start().to_string()),
+        None => (text.trim().to_string(), String::new()),
+    }
 }
 
 async fn submit(s: AppState, ids: Vec<i32>, mm: Option<MmPrompt>, ignore_eos: bool, stream: bool, o: Out) -> Response {
@@ -411,6 +426,7 @@ async fn chat_completions(
         max_tokens,
         return_ids: req.return_token_ids,
         include_usage: req.stream_options.unwrap_or_default().include_usage,
+        think: effort != "off",
     };
     submit(s, ids, mmp, req.ignore_eos, req.stream, opts).await
 }
@@ -442,7 +458,11 @@ async fn collect(
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     let fin = finish_reason(&o, toks.len());
-    let mut choice = if o.chat {
+    let mut choice = if o.chat && o.think {
+        let (reasoning, content) = split_reasoning(&text);
+        json!({"index": 0, "message": {"role": "assistant", "content": content, "reasoning_content": reasoning},
+               "finish_reason": fin})
+    } else if o.chat {
         json!({"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": fin})
     } else {
         json!({"index": 0, "text": text, "finish_reason": fin})
@@ -471,6 +491,8 @@ struct StreamState {
     phase: Phase,
     n: usize,
     dec: StreamDecoder,
+    /// Chat with thinking: still before `</think>`.
+    reasoning: bool,
 }
 
 fn token_stream(
@@ -486,6 +508,7 @@ fn token_stream(
         phase: Phase::Streaming,
         n: 0,
         dec: StreamDecoder::new(),
+        reasoning: o.think,
     };
     stream::unfold(init, move |mut st| {
         let (s, rid) = (s.clone(), rid.clone());
@@ -500,9 +523,21 @@ fn token_stream(
                        "choices": choices})
             };
             // chat: the first chunk also carries the role
-            let choice = |text: String, fin: Option<&str>, first: bool| {
+            let mut choice = |text: String, fin: Option<&str>, first: bool| {
                 if o.chat {
-                    let mut d = json!({"content": text});
+                    let mut d = json!({});
+                    if st.reasoning {
+                        match text.split_once(THINK_END) {
+                            Some((r, c)) => {
+                                st.reasoning = false;
+                                d["reasoning_content"] = json!(r);
+                                d["content"] = json!(c);
+                            }
+                            None => d["reasoning_content"] = json!(text),
+                        }
+                    } else {
+                        d["content"] = json!(text);
+                    }
                     if first {
                         d["role"] = json!("assistant");
                     }

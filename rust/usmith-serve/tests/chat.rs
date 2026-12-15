@@ -162,11 +162,13 @@ async fn chat_with_an_image_encodes_once_and_streams_the_same_text() {
     assert!(chunks.iter().all(|c| c["object"] == "chat.completion.chunk"));
     assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
     assert_eq!(chunks[4]["choices"][0]["finish_reason"], "length");
-    let streamed: String = chunks
-        .iter()
-        .map(|c| c["choices"][0]["delta"]["content"].as_str().unwrap().to_string())
-        .collect();
-    assert_eq!(streamed, v["choices"][0]["message"]["content"].as_str().unwrap());
+    // thinking is on (effort high) and the stub never writes </think>: everything is reasoning
+    let part = |c: &Value, k: &str| c["choices"][0]["delta"][k].as_str().unwrap_or("").to_string();
+    let streamed: String = chunks.iter().map(|c| part(c, "reasoning_content")).collect();
+    assert!(chunks.iter().all(|c| part(c, "content").is_empty()));
+    let msg = &v["choices"][0]["message"];
+    assert_eq!(msg["content"], "");
+    assert_eq!(streamed.trim(), msg["reasoning_content"].as_str().unwrap());
     let usage: Value = serde_json::from_str(data[5]).unwrap();
     assert_eq!(usage["choices"], json!([]));
     assert_eq!(usage["usage"]["prompt_tokens"], n);
@@ -310,4 +312,15 @@ fn qwen4_manifests_have_the_qwen4_chat_format() {
     assert_eq!(chat_format(Some("qwen4_moe"), false).as_deref(), Some("qwen4"));
     assert_eq!(chat_format(None, true).as_deref(), Some("qwen4"));
     assert_eq!(chat_format(Some("qwen3"), false), None);
+}
+
+#[test]
+fn reasoning_splits_at_the_first_think_end() {
+    use usmith_serve::server::split_reasoning;
+    let (r, c) = split_reasoning("A red sign.\n</think>\n\nIt is a stop sign. </think>");
+    assert_eq!((r.as_str(), c.as_str()), ("A red sign.", "It is a stop sign. </think>"));
+    assert_eq!(
+        split_reasoning("still thinking"),
+        ("still thinking".into(), String::new())
+    );
 }
