@@ -78,7 +78,7 @@ static expert blocks at about 25% fill. Details: `campaigns/qwen3.6-35b-a3b/STAT
 * c=4 runs the 8-row decode NEFF (18.3 ms), so per-user speed at c=4 is close to c=8. A 4-row
   bucket would help.
 * mixed:8 decode rows still use the per-row attention path.
-* No accuracy gate against the HF model yet (only the coherence check above and kernel-level
-  simulator tests).
+* No accuracy verdict against the HF model yet. The logits gate (`logits_gate.py`: golden, device,
+  judge) is written and unit tested; its first device run did not finish (box lost).
 * Attention-only layer error on device is 1.0e-2 to 1.1e-2 against a 1e-2 bound (open).
 * Only the 1024-token prefill bucket is built; longer prompts need prefill:2048 / 3072.
