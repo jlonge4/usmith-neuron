@@ -7,6 +7,7 @@
   usmith tactic   add|search ...                 the optimization log
   usmith brief    CAMPAIGN --direction ... --nodes ...   subagent brief header from campaign.yaml + entitle
   usmith lease    acquire|check|release|show     NeuronCore/port leases on a shared host
+  usmith memguard status|drop|watch|wait         pod memory guard: evict file page cache before the cap
   usmith audit    CAMPAIGN [--config hw:tp]      TACTICS ids, floors in docs vs factory, unmerged work
   usmith gates    CAMPAIGN [--milestone]         correctness gates
   usmith bench    ...                            fixed-concurrency benchmark (any OpenAI server)
@@ -133,6 +134,7 @@ DISPATCH_COMMANDS = {
     "pareto": "usmith.bench.pareto",
     "brief": "usmith.loop.brief",
     "lease": "usmith.loop.lease",
+    "memguard": "usmith.loop.memguard",
     "audit": "usmith.loop.audit",
     "timeline": "usmith.profile.timeline",
     "orient": "usmith.loop.orient",
