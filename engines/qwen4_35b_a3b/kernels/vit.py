@@ -8,9 +8,10 @@ runs on nkilib kernels; the step all-reduces each returned partial and adds the 
 
 * ``attn_partial``: nkilib ``qkv`` (LayerNorm fused, bias, 2D RoPE fused from host cos/sin [1, S, 72]) ->
   split into q / k / v [2, S, 72] -> nkilib ``attention_cte`` (non-causal, per-image ``bound_min`` /
-  ``bound_max``) -> nkilib ``output_projection_cte`` (BNSd) + proj bias. The 72^-0.5 score scale is folded
-  into the q columns of the qkv weight and bias (``attention_cte`` with bounds requires scale 1.0;
-  ``fold_q_scale``).
+  ``bound_max``) -> nkilib ``output_projection_cte`` (BNSd) + proj bias. The weights are the checkpoint's
+  (no scale folded in: re-rounding the scaled q weights to bf16 raised the 27-block p90 error from 3.7e-2 to
+  4.5e-2 on real weights). One image: ``attention_cte(scale=72^-0.5)``. Packed with bounds, which requires
+  scale 1.0: q is scaled in SBUF while it is split out.
 * the MLP: the vendored nkilib CTE MLP (``vit_mlp.mlp``), non-gated, LayerNorm fused, tanh GELU.
 * ``merger_partial``: ``layernorm_rows`` (1152 per patch; new), a free [n, 1152] -> [n/4, 4608] view,
   nkilib ``qkv`` (no norm, BSD) as fc1 + bias, ``gelu_rows`` (erf GELU; new), ``output_projection_cte``
@@ -63,15 +64,6 @@ def pad_len(n: int) -> int:
     return -(-n // P) * P
 
 
-def fold_q_scale(w_qkv, b_qkv, heads: int, d: int):
-    """Host: multiply the q columns of a rank's [H, 3*h*d] qkv weight and [3*h*d] bias by d^-0.5."""
-    w, b = w_qkv.astype("float32").copy(), b_qkv.astype("float32").copy()
-    s = d ** -0.5
-    w[:, :heads * d] *= s
-    b[..., :heads * d] *= s
-    return w, b
-
-
 def layernorm_rows(x, g, b, out, n, H, name):
     """out[r] = (x[r] - mean) / sqrt(var + eps) * g + b over H, rows tiled by 128. x, out [n, H] HBM; g, b [1, H]."""
     gt = nl.ndarray((P, H), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_g")
@@ -111,7 +103,7 @@ def attn_partial(x, w_qkv, b_qkv, g1, b1, cos, sin, bmin, bmax, w_o, b_o, heads,
                  out_dtype=None):
     """One rank's attention-branch partial [1, S, H] (before the all-reduce and residual).
 
-    x [1, S, H] bf16; w_qkv [H, 3*h*d] (q columns pre-scaled); b_qkv [1, 3*h*d]; g1, b1 [1, H];
+    x [1, S, H] bf16; w_qkv [H, 3*h*d]; b_qkv [1, 3*h*d]; g1, b1 [1, H];
     cos, sin [1, S, d]; bmin, bmax [h, S, 1] int32 (used when ``packed``); w_o [h*d, H]; b_o [1, H]."""
     _, S, _ = x.shape
     with lib(f"{name}_qkv"):
@@ -119,16 +111,26 @@ def attn_partial(x, w_qkv, b_qkv, g1, b1, cos, sin, bmin, bmax, w_o, b_o, heads,
                     gamma_norm_weights=g1, layer_norm_bias=b1, norm_eps=EPS, fused_rope=True, cos_cache=cos,
                     sin_cache=sin, d_head=d, num_q_heads=heads, num_kv_heads=heads)
     qkv2 = qkv_o.reshape((S, 3 * heads * d))
+    sc = d ** -0.5
     parts = []
     for j, nm in enumerate(("q", "k", "v")):
         t = nl.ndarray((heads, S, d), dtype=x.dtype, buffer=nl.hbm, name=f"{name}_{nm}")
         for hh in range(heads):
             c0 = (j * heads + hh) * d
-            nisa.dma_copy(dst=t[hh, 0:S, 0:d], src=qkv2[0:S, c0:c0 + d])
+            if j == 0 and packed:  # the bounds path needs scale 1.0: scale q here
+                for q_, r0 in enumerate(range(0, S, P)):
+                    tl = min(P, S - r0)
+                    qt = nl.ndarray((tl, d), dtype=nl.float32, buffer=nl.sbuf, name=f"{name}_qs{hh}_{q_}")
+                    nisa.dma_copy(dst=qt, src=qkv2[r0:r0 + tl, c0:c0 + d])
+                    qo = nl.ndarray((tl, d), dtype=x.dtype, buffer=nl.sbuf, name=f"{name}_qo{hh}_{q_}")
+                    nisa.tensor_scalar(qo, qt, op0=nl.multiply, operand0=sc)
+                    nisa.dma_copy(dst=t[hh, r0:r0 + tl, 0:d], src=qo)
+            else:
+                nisa.dma_copy(dst=t[hh, 0:S, 0:d], src=qkv2[0:S, c0:c0 + d])
         parts.append(t)
     q, k, v = parts
     with lib(f"{name}_fa"):
-        o = attention_cte(q, k, v, scale=1.0, causal_mask=False, tp_q=True, tp_k=True,
+        o = attention_cte(q, k, v, scale=1.0 if packed else sc, causal_mask=False, tp_q=True, tp_k=True,
                           bound_min=bmin if packed else None, bound_max=bmax if packed else None)
     with lib(f"{name}_o"):
         return output_projection_cte(o.reshape((1, heads, S, d)), w_o, b_o, output_dtype=out_dtype,

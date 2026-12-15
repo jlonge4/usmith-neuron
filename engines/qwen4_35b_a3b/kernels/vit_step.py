@@ -8,8 +8,8 @@ and a patch count (one image, no per-image bounds).
 Per block: ``attn_partial`` -> all-reduce + residual -> ``mlp_partial`` -> all-reduce + residual; then
 ``merger_partial`` -> all-reduce. The all-reduces run on 128-row SBUF tiles (an LNC1 collective source must
 not be shared HBM). Weight names are the program's with "." replaced by "_" and are written by
-``engines.qwen4_35b_a3b.vision_export`` in the kernel layout (q columns pre-scaled, row-parallel biases on
-rank 0 only, vectors as [1, X]).
+``engines.qwen4_35b_a3b.vision_export`` in the kernel layout (row-parallel biases on rank 0 only, vectors
+as [1, X]).
 
 ``sim=True`` replaces each all-reduce by the rank's own partial (the CPU simulator has no collectives). With
 weights where only rank 0's shard is non-zero, that single-rank program equals the TP8 sum, which is how

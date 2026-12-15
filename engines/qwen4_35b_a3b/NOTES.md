@@ -17,8 +17,10 @@
   `output_projection_cte` cannot take it: it allows at most 17 heads of D <= 128. Merger fc2 (K 576) runs
   on `output_projection_cte` with K folded into 8 heads of 72 (BSNd).
 - New small kernels in `kernels/vit.py`: `layernorm_rows` (merger LN over 1152) and `gelu_rows` (erf GELU).
-- Attention: `attention_cte` with `bound_min`/`bound_max` requires `scale=1.0`, so the host folds 72^-0.5
-  into the q columns of the qkv weight and bias (`fold_q_scale`). With bounds, the packed length must be a
+- Attention: `attention_cte` with `bound_min`/`bound_max` requires `scale=1.0`, so with bounds the kernel
+  scales q by 72^-0.5 in SBUF while splitting it out; one image uses `scale=72^-0.5` directly. The weights
+  stay the checkpoint's: folding the scale into them and re-rounding to bf16 raised the 27-block p90 rel L2
+  on real weights from 3.7e-2 to 4.5e-2 (numpy emulation). With bounds, the packed length must be a
   multiple of 128 or the kernel reads out of bounds; pad rows get bounds [0, 0), cos 1 and sin 0, and are
   dropped. One unpadded image (784) runs without bounds; the simulator warns of a divide by zero there,
   but the output has no NaN.

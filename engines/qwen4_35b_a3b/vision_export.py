@@ -40,16 +40,11 @@ def kernel_weights(cfg: VisionConfig, full: dict, tp: int, r: int, depth: int | 
     """Rank r's ``vision_encode`` weights (bf16 numpy) from the full program weights (fp32, TP1 layout)."""
     depth = cfg.depth if depth is None else depth
     s = shard_weights(cfg, full, tp, r)
-    hr, d = cfg.shard(tp)["h"], cfg.head_dim
     out = {"patch_w": _bf16(s["patch_w"]), "patch_b": _bf16(s["patch_b"])[None], "pos_table": _bf16(s["pos_table"])}
     for i in range(depth):
         src = f"v{i}."
         dst = f"v{i}_"
-        w = np.asarray(s[src + "qkv_w"], np.float32).copy()
-        b = np.asarray(s[src + "qkv_b"], np.float32).copy()
-        w[:, :hr * d] *= d ** -0.5  # attention_cte with bounds needs scale 1.0; same layout without them
-        b[:hr * d] *= d ** -0.5
-        out[dst + "qkv_w"], out[dst + "qkv_b"] = _bf16(w), _bf16(b)[None]
+        out[dst + "qkv_w"], out[dst + "qkv_b"] = _bf16(s[src + "qkv_w"]), _bf16(s[src + "qkv_b"])[None]
         for k in ("norm1_w", "norm1_b", "norm2_w", "norm2_b", "fc1_b"):
             out[dst + k] = _bf16(s[src + k])[None]
         for k in ("proj_w", "fc1_w", "fc2_w"):
