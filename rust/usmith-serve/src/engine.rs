@@ -19,6 +19,10 @@
 //!   a recurrent state cannot be reused from another request's prefix). A request's later chunks attend
 //!   to its own cached KV prefix and continue its own state slot.
 //!
+//! * PLE (Qwen4 per-layer n-gram embedding, [`Engine::with_ple`]): every step also carries
+//!   `ple_rows`, each row's gathered n-gram table rows, hashed from the row's request tokens (its
+//!   token and the tokens before it in prompt + output), zeros for padded rows.
+//!
 //! Every step records host time and executor time, so a campaign can see how
 //! much of a step is runtime overhead versus device work (`/stats`).
 
@@ -33,6 +37,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::config::Layout;
 use crate::executor::{Executor, Phase, StepInputs};
+use crate::ple::Ple;
 
 /// What a request's stream receives.
 #[derive(Debug, Clone, PartialEq)]
@@ -110,6 +115,14 @@ pub struct Request {
 }
 
 impl Request {
+    /// The token at `pos` of prompt + output.
+    fn token_at(&self, pos: usize) -> i32 {
+        match pos.checked_sub(self.prompt.len()) {
+            None => self.prompt[pos],
+            Some(i) => self.output[i],
+        }
+    }
+
     /// Tokens whose KV is in the cache.
     fn kv_len(&self) -> usize {
         self.prefilled + self.output.len().saturating_sub(1)
@@ -224,6 +237,9 @@ pub struct Engine {
     b_ctable: Vec<i32>,
     b_sslots: Vec<i32>,
     b_sslot: Vec<i32>,
+    /// PLE table and hash (models with PLE), and the step's `ple_rows` buffer.
+    ple: Option<Ple>,
+    b_ple: Vec<u16>,
 }
 
 /// Index of the first bucket >= n (Python `bisect_left`).
@@ -271,7 +287,15 @@ impl Engine {
             b_ctable: Vec::new(),
             b_sslots: Vec::new(),
             b_sslot: Vec::new(),
+            ple: None,
+            b_ple: Vec::new(),
         }
+    }
+
+    /// PLE (`ModelInfo::ple`): every step carries `ple_rows` gathered from this table.
+    pub fn with_ple(mut self, ple: Option<Ple>) -> Self {
+        self.ple = ple;
+        self
     }
 
     /// Per-sequence state with `n` state slots (`ModelInfo::state_slots`; None: no state). At most
@@ -556,6 +580,12 @@ impl Engine {
         Self::write_block_table(&mut self.b_tables[..mpp], r);
         self.b_sslot.clear();
         self.b_sslot.push(sslot);
+        if let Some(ple) = &self.ple {
+            ple_clear(ple, &mut self.b_ple, bucket);
+            for k in 0..n {
+                ple_row(ple, &mut self.b_ple, pad + k, r, start + k);
+            }
+        }
         let stateful = self.states.is_some();
         let t1 = Instant::now();
         let out = self.ex.run(
@@ -570,6 +600,7 @@ impl Engine {
                 chunk_table: None,
                 state_slots: None,
                 state_slot: stateful.then_some(&self.b_sslot[..]),
+                ple_rows: ple_rows(&self.ple, &self.b_ple),
             },
         )?;
         let t2 = Instant::now();
@@ -629,6 +660,13 @@ impl Engine {
             Self::write_block_table(&mut self.b_tables[j * mpp..(j + 1) * mpp], r);
             self.b_lens[j] = p as i32 + 1;
         }
+        if let Some(ple) = &self.ple {
+            ple_clear(ple, &mut self.b_ple, bucket);
+            for (j, &idx) in batch.iter().enumerate() {
+                let r = &self.running[idx];
+                ple_row(ple, &mut self.b_ple, j, r, r.kv_len());
+            }
+        }
         let t1 = Instant::now();
         let nxt = self.ex.run(
             Phase::Decode,
@@ -642,6 +680,7 @@ impl Engine {
                 chunk_table: None,
                 state_slots: self.states.is_some().then_some(&self.b_sslots[..]),
                 state_slot: None,
+                ple_rows: ple_rows(&self.ple, &self.b_ple),
             },
         )?;
         let t2 = Instant::now();
@@ -734,6 +773,16 @@ impl Engine {
             self.b_slots[c + j] = Self::slot(ps, &d.pages, p);
             Self::write_block_table(&mut self.b_tables[j * mpp..(j + 1) * mpp], d);
         }
+        if let Some(ple) = &self.ple {
+            ple_clear(ple, &mut self.b_ple, rows);
+            for k in 0..n {
+                ple_row(ple, &mut self.b_ple, k, r, start + k);
+            }
+            for (j, &idx) in batch.iter().enumerate() {
+                let d = &self.running[idx];
+                ple_row(ple, &mut self.b_ple, c + j, d, d.kv_len());
+            }
+        }
         let t1 = Instant::now();
         let out = self.ex.run(
             Phase::Mixed,
@@ -747,6 +796,7 @@ impl Engine {
                 chunk_table: Some(&self.b_ctable),
                 state_slots: self.states.is_some().then_some(&self.b_sslots[..]),
                 state_slot: self.states.is_some().then_some(&self.b_sslot[..]),
+                ple_rows: ple_rows(&self.ple, &self.b_ple),
             },
         )?;
         let t2 = Instant::now();
@@ -844,6 +894,24 @@ impl Engine {
             }
         }
     }
+}
+
+/// Zero the step's `ple_rows` buffer for `rows` rows (padded rows stay zero).
+fn ple_clear(ple: &Ple, buf: &mut Vec<u16>, rows: usize) {
+    buf.clear();
+    buf.resize(rows * ple.dim(), 0);
+}
+
+/// `ple_rows` row `row`: request `r`'s token at `pos`, hashed with the tokens before it.
+fn ple_row(ple: &Ple, buf: &mut [u16], row: usize, r: &Request, pos: usize) {
+    let d = ple.dim();
+    ple.row_into(&mut buf[row * d..(row + 1) * d], r.token_at(pos), |s| {
+        pos.checked_sub(s).map(|i| r.token_at(i))
+    });
+}
+
+fn ple_rows<'a>(ple: &Option<Ple>, buf: &'a [u16]) -> Option<&'a [u16]> {
+    ple.as_ref().map(|_| buf)
 }
 
 /// Return a request's KV pages and state slot to their free lists.
