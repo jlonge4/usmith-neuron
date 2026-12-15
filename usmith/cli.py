@@ -2,6 +2,7 @@
 
   usmith programs CAMPAIGN                       verify + summarize every bucket program
   usmith entitle  CAMPAIGN --phase decode --bucket 1 --kv-len 2048 [--measured-us X] [--node-times f.json]
+  usmith entitle  CAMPAIGN --phase vision --bucket PATCHES --images N --vision-tp T --vision-config config.json
   usmith lower    CAMPAIGN --phase decode --bucket 1 -o step_decode_b1.py
   usmith export   CAMPAIGN [--toy | --model-path DIR] -o build/ [--neff-dir build/]   (serving: rust/usmith-serve)
   usmith tactic   add|search ...                 the optimization log
@@ -40,11 +41,28 @@ def cmd_programs(a):
         print(f"{k}: {p.summary()}  {plan(p).report()}" + (f"  warnings={len(warns)}" if warns else ""))
 
 
+def _vision_program(a, c):
+    """Image-encoder program for one layout: ``--bucket`` patches per image, ``--images`` images spread over
+    the campaign's TP cores as ``cores / vision_tp`` replicas (``usmith.models.vision``)."""
+    from .models.vision import VisionConfig, build_layout, images_per_replica
+    if not a.vision_config:
+        sys.exit("--phase vision needs --vision-config (an HF config.json with vision_config)")
+    cfg = VisionConfig.from_hf(a.vision_config)
+    cores = c.layout.tp
+    vt = a.vision_tp or cores
+    p = build_layout(cfg, a.bucket, a.images, cores, vt, c.layout.dtype)
+    wbytes = sum(t.nbytes() for t in p.tensors.values() if t.kind == "weight")
+    k = images_per_replica(a.images, cores, vt)
+    print(f"vision layout: {cores} cores = {cores // vt} replica(s) x TP{vt}; {a.images} image(s) of {a.bucket} "
+          f"patches, {k} per replica ({k * a.bucket} patches); encoder weights {wbytes / 1e6:.1f} MB per core")
+    return p
+
+
 def cmd_entitle(a):
     from .entitle import entitle, gap
     c = _campaign(a.campaign, a.hardware, a.tp, getattr(a, "moe_layout", None))
-    p = c.programs()[(a.phase, a.bucket)]
-    ctx = {"kv_len": a.kv_len} if a.phase == "decode" else {"prefix": a.prefix}
+    p = _vision_program(a, c) if a.phase == "vision" else c.programs()[(a.phase, a.bucket)]
+    ctx = {"kv_len": a.kv_len} if a.phase == "decode" else {"prefix": a.prefix} if a.phase == "prefill" else {}
     e = entitle(p, c.hw, ctx)
     print(c.hw.describe())
     print(e.report())
@@ -159,8 +177,8 @@ def main(argv=None):
     p.set_defaults(fn=cmd_programs)
     e = sub.add_parser("entitle")
     e.add_argument("campaign")
-    e.add_argument("--phase", choices=["decode", "prefill"], default="decode")
-    e.add_argument("--bucket", type=int, required=True)
+    e.add_argument("--phase", choices=["decode", "prefill", "vision"], default="decode")
+    e.add_argument("--bucket", type=int, required=True, help="decode batch, prefill chunk, or vision patches per image")
     e.add_argument("--kv-len", type=int, default=2048)
     e.add_argument("--prefix", type=int, default=0)
     e.add_argument("--measured-us", type=float)
@@ -170,6 +188,10 @@ def main(argv=None):
     e.add_argument("--hardware", help="usmith.hw name, overriding campaign.yaml (e.g. trn2-lnc1)")
     e.add_argument("--tp", type=int, help="TP degree, overriding the campaign layout")
     e.add_argument("--moe-layout", choices=["tp", "ep"], help="MoE layout, overriding the campaign layout")
+    e.add_argument("--vision-config", help="vision: HF config.json (or its vision_config) of the image encoder")
+    e.add_argument("--images", type=int, default=1, help="vision: images encoded in one step")
+    e.add_argument("--vision-tp", type=int,
+                   help="vision: TP degree inside one encoder replica (default: all cores; 1 = replicated per core)")
     e.set_defaults(fn=cmd_entitle)
     at = sub.add_parser("attribute", help="profile rows -> per-node span, bytes and %% of roof vs floors")
     at.add_argument("campaign")

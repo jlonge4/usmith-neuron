@@ -1,0 +1,22 @@
+vision layout: 8 cores = 1 replica(s) x TP8; 1 image(s) of 784 patches, 1 per replica (784 patches); encoder weights 119.7 MB per core
+trn2-lnc1 (LNC=1, per logical core)
+  P[bf16] = 78.60 TFLOP/s (spec) ridge=253
+  P[fp8] = 158.00 TFLOP/s (spec) ridge=508
+  P[fp32] = 20.00 TFLOP/s (spec) ridge=64
+  BW = 311.0 GB/s (measured)
+  link = 640 GB/s (spec)
+Entitlement of vision.N784.tp8x1 on trn2-lnc1  context={}
+  roofs: {'P[bf16]': '78.60T spec', 'P[fp8]': '158.00T spec', 'P[fp32]': '20.00T spec', 'BW': '311G measured'}
+  floor_ideal           1910.0 us   (W=94.406 GFLOP, mandatory Q=0.120 GB, collectives 708.9 us)
+  floor_as_written      3698.1 us   (sum of node floors, no cross-node overlap)
+  structure headroom    1788.1 us   (fix Q: fuse / keep resident)
+  by kernel (sum of node floors):
+    bias_residual         946.5 us   25.6%
+    all_reduce            708.9 us   19.2%
+    linear_bias           698.8 us   18.9%
+    layernorm             639.7 us   17.3%
+    linear                553.8 us   15.0%
+    vit_attention         121.6 us    3.3%
+    pos_embed_add          28.8 us    0.8%
+    merge_rows              0.0 us    0.0%
+

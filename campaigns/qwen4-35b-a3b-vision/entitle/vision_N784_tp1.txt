@@ -1,0 +1,23 @@
+vision layout: 8 cores = 8 replica(s) x TP1; 1 image(s) of 784 patches, 1 per replica (784 patches); encoder weights 893.1 MB per core
+trn2-lnc1 (LNC=1, per logical core)
+  P[bf16] = 78.60 TFLOP/s (spec) ridge=253
+  P[fp8] = 158.00 TFLOP/s (spec) ridge=508
+  P[fp32] = 20.00 TFLOP/s (spec) ridge=64
+  BW = 311.0 GB/s (measured)
+  link = 640 GB/s (spec)
+Entitlement of vision.N784.tp1x8 on trn2-lnc1  context={}
+  WARNING: no measured all_gather latency on trn2-lnc1: collective floors are link bandwidth only
+  roofs: {'P[bf16]': '78.60T spec', 'P[fp8]': '158.00T spec', 'P[fp32]': '20.00T spec', 'BW': '311G measured'}
+  floor_ideal           9370.5 us   (W=735.829 GFLOP, mandatory Q=0.893 GB, collectives 8.8 us)
+  floor_as_written     11049.8 us   (sum of node floors, no cross-node overlap)
+  structure headroom    1679.3 us   (fix Q: fuse / keep resident)
+  by kernel (sum of node floors):
+    linear_bias          4998.6 us   45.2%
+    linear               3454.5 us   31.3%
+    vit_attention         972.9 us    8.8%
+    bias_residual         946.5 us    8.6%
+    layernorm             639.7 us    5.8%
+    pos_embed_add          28.8 us    0.3%
+    all_gather              8.8 us    0.1%
+    merge_rows              0.0 us    0.0%
+
