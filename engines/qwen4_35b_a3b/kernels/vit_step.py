@@ -6,7 +6,10 @@ and a patch count (one image, no per-image bounds).
     -> image_embeds [n / 4, 2048] bf16 (the same on every rank)
 
 Per block: ``attn_partial`` -> all-reduce + residual -> ``mlp_partial`` -> all-reduce + residual; then
-``merger_partial`` -> all-reduce. The all-reduces run on 128-row SBUF tiles (an LNC1 collective source must
+``merger_partial`` -> all-reduce. By default (``fp32_ar``) the row-parallel partials, the all-reduces and
+the residual stream are fp32, and the kernels read a bf16 copy of the residual: on real weights the bf16
+version was worse than bf16 transformers on the gate (tiled bf16: 3 of 3 images; whole-message fp32
+partials with a bf16 residual: 1 of 3). The all-reduces run on 128-row SBUF tiles (an LNC1 collective source must
 not be shared HBM). Weight names are the program's with "." replaced by "_" and are written by
 ``engines.qwen4_35b_a3b.vision_export`` in the kernel layout (row-parallel biases on rank 0 only, vectors
 as [1, X]).
@@ -32,9 +35,11 @@ def weight_names(depth: int) -> list[str]:
     return ["patch_w", "patch_b", "pos_table", *(f"v{i}_{k}" for i in range(depth) for k in BLOCK), *MERGER]
 
 
-def ar_residual(part, x, n, D, group, name, pdt=None):
-    """x + sum over ranks of part ([n, D] HBM each; part in ``pdt``, x bf16) -> new private HBM [n, D] bf16.
-    ``x`` None: no residual. ``group`` None (simulation): the rank's own partial.
+def ar_residual(part, x, n, D, group, name, pdt=None, keep32: bool = False):
+    """x + sum over ranks of part ([n, D] HBM each; part in ``pdt``; x bf16 or fp32, or None for no residual).
+    ``group`` None (simulation): the rank's own partial. Returns (bf16 [n, D], residual [n, D]): the residual
+    is a separate fp32 copy when ``keep32`` (the stream then never rounds to bf16; the kernels read the bf16
+    copy), else the bf16 tensor itself. Private HBM.
 
     The add is elementwise, so when n * D is a multiple of 128 the whole [n, D] goes as one [128, n*D/128]
     message (one all-reduce: 1.8 MB bf16 measured 50 us on TP8 LNC1 vs 7 x 18.5 us for 128-row tiles)."""
@@ -42,13 +47,13 @@ def ar_residual(part, x, n, D, group, name, pdt=None):
     import nki.isa as nisa
     import nki.language as nl
     pdt = pdt or nl.bfloat16
-    out = nl.ndarray((n, D), dtype=nl.bfloat16, buffer=nl.hbm, name=f"{name}_x")
-    if (n * D) % 128 == 0:
-        views = [(part.reshape((128, n * D // 128)), None if x is None else x.reshape((128, n * D // 128)),
-                  out.reshape((128, n * D // 128)), 128, n * D // 128, 0)]
-    else:
-        views = [(part, x, out, min(128, n - r0), D, r0) for r0 in range(0, n, 128)]
-    for q, (pv, xv, ov, tl, w, r0) in enumerate(views):
+    outb = nl.ndarray((n, D), dtype=nl.bfloat16, buffer=nl.hbm, name=f"{name}_x")
+    out32 = nl.ndarray((n, D), dtype=nl.float32, buffer=nl.hbm, name=f"{name}_x32") if keep32 else None
+    whole = (n * D) % 128 == 0
+    view = (lambda t: None if t is None else t.reshape((128, n * D // 128))) if whole else (lambda t: t)
+    tiles = [(0, 128, n * D // 128)] if whole else [(r0, min(128, n - r0), D) for r0 in range(0, n, 128)]
+    pv, xv, bv, fv = view(part), view(x), view(outb), view(out32)
+    for q, (r0, tl, w) in enumerate(tiles):
         a = nl.ndarray((tl, w), dtype=pdt, buffer=nl.sbuf, name=f"{name}_a{q}")
         nisa.dma_copy(dst=a, src=pv[r0:r0 + tl, 0:w])
         if group is not None:
@@ -56,31 +61,38 @@ def ar_residual(part, x, n, D, group, name, pdt=None):
             ncc.all_reduce(srcs=[a], dsts=[s], replica_group=group, op=nl.add)
         else:
             s = a
-        h = nl.ndarray((tl, w), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{name}_h{q}")
+        hdt = nl.float32 if keep32 else nl.bfloat16
+        h = nl.ndarray((tl, w), dtype=hdt, buffer=nl.sbuf, name=f"{name}_h{q}")
         if xv is not None:
-            nisa.dma_copy(dst=h, src=xv[r0:r0 + tl, 0:w])
-            nisa.tensor_tensor(h, h, s, nl.add)
+            xt = nl.ndarray((tl, w), dtype=x.dtype, buffer=nl.sbuf, name=f"{name}_r{q}")
+            nisa.dma_copy(dst=xt, src=xv[r0:r0 + tl, 0:w])
+            nisa.tensor_tensor(h, xt, s, nl.add)
         else:
             nisa.tensor_copy(dst=h, src=s)
-        nisa.dma_copy(dst=ov[r0:r0 + tl, 0:w], src=h)
-    return out
+        if keep32:
+            nisa.dma_copy(dst=fv[r0:r0 + tl, 0:w], src=h)
+            hb = nl.ndarray((tl, w), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{name}_b{q}")
+            nisa.tensor_copy(dst=hb, src=h)
+            h = hb
+        nisa.dma_copy(dst=bv[r0:r0 + tl, 0:w], src=h)
+    return outb, (out32 if keep32 else outb)
 
 
-def block(i, x, cos, sin, w, group, n, D, heads, d, pdt=None):
-    """Block i on one rank: [n, D] residual in, [n, D] residual out (private HBM). ``pdt``: partial dtype."""
+def block(i, xb, xr, cos, sin, w, group, n, D, heads, d, pdt=None, keep32=False):
+    """Block i on one rank: (bf16 input, residual) in and out, [n, D] private HBM. ``pdt``: partial dtype."""
     from engines.qwen4_35b_a3b.kernels.vit import attn_partial, mlp_partial
     g = lambda k: w[f"v{i}_{k}"]
-    a = attn_partial(x.reshape((1, n, D)), g("qkv_w"), g("qkv_b"), g("norm1_w"), g("norm1_b"), cos, sin, None, None,
-                     g("proj_w"), g("proj_b"), heads, d, packed=False, name=f"v{i}_at", out_dtype=pdt)
-    x = ar_residual(a.reshape((n, D)), x, n, D, group, f"v{i}_ar1", pdt)
-    m = mlp_partial(x.reshape((1, n, D)), g("norm2_w"), g("norm2_b"), g("fc1_w"), g("fc1_b"), g("fc2_w"), g("fc2_b"),
-                    name=f"v{i}_mlp", out_dtype=pdt)
-    return ar_residual(m.reshape((n, D)), x, n, D, group, f"v{i}_ar2", pdt)
+    a = attn_partial(xb.reshape((1, n, D)), g("qkv_w"), g("qkv_b"), g("norm1_w"), g("norm1_b"), cos, sin, None,
+                     None, g("proj_w"), g("proj_b"), heads, d, packed=False, name=f"v{i}_at", out_dtype=pdt)
+    xb, xr = ar_residual(a.reshape((n, D)), xr, n, D, group, f"v{i}_ar1", pdt, keep32)
+    m = mlp_partial(xb.reshape((1, n, D)), g("norm2_w"), g("norm2_b"), g("fc1_w"), g("fc1_b"), g("fc2_w"),
+                    g("fc2_b"), name=f"v{i}_mlp", out_dtype=pdt)
+    return ar_residual(m.reshape((n, D)), xr, n, D, group, f"v{i}_ar2", pdt, keep32)
 
 
 def encode(pixels, pos_idx, pos_w, cos, sin, w, group, depth, n, out, fp32_ar: bool = True):
     """The whole encoder on one rank; writes image_embeds into ``out`` [n / 4, O]. ``fp32_ar``: the
-    row-parallel partials and their all-reduces in fp32 (else bf16)."""
+    row-parallel partials, their all-reduces and the residual stream in fp32 (else all bf16)."""
     import nki.isa as nisa
     import nki.language as nl
 
@@ -89,14 +101,15 @@ def encode(pixels, pos_idx, pos_w, cos, sin, w, group, depth, n, out, fp32_ar: b
     d = cos.shape[1]
     heads = w["v0_proj_w"].shape[0] // d
     pdt = nl.float32 if fp32_ar else nl.bfloat16
-    x = embed(pixels, w["patch_w"], w["patch_b"], w["pos_table"], pos_idx, pos_w, name="emb")
+    xb = embed(pixels, w["patch_w"], w["patch_b"], w["pos_table"], pos_idx, pos_w, name="emb")
+    xr = xb
     cos3, sin3 = cos.reshape((1, n, d)), sin.reshape((1, n, d))
     for i in range(depth):
-        x = block(i, x, cos3, sin3, w, group, n, D, heads, d, pdt)
+        xb, xr = block(i, xb, xr, cos3, sin3, w, group, n, D, heads, d, pdt, keep32=fp32_ar)
     rows, O = out.shape
-    m = merger_partial(x, w["merger_norm_w"], w["merger_norm_b"], w["merger_fc1_w"], w["merger_fc1_b"],
+    m = merger_partial(xb, w["merger_norm_w"], w["merger_norm_b"], w["merger_fc1_w"], w["merger_fc1_b"],
                        w["merger_fc2_w"], w["merger_fc2_b"], name="mg", out_dtype=pdt)
-    y = ar_residual(m.reshape((rows, O)), None, rows, O, group, "mg_ar", pdt)
+    y, _ = ar_residual(m.reshape((rows, O)), None, rows, O, group, "mg_ar", pdt)
     for q, r0 in enumerate(range(0, rows, 128)):
         tl = min(128, rows - r0)
         t = nl.ndarray((tl, O), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"ret_{q}")
