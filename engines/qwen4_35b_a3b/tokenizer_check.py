@@ -1,6 +1,9 @@
-"""Write the export's tokenizer and check it against the checkpoint's tiktoken tokenizer.
+r"""Write the export's tokenizer and check it against the checkpoint's tiktoken tokenizer.
 
-    python -m engines.qwen4_35b_a3b.tokenizer_check <model_dir> <export_dir>
+    python -m engines.qwen4_35b_a3b.tokenizer_check <model_dir> <export_dir> [--copy tokenizer-compat/tokenizer.json]
+
+``--copy``: copy that checkpoint tokenizer.json instead (``save_pretrained`` writes a split regex without
+``\p{M}``, so Hindi and Thai text tokenizes differently from tiktoken).
 
 The checkpoint ships ``tiktoken.model`` (no ``tokenizer.json``). ``AutoTokenizer.from_pretrained(model_dir)``
 then ``save_pretrained(<export>/tokenizer)`` writes the export's copy; the reference is ``tiktoken`` on the
@@ -90,15 +93,23 @@ def tiktoken_encoding(model_dir):
     return tiktoken.Encoding(name="qwen4", pat_str=PAT, mergeable_ranks=ranks, special_tokens={})
 
 
-def check(model_dir, export_dir):
+def check(model_dir, export_dir, copy=None):
     from transformers import AutoTokenizer
     assert len(STRINGS) == 50
     model_dir, export_dir = Path(model_dir), Path(export_dir)
     ref = tiktoken_encoding(model_dir)
     out = export_dir / "tokenizer"
-    AutoTokenizer.from_pretrained(model_dir).save_pretrained(out)  # converted to a tokenizers backend
-    print("saved:", sorted(p.name for p in out.iterdir()))
-    saved = AutoTokenizer.from_pretrained(out)
+    if copy:  # a tokenizer.json from the checkpoint (e.g. tokenizer-compat/), copied; the checkpoint is only read
+        import shutil
+        out.mkdir(parents=True, exist_ok=True)
+        for f in out.iterdir():
+            f.unlink()
+        shutil.copyfile(model_dir / copy, out / "tokenizer.json")
+        saved = None
+    else:
+        AutoTokenizer.from_pretrained(model_dir).save_pretrained(out)  # converted to a tokenizers backend
+        saved = AutoTokenizer.from_pretrained(out)
+    print("export tokenizer:", sorted(p.name for p in out.iterdir()))
     fast = None
     if (out / "tokenizer.json").exists():
         from tokenizers import Tokenizer
@@ -106,13 +117,13 @@ def check(model_dir, export_dir):
     bad = 0
     for i, s in enumerate(STRINGS):
         want = ref.encode(s, disallowed_special=())  # plain text, as Qwen4Tokenizer encodes it
-        got = saved(s, add_special_tokens=False)["input_ids"]
-        back = saved.decode(got)
         msgs = []
-        if got != want:
-            msgs.append(f"saved ids {got[:12]} != reference {want[:12]}")
-        if back != s:
-            msgs.append(f"decode {back!r}")
+        if saved is not None:
+            got = saved(s, add_special_tokens=False)["input_ids"]
+            if got != want:
+                msgs.append(f"saved ids {got[:12]} != reference {want[:12]}")
+            if saved.decode(got) != s:
+                msgs.append(f"decode {saved.decode(got)!r}")
         if fast is not None:
             fi = fast.encode(s, add_special_tokens=False).ids
             if fi != want:
@@ -137,8 +148,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("model_dir")
     ap.add_argument("export_dir")
+    ap.add_argument("--copy", help="copy this tokenizer.json (relative to model_dir) instead of save_pretrained")
     o = ap.parse_args(argv)
-    raise SystemExit(1 if check(o.model_dir, o.export_dir) else 0)
+    raise SystemExit(1 if check(o.model_dir, o.export_dir, o.copy) else 0)
 
 
 if __name__ == "__main__":
