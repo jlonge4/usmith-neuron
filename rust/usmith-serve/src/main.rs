@@ -6,6 +6,9 @@
 //!   # Neuron host (build with --features neuron), after `usmith lower` + compile + `usmith export`:
 //!   usmith-serve --executor nrt --manifest build/manifest.json
 //!
+//! A manifest with an `mm` section (Qwen4 with the vision encoder) also serves /v1/chat/completions with
+//! image_url parts.
+//!
 //! Binds loopback only. To reach it from another machine use an SSH tunnel:
 //!   ssh -L 8000:127.0.0.1:8000 <host>
 
@@ -149,7 +152,8 @@ async fn main() -> Result<()> {
     .with_prefill_prior(info.prefill_prior.clone())
     .with_mixed_prior(info.mixed_prior)
     .with_state_slots(info.state_slots)
-    .with_ple(ple);
+    .with_ple(ple)
+    .with_mm(info.mm.as_ref());
     let log = engine.log.clone();
     let (tx, rx) = mpsc::channel::<Cmd>();
     let worker = std::thread::Builder::new()
@@ -162,6 +166,7 @@ async fn main() -> Result<()> {
         log,
         tokenizer,
         model_name: a.served_name.clone(),
+        mm: info.mm.clone().map(Arc::new),
     };
     let addr = SocketAddr::new(a.host, a.port);
     let listener = tokio::net::TcpListener::bind(addr)

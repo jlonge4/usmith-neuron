@@ -54,14 +54,21 @@ impl Executor for Stub {
             for (k, &sl) in s.iter().enumerate() {
                 if (sl as usize) < ROWS {
                     assert_eq!(i.tokens[k], IMG, "image slot on a text row {k}");
-                    assert!(self.cache[sl as usize].is_some(), "row {k} reads cache row {sl} before it was encoded");
+                    assert!(
+                        self.cache[sl as usize].is_some(),
+                        "row {k} reads cache row {sl} before it was encoded"
+                    );
                 } else {
                     assert_eq!(sl as usize, ROWS, "text rows carry the out-of-range slot");
                     assert_ne!(i.tokens[k], IMG, "image row {k} without a slot");
                 }
             }
         }
-        self.log.lock().unwrap().steps.push((phase, i.tokens.to_vec(), rope.clone(), slots));
+        self.log
+            .lock()
+            .unwrap()
+            .steps
+            .push((phase, i.tokens.to_vec(), rope.clone(), slots));
         let tok = |k: usize| (i.tokens[k] % 50 + rope[k] + rope[rows + k] + rope[2 * rows + k]).rem_euclid(50);
         Ok(match phase {
             Phase::Prefill => vec![tok((i.seq_lens.unwrap()[0] - i.positions[0] - 1) as usize)],
@@ -99,7 +106,11 @@ fn engine(fail: bool, mixed: Option<usize>) -> (Engine, Arc<Mutex<Log>>) {
 /// An image of `tokens` merged tokens whose content is `id`: merged grid 2 x tokens/2 for an even count of
 /// at least 4, else 1 x tokens.
 fn image(id: u16, tokens: usize) -> ImageInput {
-    let (h, w) = if tokens >= 4 && tokens % 2 == 0 { (2, tokens / 2) } else { (1, tokens) };
+    let (h, w) = if tokens >= 4 && tokens % 2 == 0 {
+        (2, tokens / 2)
+    } else {
+        (1, tokens)
+    };
     let enc = EncoderInputs {
         patches: tokens * 4,
         grid: (1, 2 * h, 2 * w),
@@ -150,7 +161,12 @@ fn encoder_runs_before_prefill_and_rows_and_positions_follow_the_prompt() {
         let real = (n - start).min(rows);
         for k in 0..real {
             for ax in 0..3 {
-                assert_eq!(rope[ax * rows + k], want[ax * n + start + k], "axis {ax} row {}", start + k);
+                assert_eq!(
+                    rope[ax * rows + k],
+                    want[ax * n + start + k],
+                    "axis {ax} row {}",
+                    start + k
+                );
             }
         }
         // image rows point at consecutive cache rows of their image
@@ -159,7 +175,11 @@ fn encoder_runs_before_prefill_and_rows_and_positions_follow_the_prompt() {
             if toks[k] == IMG {
                 let first = ids.iter().position(|&t| t == IMG).unwrap();
                 let p = start + k;
-                let want_row = if p < first + 4 { p - first } else { 4 + (p - (first + 4 + 3)) };
+                let want_row = if p < first + 4 {
+                    p - first
+                } else {
+                    4 + (p - (first + 4 + 3))
+                };
                 assert_eq!(s[k] as usize, want_row, "slot of prompt position {p}");
             }
         }
@@ -206,7 +226,13 @@ fn full_cache_evicts_unreferenced_images_and_a_request_waits_for_held_rows() {
         assert_eq!(l.encodes, vec![(1, 0), (2, 0)]); // B reused A's rows once A finished
         // A: 2 chunks and 3 decodes, then B (it waited for A's rows): 2 chunks and 3 decodes
         let phases: Vec<Phase> = l.steps.iter().map(|s| s.0).collect();
-        let one = [Phase::Prefill, Phase::Prefill, Phase::Decode, Phase::Decode, Phase::Decode];
+        let one = [
+            Phase::Prefill,
+            Phase::Prefill,
+            Phase::Decode,
+            Phase::Decode,
+            Phase::Decode,
+        ];
         assert_eq!(phases, [one, one].concat());
     }
     assert_eq!(e.completed.len(), 2);
