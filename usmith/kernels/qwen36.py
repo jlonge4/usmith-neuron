@@ -236,8 +236,9 @@ def _gdn_norm_ref(a, ins, outs):
     hv, dv = a["hv"], a["dv"]
     o = o.reshape(n, hv, dv).astype(F32)
     z = z.reshape(n, hv, dv).astype(F32)
+    gz = 1.0 / (1.0 + np.exp(-z)) if a.get("gate", "silu") == "sigmoid" else _silu(z)
     return [(o * (1.0 / np.sqrt(np.mean(o * o, axis=-1, keepdims=True) + a.get("eps", 1e-6)))
-             * w.astype(F32) * _silu(z)).reshape(n, hv * dv)]
+             * w.astype(F32) * gz).reshape(n, hv * dv)]
 
 
 def _gdn_norm_cost(a, ins, outs):
@@ -251,7 +252,7 @@ def _gdn_norm_cost(a, ins, outs):
 
 
 register("gdn_gated_norm", infer=_gdn_norm_infer, ref=_gdn_norm_ref, cost=_gdn_norm_cost,
-         doc="per-value-head RMSNorm (no weight offset) times silu(z)")
+         doc="per-value-head RMSNorm (no weight offset) times silu(z), or sigmoid(z) with gate=\"sigmoid\" (Qwen4)")
 
 
 # ------------------------------------------------------------------ full attention
