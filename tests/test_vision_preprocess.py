@@ -1,8 +1,7 @@
 """Rust host image preprocessing (rust/usmith-serve/src/vision.rs) against the HF Qwen2-VL processor.
 
-Bit-exact checks: decode (PNG), smart_resize, torch's uint8 antialiased bicubic resize, normalize,
-patchify, and pos_taps / rope_cos_sin against ``usmith.models.vision``. JPEG decode is measured, not
-asserted (the Rust decoder and PIL's libjpeg are both lossy and may differ).
+Bit-exact checks: decode (PNG, and JPEG through libjpeg-turbo as PIL does), smart_resize, torch's uint8
+antialiased bicubic resize, normalize, patchify, and pos_taps / rope_cos_sin against ``usmith.models.vision``.
 
 Needs torch, torchvision, transformers and cargo; skips otherwise. Run with:
 ``PYTHONPATH=. <golden venv>/bin/python -m pytest -q tests/test_vision_preprocess.py -s``
@@ -208,18 +207,34 @@ def test_smart_resize_sweep(binary, tmp_path):
     print(f"\nsmart_resize: {len(sizes)} sizes identical")
 
 
-def test_jpeg_decode_measured(binary, processor, tmp_path):
-    """JPEG (PIL quality 90, 4:2:0): measure Rust vs PIL decode and the resulting pixel_values diff."""
-    rows = []
-    for k, (w, h, kind) in enumerate([(640, 480, "mix"), (1024, 768, "mix"), (448, 448, "noise"), (333, 517, "mix")]):
-        p = tmp_path / f"j{k}.jpg"
-        Image.fromarray(synth(w, h, 50 + k, kind)).save(p, quality=90, subsampling=2)
-        r = run_rust(binary, p, tmp_path / f"j{k}")
-        with Image.open(p) as im:
+def jpeg_cases(tmp):
+    """The PNG test images re-encoded as JPEG with PIL (modes without a JPEG form converted to RGB first),
+    cycling through quality, chroma subsampling (4:4:4, 4:2:2, 4:2:0) and baseline / progressive."""
+    cases = []
+    opts = [{"quality": 75}, {"quality": 90, "subsampling": 0}, {"quality": 95, "subsampling": 1},
+            {"quality": 50, "subsampling": 2, "progressive": True}, {"quality": 85, "optimize": True}]
+    for k, (name, png) in enumerate(png_cases(tmp)):
+        with Image.open(png) as im:
+            im = im if im.mode in ("RGB", "L") else im.convert("RGB")
+            p = tmp / f"{name}.jpg"
+            im.save(p, "JPEG", **opts[k % len(opts)])
+        cases.append((name, p))
+    return cases
+
+
+def test_jpeg_bit_exact(binary, processor, tmp_path):
+    """JPEG decode (libjpeg-turbo, PIL's settings) and the resulting pixel_values equal PIL + HF exactly."""
+    rows, bad = [], []
+    for name, path in jpeg_cases(tmp_path):
+        r = run_rust(binary, path, tmp_path / f"{name}_jpg")
+        with Image.open(path) as im:
             pil = np.array(im.convert("RGB"))
-        diff = np.abs(r["decoded"].astype(int) - pil.astype(int))
-        hf_pix, hf_grid = run_hf(processor, p)
-        rows.append(f"  {kind}_{w}x{h}: decode max abs {diff.max()}, differing values {np.mean(diff > 0):.4%}, "
-                    f"differing pixels {np.mean(diff.max(-1) > 0):.4%}; pixel_values max abs {max_diff(r['pixels'], hf_pix):g}"
-                    f" (one uint8 step is {1 / 127.5:g}); grid equal {np.array_equal(hf_grid[0], r['meta']['grid_thw'])}")
-    print("\nJPEG decode, Rust image crate vs PIL (measured, not asserted):\n" + "\n".join(rows))
+        hf_pix, _ = run_hf(processor, path)
+        dec, pix = max_diff(r["decoded"], pil), max_diff(r["pixels"], hf_pix)
+        rows.append(f"  {name:18s} decode max abs {dec:g}, pixel_values max abs {pix:g}")
+        exact = (np.array_equal(r["decoded"], pil) and r["pixels"].shape == hf_pix.shape
+                 and np.array_equal(r["pixels"].view(np.uint32), hf_pix.view(np.uint32)))
+        if not exact:
+            bad.append(name)
+    print(f"\nJPEG parity ({len(rows)} images, max abs diff vs PIL / HF):\n" + "\n".join(rows))
+    assert not bad, f"not bit exact: {bad}"

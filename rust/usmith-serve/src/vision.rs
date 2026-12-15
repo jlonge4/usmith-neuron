@@ -129,13 +129,76 @@ fn to_rgb(width: usize, height: usize, channels: usize, s: &[u8]) -> Rgb {
     Rgb { width, height, data }
 }
 
+/// JPEG bytes to RGB8 through libjpeg-turbo with the settings PIL uses (`JpegDecode.c`): accurate integer
+/// IDCT (`JDCT_ISLOW`) and fancy upsampling, output RGB; grayscale is replicated to RGB, as PIL's
+/// `convert("RGB")` of mode `L`. CMYK / YCCK and 12-bit JPEGs are rejected.
+pub fn decode_jpeg(bytes: &[u8]) -> Result<Rgb> {
+    use std::ffi::{CStr, c_int};
+    use turbojpeg_sys as tj;
+
+    struct Handle(tj::tjhandle);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe { tj::tj3Destroy(self.0) }
+        }
+    }
+    let h = Handle(unsafe { tj::tj3Init(tj::TJINIT_TJINIT_DECOMPRESS as c_int) });
+    ensure!(!h.0.is_null(), "libjpeg-turbo: tj3Init failed");
+    let err = |what: &str| {
+        let m = unsafe { CStr::from_ptr(tj::tj3GetErrorStr(h.0)) };
+        anyhow::anyhow!("decoding JPEG ({what}): {}", m.to_string_lossy())
+    };
+    if unsafe { tj::tj3DecompressHeader(h.0, bytes.as_ptr(), bytes.len() as _) } != 0 {
+        return Err(err("header"));
+    }
+    let get = |p: tj::TJPARAM| unsafe { tj::tj3Get(h.0, p as c_int) };
+    let (width, height) = (get(tj::TJPARAM_TJPARAM_JPEGWIDTH), get(tj::TJPARAM_TJPARAM_JPEGHEIGHT));
+    ensure!(width > 0 && height > 0, "JPEG without a size");
+    let cs = get(tj::TJPARAM_TJPARAM_COLORSPACE);
+    ensure!(
+        cs != tj::TJCS_TJCS_CMYK as c_int && cs != tj::TJCS_TJCS_YCCK as c_int,
+        "CMYK JPEGs are not supported"
+    );
+    ensure!(
+        get(tj::TJPARAM_TJPARAM_PRECISION) == 8,
+        "only 8-bit JPEGs are supported"
+    );
+    // defaults, set explicitly: fancy upsampling and the accurate IDCT
+    for p in [tj::TJPARAM_TJPARAM_FASTUPSAMPLE, tj::TJPARAM_TJPARAM_FASTDCT] {
+        if unsafe { tj::tj3Set(h.0, p as c_int, 0) } != 0 {
+            return Err(err("set"));
+        }
+    }
+    let (w, hh) = (width as usize, height as usize);
+    let mut data = vec![0u8; w * hh * 3];
+    let rc = unsafe {
+        tj::tj3Decompress8(
+            h.0,
+            bytes.as_ptr(),
+            bytes.len() as _,
+            data.as_mut_ptr(),
+            (w * 3) as c_int,
+            tj::TJPF_TJPF_RGB,
+        )
+    };
+    if rc != 0 {
+        return Err(err("data"));
+    }
+    Ok(Rgb {
+        width: w,
+        height: hh,
+        data,
+    })
+}
+
 /// PNG or JPEG bytes to RGB8, as HF does for a PIL image: `Image.open(...)` then `convert_to_rgb`.
 pub fn decode_image(bytes: &[u8]) -> Result<Rgb> {
     let reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .context("reading image header")?;
     match reader.format() {
-        Some(ImageFormat::Png | ImageFormat::Jpeg) => {}
+        Some(ImageFormat::Png) => {}
+        Some(ImageFormat::Jpeg) => return decode_jpeg(bytes),
         f => bail!("unsupported image format {f:?} (PNG or JPEG only)"),
     }
     let img = reader.decode().context("decoding image")?;

@@ -6,8 +6,8 @@
 //!   # Neuron host (build with --features neuron), after `usmith lower` + compile + `usmith export`:
 //!   usmith-serve --executor nrt --manifest build/manifest.json
 //!
-//! A manifest with an `mm` section (Qwen4 with the vision encoder) also serves /v1/chat/completions with
-//! image_url parts.
+//! Qwen4 manifests also serve /v1/chat/completions; with an `mm` section and a vision encoder, chat
+//! messages can carry image_url parts.
 //!
 //! Binds loopback only. To reach it from another machine use an SSH tunnel:
 //!   ssh -L 8000:127.0.0.1:8000 <host>
@@ -166,6 +166,11 @@ async fn main() -> Result<()> {
         log,
         tokenizer,
         model_name: a.served_name.clone(),
+        chat: match info.chat_format.as_deref() {
+            Some("qwen4") => true,
+            None => false,
+            Some(f) => bail!("unknown chat format {f:?} (qwen4)"),
+        },
         mm: info.mm.clone().map(Arc::new),
     };
     let addr = SocketAddr::new(a.host, a.port);

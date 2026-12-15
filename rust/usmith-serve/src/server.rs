@@ -4,8 +4,8 @@
 //!   POST /v1/chat/completions  {messages, max_tokens | max_completion_tokens, stream, ignore_eos,
 //!                         temperature, reasoning_effort, chat_template_kwargs.enable_thinking}
 //!                         Qwen4 chat format (`crate::mm::render_chat`); message content is a string or a
-//!                         list of `text` and `image_url` parts (data: URLs). Needs a model with images
-//!                         (`AppState::mm`).
+//!                         list of `text` and `image_url` parts (data: URLs). Served for Qwen4 manifests
+//!                         (`AppState::chat`); image parts need a manifest with a vision encoder.
 //!   GET  /health
 //!   GET  /stats           per-phase host vs exec time, padding fraction
 //!
@@ -43,7 +43,9 @@ pub struct AppState {
     pub log: Arc<Mutex<StepLog>>,
     pub tokenizer: Arc<dyn Tokenizer>,
     pub model_name: String,
-    /// Image input (`ModelInfo::mm`); the chat route needs it.
+    /// Serve `/v1/chat/completions` with the Qwen4 chat format (`ModelInfo::chat_format` is `"qwen4"`).
+    pub chat: bool,
+    /// Image input (`ModelInfo::mm`). Without it, chat requests with images get a 400.
     pub mm: Option<Arc<MmSpec>>,
 }
 
@@ -342,12 +344,12 @@ async fn chat_completions(
         Ok(b) => b,
         Err(e) => return err(StatusCode::BAD_REQUEST, e.body_text()),
     };
-    let Some(spec) = s.mm.clone() else {
+    if !s.chat {
         return err(
             StatusCode::NOT_FOUND,
-            "chat completions need a model with a chat renderer and image input (manifest `mm`)",
+            "this model has no chat format: use /v1/completions",
         );
-    };
+    }
     if req.temperature.unwrap_or(0.0) > 0.0 {
         return err(StatusCode::BAD_REQUEST, "greedy only: set temperature to 0");
     }
@@ -358,11 +360,24 @@ async fn chat_completions(
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
     let (msgs, urls) = chat_messages(req.messages);
+    let spec = match (&s.mm, urls.is_empty()) {
+        (Some(m), _) => Some(m.clone()),
+        (None, true) => None,
+        (None, false) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "the deployed manifest has no vision encoder: image_url parts are not supported",
+            );
+        }
+    };
     let sp = spec.clone();
     let images = tokio::task::spawn_blocking(move || {
         urls.iter()
             .enumerate()
-            .map(|(i, u)| load_image(u, &sp).map_err(|e| e.context(format!("image {i}"))))
+            .map(|(i, u)| {
+                let sp = sp.as_ref().expect("images need the mm spec");
+                load_image(u, sp).map_err(|e| e.context(format!("image {i}")))
+            })
             .collect::<anyhow::Result<Vec<_>>>()
     })
     .await;
@@ -372,7 +387,7 @@ async fn chat_completions(
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     let counts: Vec<usize> = images.iter().map(|i| i.tokens).collect();
-    let ids = match mm::render_chat(s.tokenizer.as_ref(), &msgs, effort, &counts, Some(&spec)) {
+    let ids = match mm::render_chat(s.tokenizer.as_ref(), &msgs, effort, &counts, spec.as_deref()) {
         Ok(v) => v,
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
@@ -384,13 +399,12 @@ async fn chat_completions(
     if let Err(e) = validate(&s.layout, &ids, max_tokens) {
         return err(StatusCode::BAD_REQUEST, e.to_string());
     }
-    let mmp = if images.is_empty() {
-        None
-    } else {
-        match MmPrompt::new(&ids, images, &spec) {
+    let mmp = match &spec {
+        Some(spec) if !images.is_empty() => match MmPrompt::new(&ids, images, spec) {
             Ok(m) => Some(m),
             Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
-        }
+        },
+        _ => None,
     };
     let opts = Out {
         chat: true,

@@ -392,6 +392,8 @@ struct ResidentSpec {
 
 #[derive(Deserialize)]
 struct Manifest {
+    #[serde(default)]
+    model: Option<String>,
     tp: usize,
     layout: Layout,
     decode_buckets: Vec<usize>,
@@ -670,6 +672,7 @@ impl NrtExecutor {
             }
             (None, None) => None,
         };
+        let chat_format = crate::config::chat_format(m.model.as_deref(), m.mm.is_some());
         let mm = m.mm.map(|mut s| {
             s.encoder_patches = m.vision.as_ref().map(|v| vec![v.patches]).unwrap_or_default();
             s
@@ -710,6 +713,7 @@ impl NrtExecutor {
             state_slots,
             ple,
             mm,
+            chat_format,
         };
         Ok((
             NrtExecutor {

@@ -85,7 +85,7 @@ pub fn prepare_image(bytes: &[u8], spec: &MmSpec) -> Result<EncoderInputs> {
     let p = vision::preprocess(&img, &cfg)?;
     let n = p.n();
     if spec.encoder_patches.is_empty() {
-        bail!("this server has no vision encoder loaded (manifest `vision` section)");
+        bail!("the deployed manifest has no vision encoder (manifest `vision` section)");
     }
     if !spec.encoder_patches.contains(&n) {
         bail!(

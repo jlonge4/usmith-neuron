@@ -33,7 +33,8 @@ impl Executor for Stub {
     }
 
     fn run(&mut self, phase: Phase, bucket: usize, i: &StepInputs) -> anyhow::Result<Vec<i32>> {
-        let rope = i.rope_pos.unwrap();
+        // text-only models get no rope_pos: plain positions
+        let rope = i.rope_pos.unwrap_or(i.positions);
         Ok(match phase {
             Phase::Prefill => {
                 let last = (i.seq_lens.unwrap()[0] - i.positions[0] - 1) as usize;
@@ -47,7 +48,8 @@ impl Executor for Stub {
 
 const TOK: ByteTokenizer = ByteTokenizer { vocab: 512 };
 
-fn app(mm: bool) -> (axum::Router, Arc<AtomicUsize>) {
+/// `chat`: the manifest has a chat format (Qwen4); `mm`: it also has the vision encoder.
+fn app_with(chat: bool, mm: bool) -> (axum::Router, Arc<AtomicUsize>) {
     let lay = Layout {
         page_size: 16,
         num_pages: 64,
@@ -76,6 +78,7 @@ fn app(mm: bool) -> (axum::Router, Arc<AtomicUsize>) {
         log,
         tokenizer: Arc::new(TOK),
         model_name: "usmith".into(),
+        chat,
         mm: mm.then(|| Arc::new(spec)),
     };
     (router(state), encodes)
@@ -231,12 +234,80 @@ async fn bad_requests_are_400() {
     let (st, _) = post(&app, json!({"messages": [{"role": "tool", "content": "x"}]})).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(encodes.load(Ordering::SeqCst), 0);
-    // a model without image input has no chat route
-    let (app, _) = app_text();
+    // a model without a chat format (not Qwen4) has no chat route
+    let (app, _) = app_no_chat();
     let (st, _) = post(&app, json!({"messages": [{"role": "user", "content": "hi"}]})).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 }
 
-fn app_text() -> (axum::Router, Arc<AtomicUsize>) {
-    app(false)
+fn app(mm: bool) -> (axum::Router, Arc<AtomicUsize>) {
+    app_with(true, mm)
+}
+
+#[tokio::test]
+async fn text_only_qwen4_manifest_serves_text_chat_and_rejects_images() {
+    let (app, encodes) = app(false);
+    let msgs = json!([{"role": "user", "content": "hi"}]);
+    let (st, out) = post(
+        &app,
+        json!({"messages": msgs, "max_tokens": 3, "return_token_ids": true}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let want = render_chat(
+        &TOK,
+        &[Msg {
+            role: "user".into(),
+            parts: vec![Part::Text("hi".into())],
+            reasoning: None,
+        }],
+        "high",
+        &[],
+        None,
+    )
+    .unwrap()
+    .len();
+    assert_eq!(v["usage"]["prompt_tokens"], want);
+    // plain positions: next token = position + 1
+    let n = want as i32;
+    assert_eq!(v["choices"][0]["token_ids"], json!([n, n + 1, n + 2]));
+    let (st, out) = post(
+        &app,
+        json!({"messages": image_msg(&png_url(448, 448, 3)), "max_tokens": 2}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{out}");
+    assert!(out.contains("the deployed manifest has no vision encoder"), "{out}");
+    assert_eq!(encodes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn image_model_without_its_encoder_rejects_images() {
+    // manifest `mm` but no `vision` section: encoder_patches is empty
+    let mut spec = MmSpec::qwen4(1024);
+    spec.encoder_patches.clear();
+    let err = usmith_serve::mm::prepare_image(
+        &base64::engine::general_purpose::STANDARD
+            .decode(png_url(448, 448, 3).split_once(',').unwrap().1)
+            .unwrap(),
+        &spec,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("the deployed manifest has no vision encoder"),
+        "{err}"
+    );
+}
+
+fn app_no_chat() -> (axum::Router, Arc<AtomicUsize>) {
+    app_with(false, false)
+}
+
+#[test]
+fn qwen4_manifests_have_the_qwen4_chat_format() {
+    use usmith_serve::config::chat_format;
+    assert_eq!(chat_format(Some("qwen4_moe"), false).as_deref(), Some("qwen4"));
+    assert_eq!(chat_format(None, true).as_deref(), Some("qwen4"));
+    assert_eq!(chat_format(Some("qwen3"), false), None);
 }

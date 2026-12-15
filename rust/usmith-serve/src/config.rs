@@ -54,6 +54,15 @@ pub struct ModelInfo {
     /// image processor settings. None: text only.
     #[serde(default)]
     pub mm: Option<MmSpec>,
+    /// Chat format of `/v1/chat/completions` (`"qwen4"`: `crate::mm::render_chat`). None: no chat route.
+    #[serde(default)]
+    pub chat_format: Option<String>,
+}
+
+/// The chat format of a manifest's `model`: Qwen4 manifests (`qwen4_moe`, with or without `mm`) render
+/// chats with the Qwen4 format.
+pub fn chat_format(model: Option<&str>, has_mm: bool) -> Option<String> {
+    (model == Some("qwen4_moe") || has_mm).then(|| "qwen4".to_string())
 }
 
 /// Manifest `mm` (written by `engines/qwen4_35b_a3b/export.py` `mm_spec`).

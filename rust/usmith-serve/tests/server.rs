@@ -48,6 +48,7 @@ fn app() -> (axum::Router, mpsc::Sender<Cmd>) {
         log,
         tokenizer: Arc::new(ByteTokenizer { vocab: 512 }),
         model_name: "usmith".into(),
+        chat: false,
         mm: None,
     };
     (router(state), tx)

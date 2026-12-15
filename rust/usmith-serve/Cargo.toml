@@ -9,11 +9,13 @@ axum = "0.8.9"
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 futures-util = "0.3.34"
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 memmap2 = "0.9.12"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
+# libjpeg-turbo built from the crate's bundled source (cmake): JPEG decodes as PIL does (PIL uses libjpeg-turbo)
+turbojpeg-sys = { version = "1.2.0", default-features = false, features = ["cmake"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "net", "signal"] }
 
 [dev-dependencies]

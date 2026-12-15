@@ -68,15 +68,16 @@ nkilib on PYTHONPATH: 39 passed, 5 skipped. Golden venv: `test_vision_golden.py`
 
 ## Serving (branch qwen4-vision-serve, CPU only, untested on device)
 
-Done: Rust preprocessing (bit-exact with HF on PNG), M-RoPE, `vision=True` step programs, chat API with
-image_url data: URLs, encoder cache keyed by image hash, nrt encoder call. 448x448 only. Bench recipe:
+Done: Rust preprocessing (bit-exact with HF on PNG and JPEG, libjpeg-turbo), M-RoPE, `vision=True` step
+programs, chat API (text-only Qwen4 manifests too) with image_url data: URLs, encoder cache keyed by image
+hash, nrt encoder call. 448x448 only. Bench recipe:
 
 1. Text export with `mm` (campaign has `vision_config.json`): `usmith export campaigns/qwen4-35b-a3b-vision
    --model-path <model> -o <ex>`, then `vision_export export <model> <ex>` and `vision_export neff <ex>`.
 2. Step NEFFs (vision sources follow from manifest `mm`): `python -m engines.qwen4_35b_a3b.build_neffs <ex>
    decode1|decode8|prefill1024|mixed8`, each copied to `<ex>/neff/`.
 3. Lease 8 cores and a port. `NEURON_RT_ROOT_COMM_ID=127.0.0.1:62182 usmith-serve --executor nrt
-   --manifest <ex>/manifest.json --host 127.0.0.1 --port <p>` (built with `--features neuron`).
+   --manifest <ex>/manifest.json --host 127.0.0.1 --port <p>` (`--features neuron`; cmake builds libjpeg-turbo).
 4. Client (vllm 0.32; flags read from vllm source, confirm with `vllm bench serve --help`), for c in 1 4 8:
    `vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --host 127.0.0.1 --port <p>
    --model Qwen/Qwen4-35B-A3B --tokenizer <model> --dataset-name random-mm --random-input-len 128
