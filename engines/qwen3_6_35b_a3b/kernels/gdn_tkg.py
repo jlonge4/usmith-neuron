@@ -140,32 +140,48 @@ def gdn_tkg(
     )
     kernel_assert(B * num_v_heads == BH, f"BH must equal B * num_v_heads, got {B=}, {num_v_heads=}, {BH=}")
 
-    # ========== All heads at once (one core) ==========
-    # The upstream kernel ran a Python-unrolled loop of ~16 dependent small ops per head on [1, V] tiles
-    # (32 heads at B = 8, ~138 us per layer on device, profile 2026-12-14). Here every head goes through
-    # the same instructions with V (or K) on partitions and heads on the free axis. Per head there is
-    # one matmul (S^T [k | q]) and one fused state update; everything else is a few batched ops.
-    #   kv  = exp(g) * (S^T k)          qS = exp(g) * (S^T q)        (S = incoming state)
-    #   delta = (v - kv) * beta         out = qS + (q . k) * delta   (= q^T S_out)
-    #   S_out = exp(g) * S + k delta^T  (one matmul per 512 columns: k rows x block-diagonal delta)
+    out = nl.ndarray((BH, V), dtype=nl.bfloat16, buffer=nl.shared_hbm)  # hbm-lint: allowed (called only inside private_shared_hbm: mixed_gdn._gdn_tkg)
+    state_out = nl.ndarray((BH, K, V), dtype=nl.float32, buffer=nl.shared_hbm)  # hbm-lint: allowed (called only inside private_shared_hbm: mixed_gdn._gdn_tkg)
+
+    # State in one transposed DMA: S_all[k, h * V + v] = state_in[h, k, v].
+    S_all = nl.ndarray((K, BH * V), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=S_all, src=state_in.ap(pattern=[[V, K], [K * V, BH], [1, V]], offset=0))
+    gdn_tkg_heads(S_all, q, k, v, b, a, A_log, dt_bias, z, norm_weight, out)
+    nisa.dma_copy(dst=state_out.ap(pattern=[[V, K], [K * V, BH], [1, V]], offset=0), src=S_all)
+    return out, state_out
+
+
+def gdn_tkg_heads(S_all, q, k, v, b, a, A_log, dt_bias, z, norm_weight, out):
+    """gdn_tkg's compute as a traced body (no state DMAs): ``S_all`` [K, BH * V] fp32 SBUF holds the
+    incoming state as S_all[k, h * V + v] = S[h, k, v] and is updated in place; the gated-norm output
+    [BH, V] is written to ``out`` (HBM). A step kernel loads each row's slot straight into ``S_all``
+    and stores it back (mixed_gdn.gdn_decode_body), with no HBM copies of the state in between.
+
+    All heads at once (one core). The upstream kernel ran a Python-unrolled loop of ~16 dependent
+    small ops per head on [1, V] tiles (32 heads at B = 8, ~138 us per layer on device, profile
+    2026-12-14). Here every head goes through the same instructions with V (or K) on partitions and
+    heads on the free axis. Per head there is one matmul (S^T [k | q]) and one fused state update;
+    everything else is a few batched ops.
+        kv  = exp(g) * (S^T k)          qS = exp(g) * (S^T q)        (S = incoming state)
+        delta = (v - kv) * beta         out = qS + (q . k) * delta   (= q^T S_out)
+        S_out = exp(g) * S + k delta^T  (one matmul per 512 columns: k rows x block-diagonal delta)
+    """
+    BH, K = q.shape
+    _, V = v.shape
+    num_v_heads = A_log.shape[0]
+    B = BH // num_v_heads
     kernel_assert(nl.num_programs(0) == 1, "gdn_tkg (batched heads) runs on one core (LNC1)")
     kernel_assert(K == V and BH <= 128, f"batched gdn_tkg needs K == V and BH <= 128, got {K=}, {V=}, {BH=}")
+    kernel_assert(tuple(S_all.shape) == (K, BH * V), f"S_all must be [K, BH * V], got {S_all.shape=}")
     H, P = BH, K
     f32, bf16 = nl.float32, nl.bfloat16
     HVn = num_v_heads
-
-    out = nl.ndarray((BH, V), dtype=nl.bfloat16, buffer=nl.shared_hbm)  # hbm-lint: allowed (called only inside private_shared_hbm: mixed_gdn._gdn_tkg)
-    state_out = nl.ndarray((BH, K, V), dtype=nl.float32, buffer=nl.shared_hbm)  # hbm-lint: allowed (called only inside private_shared_hbm: mixed_gdn._gdn_tkg)
     scale = 1.0 / math.sqrt(K)
-
-    # State in one transposed DMA: S_all[k, h * V + v] = state_in[h, k, v].
-    S_all = nl.ndarray((K, H * V), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=S_all, src=state_in.ap(pattern=[[V, K], [K * V, H], [1, V]], offset=0))
 
     # q, k, v, z as contiguous rows, then [P, H] columns by tensor-engine transposes.
     rows = nl.ndarray((H, 4 * K), dtype=q.dtype, buffer=nl.sbuf)
     for j, src in enumerate((q, k, v, z)):
-        nisa.dma_copy(dst=rows[0:H, j * K:(j + 1) * K], src=src)
+        nisa.dma_copy(dst=rows[0:H, j * K:(j + 1) * K], src=src)  # dma-lint: allowed (4 contiguous loads)
     cols_ps = nl.ndarray((P, 4 * H), dtype=q.dtype, buffer=nl.psum)
     for j in range(4):
         nisa.nc_transpose(dst=cols_ps[0:P, j * H:(j + 1) * H], data=rows[0:H, j * K:(j + 1) * K])
@@ -305,6 +321,3 @@ def gdn_tkg(
                                       op0=nl.multiply, operand0=eg[0:P, h:h + 1], op1=nl.add,
                                       operand1=op_ps[0:K, hh * V:(hh + 1) * V])
 
-    nisa.dma_copy(dst=state_out.ap(pattern=[[V, K], [K * V, H], [1, V]], offset=0), src=S_all)
-
-    return out, state_out
