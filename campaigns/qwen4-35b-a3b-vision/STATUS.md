@@ -47,15 +47,7 @@ Gate: rel L2 vs fp32 transformers over 196 rows, median / p90; all 8 ranks ident
 | 1 checker + text | 1.59e-2 / 6.27e-2 | 2.27e-2 / 7.74e-2 | PASS |
 | 2 texture | 1.95e-2 / 4.28e-2 | 2.11e-2 / 4.73e-2 | PASS |
 
-- Numerics needed: fp32 row-parallel partials and all-reduces (one message per [784, 1152]), an fp32 residual
-  stream, no q-scale fold, RoPE in fp32 outside nkilib `qkv`, and fp32 cos/sin inputs. With bf16 cos/sin
-  image 2 fails (p90 5.12e-2). History in `TACTICS.md` and engine NOTES.md.
-- Time (`nrt_time_tp`, 50 runs): 27 blocks 14.22 ms median; per block 499 us ((L8 - L4) / 4: 1.24, 1.73,
-  2.74, 4.73 ms at 1, 2, 4, 8 blocks); fixed part (embed, merger, launch) about 0.74 ms. With bf16
-  all-reduces a block is about 370 us (4 blocks 2.22 ms), but that build fails the gate.
-- Per-layer (one block) floor is about 145 us (TE 44 us, two bf16 all-reduces 100 us). The fp32 all-reduces alone
-  price at about 180 us per block on the measured link.
-- Link: 78 to 90 GB/s per rank (`vit_cc.py`; table in `methodology/hw/trn2-lnc1.md`). Compile 25 s.
+- Numerics, timing per block, per-layer floor and link details: `CHANGELOG.md` (2026-12-15 device results).
 
 ## Gates
 
@@ -94,16 +86,12 @@ per block from `vit_counts.py` (simulator, NKI instructions and DMA bytes per pr
 
 ## Serving (branch qwen4-vision-serve)
 
-Done on CPU: Rust preprocessing bit-exact with HF on PNG and JPEG (libjpeg-turbo), M-RoPE, `vision=True`
-step programs, chat API (text-only Qwen4 manifests too) with image_url data: URLs, encoder cache keyed by
-image hash, nrt encoder call. 448x448 only. Device 2026-12-15: single-request image chat works (stop-sign
-test image described correctly); TTFT 0.272 s with encode, decode 76.4 tok/s (13.1 ms/step), encode 53.6 ms.
-Bench recipe (vllm 0.32 flags read from source; confirm with `--help`), c in 1 4 8:
-`vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --host 127.0.0.1 --port <p>
---model Qwen/Qwen4-35B-A3B --tokenizer <model> --dataset-name random-mm --random-input-len 128
---random-output-len 256 --random-range-ratio 0 --random-mm-base-items-per-request 1
---random-mm-num-mm-items-range-ratio 0 --random-mm-limit-mm-per-prompt '{"image": 1, "video": 0}'
---random-mm-bucket-config '{(448, 448, 1): 1.0}' --ignore-eos --max-concurrency $c --num-prompts $((c*16))`
+usmith-serve takes image chats (`/v1/chat/completions`, image_url data: URLs, 448x448 only): Rust preprocessing
+bit-exact with HF (PNG and JPEG), M-RoPE, `vision=True` step programs, encoder cache keyed by image hash.
+Device, 1 request (stop-sign test image described correctly): TTFT 0.272 s with encode, decode 76.4 tok/s,
+encode 53.6 ms per image in the server (the NEFF alone is 14.2 ms; the rest is host input writes and the
+host bounce of image_embeds). Bench: `vllm bench serve --backend openai-chat --dataset-name random-mm`, one
+448x448 image + 128 text tokens, OSL 256, c = 1/4/8; exact flags and results in `bench/`.
 
 ## Questions for the human
 

@@ -42,3 +42,15 @@ bf16 weights (`vit_golden.py`), with the residual rounded to bf16 between all-re
 4. Merger MLP: two matmuls with the erf GELU between them (option b). An output-width option in the
    vendored nkilib MLP would touch about 6 files and 3000 lines (tile info, projection, tensor IO,
    allocation, validation), so the fallback was used. Details in engine NOTES.md.
+
+## 2026-12-15: encoder device results (detail moved from STATUS.md)
+
+- Numerics needed: fp32 row-parallel partials and all-reduces (one message per [784, 1152]), an fp32 residual
+  stream, no q-scale fold, RoPE in fp32 outside nkilib `qkv`, and fp32 cos/sin inputs. With bf16 cos/sin
+  image 2 fails (p90 5.12e-2). History in `TACTICS.md` and engine NOTES.md.
+- Time (`nrt_time_tp`, 50 runs): 27 blocks 14.22 ms median; per block 499 us ((L8 - L4) / 4: 1.24, 1.73,
+  2.74, 4.73 ms at 1, 2, 4, 8 blocks); fixed part (embed, merger, launch) about 0.74 ms. With bf16
+  all-reduces a block is about 370 us (4 blocks 2.22 ms), but that build fails the gate.
+- Per-layer (one block) floor is about 145 us (TE 44 us, two bf16 all-reduces 100 us). The fp32 all-reduces alone
+  price at about 180 us per block on the measured link.
+- Link: 78 to 90 GB/s per rank (`vit_cc.py`; table in `methodology/hw/trn2-lnc1.md`). Compile 25 s.
