@@ -13,7 +13,6 @@ dependencies = ["numpy>=1.26", "pyyaml>=6", "aiohttp>=3.9", "pydantic>=2.0"]
 [project.optional-dependencies]
 test = ["pytest>=8", "torch>=2.4", "transformers>=4.51"]
 lint = ["ruff>=0.9", "ty", "vulture>=2.14"]
-agent = ["pydantic-ai-slim[bedrock]>=1.0"]
 hf = ["safetensors>=0.4", "transformers>=4.51", "ml_dtypes>=0.4", "tokenizers>=0.20"]
 plot = ["matplotlib>=3.8"]
 gates = ["datasets>=2.19"]
@@ -34,7 +33,7 @@ target-version = "py310"
 # device-only (nki/nkilib) and optional extras (hf, gates, plot): imported lazily where used
 allowed-unresolved-imports = [
     "nki", "nki.**", "nkilib", "nkilib.**",
-    "ml_dtypes", "pydantic_ai", "pydantic_ai.**",
+    "ml_dtypes",
     "torch", "torch.**", "tokenizers", "safetensors", "safetensors.**",
     "transformers", "transformers.**", "tiktoken", "tiktoken.**", "PIL", "PIL.**", "torchvision", "torchvision.**", "datasets", "matplotlib", "matplotlib.**",
 ]
@@ -45,6 +44,6 @@ unused-ignore-comment = "ignore"
 
 [tool.vulture]
 paths = ["usmith", "engines", "tests", ".github/vulture_whitelist.py"]
-exclude = ["usmith/schemas.py", "usmith/loop/state.py"]
-ignore_decorators = ["@nki.jit", "@field_validator", "@model_validator", "@*.output_validator"]
+exclude = ["usmith/schemas.py"]
+ignore_decorators = ["@nki.jit", "@field_validator", "@model_validator"]
 min_confidence = 60
