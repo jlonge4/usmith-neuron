@@ -17,3 +17,4 @@ pub mod executor;
 pub mod ple;
 pub mod server;
 pub mod tokenizer;
+pub mod vision;
