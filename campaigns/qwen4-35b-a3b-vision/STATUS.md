@@ -84,7 +84,8 @@ milestone has not been run (no speed claim yet).
 
 Done on CPU: Rust preprocessing bit-exact with HF on PNG and JPEG (libjpeg-turbo), M-RoPE, `vision=True`
 step programs, chat API (text-only Qwen4 manifests too) with image_url data: URLs, encoder cache keyed by
-image hash, nrt encoder call. 448x448 only. Device: in progress on the single-request image chat.
+image hash, nrt encoder call. 448x448 only. Device 2026-12-15: single-request image chat works (stop-sign
+test image described correctly); TTFT 0.272 s with encode, decode 76.4 tok/s (13.1 ms/step), encode 53.6 ms.
 Bench recipe (vllm 0.32 flags read from source; confirm with `--help`), c in 1 4 8:
 `vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --host 127.0.0.1 --port <p>
 --model Qwen/Qwen4-35B-A3B --tokenizer <model> --dataset-name random-mm --random-input-len 128
