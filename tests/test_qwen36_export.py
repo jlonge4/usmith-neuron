@@ -294,9 +294,9 @@ def test_real_model_per_rank_shapes():
 def test_matches_the_goldens_on_a_transformers_model(tmp_path):
     torch = pytest.importorskip("torch")
     transformers = pytest.importorskip("transformers")
+    from engines.qwen3_6_35b_a3b.mixed_gdn_ref import GdnDims, shard_hf_layer
     from engines.qwen3_6_35b_a3b.ref_attention import shard_hf_attention
     from engines.qwen3_6_35b_a3b.ref_moe import shard_hf_moe
-    from engines.qwen38_27b.mixed_gdn_ref import GdnDims, shard_hf_layer
 
     hf_cfg = transformers.Qwen3_5MoeTextConfig(
         hidden_size=128, num_hidden_layers=4, num_attention_heads=8, num_key_value_heads=2, head_dim=16,

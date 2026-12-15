@@ -22,6 +22,12 @@ from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
     Qwen3_5MoeTextRotaryEmbedding,
 )
 
+from engines.qwen3_6_35b_a3b.mixed_gdn_ref import (
+    GdnDims,
+    mixed_step,
+    shard_hf_layer,
+    zero_states,
+)
 from engines.qwen3_6_35b_a3b.ref_attention import (
     causal_step,
     shard_hf_attention,
@@ -29,12 +35,6 @@ from engines.qwen3_6_35b_a3b.ref_attention import (
 from engines.qwen3_6_35b_a3b.ref_attention import mixed_step as attn_mixed_step
 from engines.qwen3_6_35b_a3b.ref_common import rmsnorm_1p
 from engines.qwen3_6_35b_a3b.ref_moe import moe_forward, shard_hf_moe
-from engines.qwen38_27b.mixed_gdn_ref import (
-    GdnDims,
-    mixed_step,
-    shard_hf_layer,
-    zero_states,
-)
 
 TP = 8
 TOL = {"rtol": 3e-4, "atol": 2e-5}

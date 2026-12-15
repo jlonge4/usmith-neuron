@@ -38,9 +38,6 @@ gates:
   - name: unit
     cmd: python -m pytest -q tests
     timeout: 900
-  - name: gdn-golden
-    cmd: python -m pytest -q engines/qwen38_27b/tests
-    timeout: 3600
   - name: qwen36-golden
     cmd: python -m pytest -q engines/qwen3_6_35b_a3b/tests
     timeout: 7200

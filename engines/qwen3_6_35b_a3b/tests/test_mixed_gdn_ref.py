@@ -20,7 +20,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
     Qwen3_5GatedDeltaNet,
 )
 
-from engines.qwen38_27b.mixed_gdn_ref import (
+from engines.qwen3_6_35b_a3b.mixed_gdn_ref import (
     QWEN36_35B_A3B,
     QWEN38_27B,
     mixed_step,

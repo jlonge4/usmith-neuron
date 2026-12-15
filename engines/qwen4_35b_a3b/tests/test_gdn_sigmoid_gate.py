@@ -21,7 +21,11 @@ import nki.language as nl
 from nkilib.experimental.gdn.gdn_cte_utils import build_mask_pack
 
 from engines.qwen3_6_35b_a3b.kernels.mixed_gdn import gdn_chunk_body, gdn_decode_body
-from engines.qwen38_27b.mixed_gdn_ref import QWEN36_35B_A3B, GdnRankWeights, mixed_step
+from engines.qwen3_6_35b_a3b.mixed_gdn_ref import (
+    QWEN36_35B_A3B,
+    GdnRankWeights,
+    mixed_step,
+)
 from usmith.kernels.nki_utils import private_shared_hbm
 
 warnings.filterwarnings("ignore")

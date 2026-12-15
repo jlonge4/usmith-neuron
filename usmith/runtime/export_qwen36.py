@@ -10,7 +10,7 @@ Per-rank layouts (rank ``r`` of ``tp``; ``hk, hv`` DeltaNet key/value heads per 
 heads per rank, ``Ir = moe_intermediate / tp``, ``Sr = shared_intermediate / tp``, ``Vr = vocab / tp``).
 Every linear weight is ``[in, out]`` (the graph IR's ``linear``: ``y = x @ W``), so it is the
 transpose of the HF ``[out, in]`` weight. ``wqkv``, ``conv_w`` and ``w_out`` follow
-``engines/qwen38_27b/mixed_gdn_ref.shard_hf_layer``; attention follows
+``engines/qwen3_6_35b_a3b/mixed_gdn_ref.shard_hf_layer``; attention follows
 ``engines/qwen3_6_35b_a3b/ref_attention.shard_hf_attention``; MoE follows
 ``engines/qwen3_6_35b_a3b/ref_moe.shard_hf_moe`` (layout ``tp``)::
 
