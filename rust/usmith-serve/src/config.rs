@@ -46,6 +46,20 @@ pub struct ModelInfo {
     /// model has no per-sequence state (Qwen3), and steps carry no state slot inputs.
     #[serde(default)]
     pub state_slots: Option<usize>,
+    /// PLE (Qwen4 per-layer n-gram embedding): where the host reads the n-gram table. Every step then
+    /// carries `ple_rows` (see `StepInputs::ple_rows`). None: no PLE.
+    #[serde(default)]
+    pub ple: Option<PleSpec>,
+}
+
+/// Manifest `ple`: `{"model_path": <HF checkpoint dir>, "ple_layer_index": 0}`. The table, hash
+/// config and PLE layer come from that checkpoint (`config.json`, safetensors); a relative
+/// `model_path` is relative to the manifest.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct PleSpec {
+    pub model_path: std::path::PathBuf,
+    #[serde(default)]
+    pub ple_layer_index: usize,
 }
 
 pub fn eos_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<i32>, D::Error> {

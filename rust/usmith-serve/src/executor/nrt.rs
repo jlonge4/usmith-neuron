@@ -20,6 +20,9 @@
 //!   the KV cache. The step programs index them with the `state_slots` /
 //!   `state_slot` inputs; [`Executor::reset_state`] zeroes one slot's row of every
 //!   such tensor on every rank when the engine admits a request to it.
+//! * PLE (manifest `ple`): a NEFF input named `ple_rows` gets the step's `StepInputs::ple_rows`
+//!   (bf16 `[rows, ple_embed_dim]`, host-gathered n-gram table rows) every step, on every rank.
+//!   A program that reads `ple_rows` with no manifest `ple` is a load error.
 //! * TP: rank r runs on NeuronCore `start_core + r`, loaded with
 //!   `nrt_load_collectives` (device id r of tp) when tp > 1. libnrt then needs
 //!   `NEURON_RT_ROOT_COMM_ID` (single node: `127.0.0.1:62182`, loopback only). Every rank executes
@@ -44,6 +47,7 @@ use super::pool::{Job, RankPool};
 use super::staged::{self, NEXT_TOKENS, Plan, ProgramSpec, Target};
 use super::{Executor, Phase, StepInputs};
 use crate::config::{Layout, ModelInfo};
+use crate::ple::PLE_ROWS;
 
 /// NKI's suffix for the input half of an aliased (in-place) tensor.
 pub const MUST_ALIAS_SUFFIX: &str = ".must_alias_input";
@@ -392,6 +396,8 @@ struct Manifest {
     mixed_chunk: Option<usize>,
     #[serde(default)]
     neffs: HashMap<String, String>,
+    #[serde(default)]
+    ple: Option<crate::config::PleSpec>,
     programs: HashMap<String, ProgramSpec>,
     resident: Vec<ResidentSpec>,
 }
@@ -583,6 +589,16 @@ impl NrtExecutor {
         for (i, plan) in plans.iter().enumerate() {
             programs.push(load_program(&names[&i], plan, &neffs, &resident, start_core)?);
         }
+        let reads_ple = programs.iter().any(|p| p.inputs[0].contains_key(PLE_ROWS));
+        match (&m.ple, reads_ple) {
+            (None, true) => bail!("a program reads {PLE_ROWS} but the manifest has no `ple`"),
+            (Some(_), false) => eprintln!("usmith-serve: manifest has `ple` but no program reads {PLE_ROWS}"),
+            _ => {}
+        }
+        let ple = m.ple.map(|mut s| {
+            s.model_path = root.join(&s.model_path);
+            s
+        });
         let mut prefill_prior: HashMap<usize, usize> = HashMap::new();
         let mut mixed_prior: Option<usize> = None;
         for ((ph, b), v) in &index {
@@ -613,6 +629,7 @@ impl NrtExecutor {
             prefill_prior,
             mixed_prior,
             state_slots,
+            ple,
         };
         Ok((
             NrtExecutor {
@@ -683,6 +700,17 @@ impl Executor for NrtExecutor {
                     }
                     t.write(b, 0)?;
                 }
+            }
+            if let Some(t) = ins.get(PLE_ROWS) {
+                let rows = inputs
+                    .ple_rows
+                    .with_context(|| format!("{}:{bucket} reads {PLE_ROWS}, the step has none", phase.as_str()))?;
+                // bf16 bits as little-endian bytes (the host is little-endian, as the i32 inputs)
+                let b = unsafe { std::slice::from_raw_parts(rows.as_ptr().cast::<u8>(), rows.len() * 2) };
+                if t.size() != b.len() {
+                    bail!("step input {PLE_ROWS}: {} bytes, NEFF expects {}", b.len(), t.size());
+                }
+                t.write(b, 0)?;
             }
         }
         for (ci, ranks) in p.calls.iter().enumerate() {

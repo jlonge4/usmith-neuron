@@ -38,6 +38,10 @@ impl Phase {
 /// state) also get the state slot of every sequence in the step: `state_slots` (one per decode row,
 /// scratch slot 0 for padded rows) and `state_slot` (`[1]`, the prefill chunk's sequence). Decode
 /// steps carry only `state_slots`, prefill steps only `state_slot`, mixed steps both.
+///
+/// Models with PLE (`ModelInfo::ple`, Qwen4) also get `ple_rows`: `[rows, ple_embed_dim]` bf16 (raw
+/// bits), one row per row of `tokens` (prefill: bucket rows; decode: bucket; mixed: chunk + B),
+/// padded rows zero. It is the only non-int32 input, so it is not in [`StepInputs::named`].
 pub struct StepInputs<'a> {
     pub tokens: &'a [i32],
     pub positions: &'a [i32],
@@ -50,6 +54,8 @@ pub struct StepInputs<'a> {
     pub state_slots: Option<&'a [i32]>,
     /// Per-sequence state: the prefill chunk's state slot (`[1]`).
     pub state_slot: Option<&'a [i32]>,
+    /// PLE: each row's n-gram embedding rows, bf16 bits (`crate::ple::PLE_ROWS`).
+    pub ple_rows: Option<&'a [u16]>,
 }
 
 impl StepInputs<'_> {
