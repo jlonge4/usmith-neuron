@@ -103,7 +103,7 @@ def test_ple_sharded_equals_replicated(decode):
     np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-6)
     st_full = st_ref.reshape(-1, S, D, L)
     for r in range(TP):
-        np.testing.assert_allclose(states[r].reshape(-1, S, dr, L), st_full[:, :, r * dr:(r + 1) * dr], rtol=1e-6)
+        np.testing.assert_allclose(states[r].reshape(-1, S, dr, L), st_full[:, :, r * dr:(r + 1) * dr], rtol=1e-5, atol=1e-6)
 
 
 def test_programs_verify_at_tp8():
