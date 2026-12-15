@@ -7,15 +7,15 @@ trn2-lnc1 (LNC=1, per logical core)
   link = 640 GB/s (spec)
 Entitlement of vision.N3136.tp8x1 on trn2-lnc1  context={}
   roofs: {'P[bf16]': '78.60T spec', 'P[fp8]': '158.00T spec', 'P[fp32]': '20.00T spec', 'BW': '311G measured'}
-  floor_ideal           6320.0 us   (W=377.625 GFLOP, mandatory Q=0.120 GB, collectives 1515.6 us)
-  floor_as_written     13102.1 us   (sum of node floors, no cross-node overlap)
+  floor_ideal           6399.8 us   (W=377.625 GFLOP, mandatory Q=0.120 GB, collectives 1595.4 us)
+  floor_as_written     13181.9 us   (sum of node floors, no cross-node overlap)
   structure headroom    6782.1 us   (fix Q: fuse / keep resident)
   by kernel (sum of node floors):
-    bias_residual        3784.7 us   28.9%
-    linear_bias          2601.7 us   19.9%
-    layernorm            2556.4 us   19.5%
-    linear               2093.3 us   16.0%
-    all_reduce           1515.6 us   11.6%
+    bias_residual        3784.7 us   28.7%
+    linear_bias          2601.7 us   19.7%
+    layernorm            2556.4 us   19.4%
+    linear               2093.3 us   15.9%
+    all_reduce           1595.4 us   12.1%
     vit_attention         486.5 us    3.7%
     pos_embed_add          63.9 us    0.5%
     merge_rows              0.0 us    0.0%

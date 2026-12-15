@@ -24,9 +24,16 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 from nkilib.core.attention.attention_cte import attention_cte
-from nkilib.core.output_projection.output_projection_cte.output_projection_cte import output_projection_cte
+from nkilib.core.output_projection.output_projection_cte.output_projection_cte import (
+    output_projection_cte,
+)
 from nkilib.core.qkv.qkv import qkv
-from nkilib.core.utils.common_types import ActFnType, NormType, OProjAttentionLayout, QKVOutputLayout
+from nkilib.core.utils.common_types import (
+    ActFnType,
+    NormType,
+    OProjAttentionLayout,
+    QKVOutputLayout,
+)
 
 from engines.qwen4_35b_a3b.kernels.vit_mlp import mlp
 

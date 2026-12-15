@@ -4,96 +4,88 @@
 
 Step 0 done on CPU, 2026-12-15: all 8 references inspected (REFERENCES.md, `init_refs.json`) and the
 encoder entitled at every layout. The human answered the step 0 questions the same day (Decisions below).
-CPU kernel phase started: the encoder MLP runs on the vendored nkilib CTE MLP in `nki.simulate`.
-Blocked items are listed under Questions. No device work yet.
+PR #26 (measured collective latency) merged into main and was merged into this branch; the entitlement
+below uses it. CPU kernel phase in progress: the per-rank encoder pieces match the reference kernels in
+`nki.simulate`. No device work yet.
 
 ## Decisions (human, 2026-12-15)
 
-1. Layout: encoder TP8 for 1 image per request. TP2 x 4 is out of scope for now. It entitles 5.30 ms
-   against TP8's 6.32 ms at 4 images, so revisit it if batched images matter.
-2. Processor backend: use the one that runs with the deps in the campaign venv. If both run, use the
-   transformers default. The checkpoint names `Qwen2VLImageProcessorFast`, which is the torchvision backend.
-   With no backend set, transformers picks torchvision when it is installed and PIL otherwise. **Neither
-   torchvision nor PIL imports in the venv** (nor torch or transformers), so no choice is possible yet
-   (Question 1).
+1. Layout: encoder TP8 for 1 image per request. TP2 x 4 is out of scope for now. It entitles 5.38 ms
+   against TP8's 6.40 ms at 4 images, so revisit it if batched images matter.
+2. Python deps: the campaign venv stays as it is (it carries the renamed NKI simulator wheel). Goldens and
+   processor checks run in a separate venv with torch 2.15.0, torchvision 0.29.2 and transformers 5.27.1.
+   Tests that need torch skip cleanly without it. The processor reference is the torchvision backend.
 3. Checkpoint configs were fetched (configs only, not committed). The vision_config equals
    `vision_config.json`. There is no vision rope_theta, so the transformers default 10000 applies.
-   Pixels: min 65536 (256 x 256) and max 16777216. mean = std = 0.5, not the CLIP class defaults. No fixes
-   were needed (REFERENCES.md section 0).
-4. Link bandwidth: measure it in the next device session (plan below). The all_gather latency is measured
-   on branch qwen4-merge (PR #26). After #26 merges into main, rebase onto main and rerun the vision
-   entitle with it.
+   Pixels: min 65536 (256 x 256) and max 16777216. mean = std = 0.5, not the CLIP class defaults.
+   The checkpoint's remote `Qwen4VLProcessor` was read, not run: it only expands each `<|image_pad|>` to
+   grid.prod() // 4 placeholder tokens. Pixels come from the in-library `Qwen2VLImageProcessor`.
+4. Merger MLP: two matmuls with the erf GELU between them (option b). An output-width option in the
+   vendored nkilib MLP would touch about 6 files and 3000 lines (tile info, projection, tensor IO,
+   allocation, validation), so the fallback was used. Details in engine NOTES.md.
+5. Link bandwidth: measure it in the next device session (plan below).
 
 ## Entitlement (trn2-lnc1; `usmith entitle --phase vision`, outputs in `entitle/`)
 
 One image is 448x448 = 784 patches (196 tokens). Floors are for the busiest core. Roofs: BW 311 GB/s
-measured, P 78.6 TF/s spec, link 640 GB/s spec, all_reduce 8 us measured.
+measured, P 78.6 TF/s spec, link 640 GB/s spec, collective latency measured in-kernel at TP8 LNC1
+(all_reduce 9.45 us, all_gather 4.75 us per op, `methodology/hw/trn2-lnc1.md`). Rerun 2026-12-15.
 
-| layout | images | floor_ideal | W/core | Q mandatory/core | collectives | binding |
+| layout | images | floor_ideal | W/core | Q mandatory/core | collectives | was (8 us AR) |
 |---|---|---|---|---|---|---|
-| TP8 (2 heads/rank) | 1 | **1.91 ms** | 94.4 GFLOP | 120 MB | 0.71 ms (55 all-reduce) | TE 1.20 ms + collectives |
-| replicated (TP1 x 8) | 1 | 9.37 ms | 735.8 GFLOP | 893 MB | 0.01 ms | TE 9.36 ms |
-| TP8 | 4 | **6.32 ms** | 377.6 GFLOP | 120 MB | 1.52 ms | TE 4.80 ms + collectives |
-| replicated (1 image/core) | 4 | 9.37 ms | 735.8 GFLOP | 893 MB | 0.01 ms | TE 9.36 ms |
-| TP2 x 4 (out of scope) | 4 | 5.30 ms | 369.3 GFLOP | 451 MB | 0.60 ms | TE |
+| TP8 (2 heads/rank) | 1 | **1.99 ms** | 94.4 GFLOP | 120 MB | 0.79 ms (55 all-reduce) | 1.91 ms |
+| replicated (TP1 x 8) | 1 | 9.38 ms | 735.8 GFLOP | 893 MB | 0.01 ms | 9.37 ms |
+| TP8 | 4 | **6.40 ms** | 377.6 GFLOP | 120 MB | 1.60 ms | 6.32 ms |
+| replicated (1 image/core) | 4 | 9.38 ms | 735.8 GFLOP | 893 MB | 0.01 ms | 9.37 ms |
+| TP4 x 2 | 4 | 5.72 ms | 372.1 GFLOP | 230 MB | 0.99 ms | 5.64 ms |
+| TP2 x 4 (out of scope) | 4 | 5.38 ms | 369.3 GFLOP | 451 MB | 0.68 ms | 5.30 ms |
 
-- Replicated beats TP8 only at 6 or more simultaneous images.
+- TP8 at 1 image: TE 1.20 ms plus collectives 0.79 ms. Collectives are 40% of it, and their byte term
+  still uses the spec link bandwidth.
+- Replicated beats TP8 only at 6 or more simultaneous images. The ranking of layouts did not change.
 - For scale, text prefill C1024 entitles to 30.9 ms ideal.
-- Risks:
-  - Collectives are 37% of the 1-image TP8 floor and are priced at the spec link bandwidth.
-  - Per-rank matmuls are narrow (qkv 432 columns, fc1 538, proj 144 rows).
-  - 784 is not a multiple of 128.
+- Risks: per-rank matmuls are narrow (qkv 432 columns, fc1 538, proj 144 rows); 784 is not a multiple of 128.
 
 ## CPU kernel phase
 
-- `engines/qwen4_35b_a3b/kernels/vit_mlp.py`: nkilib `core/mlp/mlp.py` vendored from nki-library
-  7c9c5314a9 (header kept, CTE only; see engine NOTES.md). Used non-gated with LayerNorm, up and down
-  biases and tanh GELU.
-- `tests/test_vit_mlp.py`: 8 TP8 ranks summed vs the TP1 reference kernels gives rel 3.9e-3 at 784 and 256
-  rows (gate 2e-2). fc2's bias is passed on rank 0 only.
-- Golden: the reference kernels (`usmith.kernels.vision`) match an independent NumPy HF forward
-  (`tests/test_vision_encoder.py`). They are not yet matched against transformers itself (Question 1).
-- Merger MLP: the nkilib MLP requires the output width to equal the input width H (down weights `[I, H]`,
-  bias `(1, H)`), but the merger is 4608 -> 4608 -> 2048. The non-gated path and both GELUs are supported,
-  and only this shape is missing. No workaround has been written (Question 2).
-- Not started:
-  - LN1 + qkv (nkilib `qkv`), `attention_cte` with per-image bounds and 2D RoPE, `output_projection`;
-  - merger LayerNorm;
-  - `usmith brief`.
+`usmith brief --phase vision` generated at 1b8a268 (nodes v0.norm1 to merger.fc2). Kernels in
+`engines/qwen4_35b_a3b/kernels/` (nkilib from nki-library 7c9c5314a9 on PYTHONPATH), NKI 0.7.0b1 simulator,
+bf16, rel error vs the NumPy reference kernels:
+
+| piece | kernels | rel err |
+|---|---|---|
+| LN1 + qkv + bias + 2D RoPE | nkilib `qkv` (LAYER_NORM, fused_rope) | 3.4e-3 |
+| attention + proj, 1 image | `attention_cte` non-causal + `output_projection_cte` | 2.2e-3 |
+| attention, packed [784, 784] / [256, 64, 784] | per-image `bound_min`/`bound_max` | 2.2e-3 / 2.4e-3 |
+| LN2 + MLP, 8 ranks summed | vendored nkilib CTE MLP, tanh GELU (`vit_mlp.py`) | 3.9e-3 |
+| merger LN + fc1 + erf GELU + fc2 | new LN kernel, `qkv` as GEMM, `output_projection_cte` | 3.5e-3 |
+
+- Attention: the 72^-0.5 scale is folded into the q weights and bias on the host, because the bounds path
+  of `attention_cte` requires scale 1.0. Packed lengths are padded to a multiple of 128.
+- `hf_map.vision_weights` maps HF `visual.*` names to the program weights of one rank.
+- Golden: the reference kernels match an independent NumPy HF forward (`tests/test_vision_encoder.py`).
+  Not yet matched against transformers `Qwen4MoeVisionModel`.
+- Not done: patch embed and position embedding have no NKI kernel yet (host reference for now).
 
 ## Gates
 
-`pytest -q tests`: 148 passed, 6 skipped. `ruff check .` clean. With nkilib on PYTHONPATH,
-`engines/qwen4_35b_a3b/tests/test_vit_mlp.py` passes (2). The campaign gates have not been run.
+`pytest -q tests`: 149 passed, 6 skipped (before the main merge). `ruff check .` clean. With nkilib on
+PYTHONPATH, `engines/qwen4_35b_a3b/tests/test_vit_mlp.py` passes (2). The campaign gates have not been run.
 
 ## Next device session plan
 
 - Measure the link bandwidth: all-reduce and all-gather at 1.8 MB and 7.2 MB, TP8 at LNC1 (the encoder's
   message sizes). Write the results to `roofs.json`.
-- Compile the 27-block encoder at TP8 and profile one 784-patch image against its 1.91 ms entitlement.
+- Compile the 27-block encoder at TP8 and profile one 784-patch image against its 1.99 ms entitlement.
 
 ## Next directions (CPU, simulate first)
 
-1. LN1 + qkv + bias (nkilib `qkv`, LAYER_NORM), then `attention_cte` non-causal with `bound_min`/`bound_max`
-   per image (RoPE applied before it), then `output_projection`. Simulate 1 and 2 blocks at TP8 per-rank
-   shapes.
-2. Merger: a LayerNorm(1152) kernel, then fc1 + erf GELU + fc2 (pending Question 2).
-3. Engine vision program (`build_programs` `("vision", patches)`) and `hf_map` for `visual.*`.
-4. Host preprocessing parity (pending Question 1); text side splice, M-RoPE inputs and PLE placeholder rows.
+1. Simulate test for the full attention block and the merger over 8 ranks (`tests/test_vit_block.py`).
+2. Transformers golden in the golden venv: reference program vs `Qwen4MoeVisionModel`, and processor parity
+   vs `Qwen2VLImageProcessor` (torchvision) with the checkpoint kwargs.
+3. Full-encoder simulation vs the transformers output: 1 and 2 blocks as tests, 27 blocks once.
+4. Patch embed as a GEMM kernel; text side splice, M-RoPE inputs and PLE placeholder rows.
 
 ## Questions for the human
 
-1. **Blocked: Python deps.** The venv has no torch, transformers, torchvision or PIL.
-   - Without them there is no transformers golden for goal 1 (the text campaign's torch goldens skip here
-     too) and no processor parity for goal 3.
-   - Copies exist in the uv cache, but none is installed in the venv.
-   - May I install `torch`, `torchvision` and `transformers==5.27.1` into the venv, or use a separate
-     `uv run --with ...` environment for the goldens? With torchvision present, the processor reference
-     is torchvision (the transformers default, and what the checkpoint names).
-2. **Merger MLP.** nkilib `mlp` cannot produce an output narrower than its input (4608 -> 2048). Options:
-   - (a) zero-pad fc2 to 4608 output columns and drop them: +125% fc2 work and weight bytes, about 10 us (0.5% of the 1.91 ms TP8 entitlement);
-   - (b) run fc1 and fc2 as two separate matmuls (nkilib `output_projection` or a GEMM) with the erf GELU
-     between them;
-   - (c) ask the kernel owners for an `out_size` on the CTE MLP.
-
-   Which one?
+None open.

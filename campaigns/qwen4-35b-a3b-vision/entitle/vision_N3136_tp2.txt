@@ -6,19 +6,18 @@ trn2-lnc1 (LNC=1, per logical core)
   BW = 311.0 GB/s (measured)
   link = 640 GB/s (spec)
 Entitlement of vision.N784.tp2x4 on trn2-lnc1  context={}
-  WARNING: no measured all_gather latency on trn2-lnc1: collective floors are link bandwidth only
   roofs: {'P[bf16]': '78.60T spec', 'P[fp8]': '158.00T spec', 'P[fp32]': '20.00T spec', 'BW': '311G measured'}
-  floor_ideal           5295.9 us   (W=369.302 GFLOP, mandatory Q=0.451 GB, collectives 597.4 us)
-  floor_as_written      6947.2 us   (sum of node floors, no cross-node overlap)
+  floor_ideal           5380.4 us   (W=369.302 GFLOP, mandatory Q=0.451 GB, collectives 681.9 us)
+  floor_as_written      7031.7 us   (sum of node floors, no cross-node overlap)
   structure headroom    1651.3 us   (fix Q: fuse / keep resident)
   by kernel (sum of node floors):
-    linear_bias          2519.8 us   36.3%
-    linear               1728.5 us   24.9%
-    bias_residual         946.5 us   13.6%
-    layernorm             639.7 us    9.2%
-    all_reduce            593.7 us    8.5%
-    vit_attention         486.5 us    7.0%
+    linear_bias          2519.8 us   35.8%
+    linear               1728.5 us   24.6%
+    bias_residual         946.5 us   13.5%
+    all_reduce            673.4 us    9.6%
+    layernorm             639.7 us    9.1%
+    vit_attention         486.5 us    6.9%
     pos_embed_add          28.8 us    0.4%
-    all_gather              3.8 us    0.1%
+    all_gather              8.5 us    0.1%
     merge_rows              0.0 us    0.0%
 
