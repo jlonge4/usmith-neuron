@@ -10,17 +10,11 @@ Step 0 and the CPU phase are done (CPU history in `CHANGELOG.md`). Next: profile
 
 1. Layout: encoder TP8 for 1 image per request. TP2 x 4 is out of scope for now. It entitles 5.38 ms
    against TP8's 6.40 ms at 4 images, so revisit it if batched images matter.
-2. Python deps: the campaign venv stays as it is (it carries the renamed NKI simulator wheel). Goldens and
-   processor checks run in a separate venv with torch 2.15.0, torchvision 0.29.2 and transformers 5.27.1.
-   Tests that need torch skip cleanly without it. The processor reference is the torchvision backend.
-3. Checkpoint configs were fetched (configs only, not committed). The vision_config equals
-   `vision_config.json`. There is no vision rope_theta, so the transformers default 10000 applies.
-   Pixels: min 65536 (256 x 256) and max 16777216. mean = std = 0.5, not the CLIP class defaults.
-   The checkpoint's remote `Qwen4VLProcessor` was read, not run: it only expands each `<|image_pad|>` to
-   grid.prod() // 4 placeholder tokens. Pixels come from the in-library `Qwen2VLImageProcessor`.
-4. Merger MLP: two matmuls with the erf GELU between them (option b). An output-width option in the
-   vendored nkilib MLP would touch about 6 files and 3000 lines (tile info, projection, tensor IO,
-   allocation, validation), so the fallback was used. Details in engine NOTES.md.
+2. Python deps: the campaign venv stays as it is; goldens and processor checks run in a separate torch
+   venv (torch 2.15.0, torchvision 0.29.2, transformers 5.27.1). Torch tests skip without it.
+3. Checkpoint configs (not committed): vision_config equals `vision_config.json`; rope_theta 10000
+   (transformers default); pixels min 65536, max 16777216, mean = std = 0.5; `Qwen2VLImageProcessor`.
+4. Merger MLP: two matmuls with the erf GELU between them (option b; engine NOTES.md).
 5. Link bandwidth: measured 2026-12-15, 78 GB/s per rank (Device results).
 6. Image-embedding gate (goal 2): the text rule (`usmith.logits_gate.fp32_rule`) per image over its 196 rows:
    device median and p90 rel L2 vs fp32 HF no worse than bf16 HF's, and all 8 ranks identical.
@@ -59,36 +53,42 @@ Gate: rel L2 vs fp32 transformers over 196 rows, median / p90; all 8 ranks ident
 - Time (`nrt_time_tp`, 50 runs): 27 blocks 14.22 ms median; per block 499 us ((L8 - L4) / 4: 1.24, 1.73,
   2.74, 4.73 ms at 1, 2, 4, 8 blocks); fixed part (embed, merger, launch) about 0.74 ms. With bf16
   all-reduces a block is about 370 us (4 blocks 2.22 ms), but that build fails the gate.
-- Per-block floor is about 145 us (TE 44 us, two bf16 all-reduces 100 us). The fp32 all-reduces alone
+- Per-layer (one block) floor is about 145 us (TE 44 us, two bf16 all-reduces 100 us). The fp32 all-reduces alone
   price at about 180 us per block on the measured link.
-- Link (`vit_cc.py`, chains of 16 vs 1): bf16 all_reduce 295 KB 18.5 us, 1.8 MB 49.7 us; all_gather 1.8 MB
-  23.1 us, 3.6 MB 39.7 us; the 7.2 MB all_gather NEFF fails at run time (NRT_STATUS 2).
-- Compile: 27 blocks about 25 s, NEFF 1.9 MB.
+- Link: 78 to 90 GB/s per rank (`vit_cc.py`; table in `methodology/hw/trn2-lnc1.md`). Compile 25 s.
 
 ## Gates
 
-`pytest -q tests` 165 passed, 8 skipped; `ruff check .` and `usmith lint` (kernels) clean. Engine tests with
-nkilib on PYTHONPATH: 45 passed, 5 skipped. Device: image-embedding gate PASS (above). `usmith gates` for a
-milestone has not been run (no speed claim yet).
+`pytest -q tests` 177 passed, 8 skipped; `ruff check .` and `usmith lint` clean; engine tests with nkilib on
+PYTHONPATH 48 passed, 5 skipped. `usmith audit <c> --config trn2-lnc1:8 --vision-config <c>/vision_config.json
+--vision 784:1:8 784:1:4 784:1:1 784:4:8 784:4:4 784:4:2`: floors clean. Device gate PASS (above).
 
 ## Speedup plan (1 image, 14.22 ms now, floor 3.93 ms; device work waits for the box)
 
-Now = 0.74 ms fixed + 27 x (180 us fp32 all-reduces + 319 us everything else). The all-reduce share is the
-ring model at 78 GB/s for two 3.6 MB fp32 messages; the rest is the measured 499 us block minus that.
+Now = 0.74 ms fixed + 27 x (180 us fp32 all-reduce on the link + 319 us everything else). CPU evidence
+per block from `vit_counts.py` (simulator, NKI instructions and DMA bytes per program node):
 
-| order | gap | now | target | predicted step | basis |
-|---|---|---|---|---|---|
-| 1 | block compute (LN, qkv, RoPE, attention, o-proj, MLP) | 27 x 319 us | 27 x 120 us | 8.9 ms | TE floor 44 us/block; narrow per-rank matmuls (N 432 / 538, 144 rows) run near 1/3 of peak |
-| 2 | fp32 all-reduce: bf16 partials and all-reduce, fp32 residual kept | 27 x 180 us | 27 x 110 us | 7.0 ms | bf16 ring 2 x 50 us plus casts; emulation shows bf16 partials do not move p90 |
-| 3 | fixed part (embed, merger, launch) | 0.74 ms | 0.50 ms | 6.8 ms | one-collective NEFF launch is about 0.42 ms (`methodology/hw/trn2-lnc1.md`) |
+| node | instructions | DMA MB | node Q MB | node floor |
+|---|---|---|---|---|
+| attention (q/k/v split, fp32 RoPE, attention_cte) | 644 | 4.9 | 1.4 | 4.5 us |
+| norm2 + fc1 + fc2 (vendored MLP) | 574 | 7.9 | 11.4 | 36.6 us |
+| norm1 + qkv | 294 | 4.5 | 7.1 | 22.8 us |
+| o-proj | 77 | 4.5 | 2.4 | 7.6 us |
+| two all-reduce + residual (`ar_residual`, fp32) | 12 | 23.5 | 6.3 (link) | 100 us |
 
-- Gap 1 comes first: it is the largest (5.4 ms predicted). Its first step is a profile of the 2-block NEFF
-  (`neuron-explorer capture -r 8`, then `usmith attribute`) to split the 319 us by node before any edit.
-  CPU prep now: a `profile_map` for the vision block and per-kernel simulator instruction counts.
-- Gap 2 is CPU-ready: build bf16 all-reduces with the fp32 residual stream, check it in emulation, then
-  re-gate all 3 images on device. Any variant that fails the gate is dropped.
-- After 1-3 the step is about 6.8 ms, 1.7x the floor; the remainder is mostly all-reduce latency and
-  bytes (2.73 ms of the floor).
+| order | gap | change | predicted step |
+|---|---|---|---|
+| 1a | `ar_residual` moves 23.5 MB of HBM per block (fp32 partial, residual load, fp32 and bf16 stores) | keep the fp32 residual in SBUF (3.6 MB per rank) and all-reduce the kernel's output tile; about 18 MB less per block at 311 GB/s, 27 x 58 us | 12.6 ms |
+| 1b | attention: 644 instructions and 3.6 MB of DMA above its Q, mostly the RoPE round trip through HBM | rotate q and k in SBUF straight from the qkv output; about 27 x 30 us | 11.8 ms |
+| 1c | rest of the block compute (about 230 us left vs TE 44 us) | split by the device profile first, then fuse or retile the largest | 8.8 ms (to 120 us per block) |
+| 2 | fp32 all-reduce on the link (2 x 90 us per block) | bf16 partials and all-reduce, fp32 residual kept; re-gate all 3 images | 6.9 ms |
+| 3 | fixed part (embed, merger, launch) 0.74 ms | one-collective NEFF launch is about 0.42 ms | 6.7 ms |
+
+- Gap 1a comes first: it is the largest measured excess on CPU and needs no numerics change.
+- The first device step is a profile of a 1-block NEFF (`neuron-explorer capture -r 8`), then
+  `usmith attribute <c> --phase vision --bucket 784 --vision-config <c>/vision_config.json --map
+  engines.qwen4_35b_a3b.profile_map:vision_block0`, to check 1a-1c before editing.
+- After all of it the step is about 6.7 ms, 1.7x the floor. The entitlement prices the all-reduces at 2.73 ms.
 - Interface for the serving agent: inputs pixels, pos_idx, pos_w, cos, sin (cos/sin fp32, the default
   since 2026-12-15), output image_embeds. Name or dtype changes go through the coordinator first.
 

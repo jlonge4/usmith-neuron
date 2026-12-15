@@ -9,7 +9,7 @@
   usmith brief    CAMPAIGN --direction ... --nodes ...   subagent brief header from campaign.yaml + entitle
   usmith lease    acquire|check|release|show     NeuronCore/port leases on a shared host
   usmith memguard status|drop|watch|wait         pod memory guard: evict file page cache before the cap
-  usmith audit    CAMPAIGN [--config hw:tp]      TACTICS ids, floors in docs vs factory, unmerged work
+  usmith audit    CAMPAIGN [--config hw:tp] [--vision-config F --vision P:I:T]  TACTICS ids, floors in docs vs factory, unmerged work
   usmith gates    CAMPAIGN [--milestone]         correctness gates
   usmith bench    ...                            fixed-concurrency benchmark (any OpenAI server)
   usmith pareto   results.jsonl ... --engine usmith --baselines vllm-neuron sglang-neuron
@@ -93,14 +93,19 @@ def cmd_attribute(a):
     from .entitle import attribute, entitle
     from .profile.neuron import _num, by_source_file, group_rows, read_instructions
     c = _campaign(a.campaign, a.hardware, a.tp, getattr(a, "moe_layout", None))
-    ctx = {"kv_len": a.kv_len} if a.phase == "decode" else {"prefix": a.prefix}
-    e = entitle(c.programs()[(a.phase, a.bucket)], c.hw, ctx)
+    if a.phase == "vision":
+        e = entitle(_vision_program(a, c), c.hw, {})
+    else:
+        ctx = {"kv_len": a.kv_len} if a.phase == "decode" else {"prefix": a.prefix}
+        e = entitle(c.programs()[(a.phase, a.bucket)], c.hw, ctx)
     mod, _, attr = a.map.partition(":")
     mapping = getattr(importlib.import_module(mod), attr)
     rows = read_instructions(a.profile_dir)
+    # a dict maps source file -> node; a callable builds a classifier from all rows (e.g. time-ordered rules)
+    classify = mapping(rows) if callable(mapping) else by_source_file(mapping)
     total = sum(_num(r.get("hbm_read_bytes")) for r in rows)
     span = (max(float(r["end_ts"]) for r in rows) - min(float(r["start_ts"]) for r in rows)) * 1e-9
-    out = attribute(e, group_rows(rows, by_source_file(mapping)), c.hw, a.measured_us * 1e-6 if a.measured_us else span,
+    out = attribute(e, group_rows(rows, classify), c.hw, a.measured_us * 1e-6 if a.measured_us else span,
                     total)
     print(json.dumps(out, indent=2))
 
@@ -202,9 +207,14 @@ def main(argv=None):
     at = sub.add_parser("attribute", help="profile rows -> per-node span, bytes and %% of roof vs floors")
     at.add_argument("campaign")
     at.add_argument("--profile-dir", required=True, help="neuron-explorer parquet directory")
-    at.add_argument("--map", required=True, help="module:dict of source file -> node, e.g. engines.<engine>.profile_map:LAYER0")
-    at.add_argument("--phase", choices=["decode", "prefill"], default="decode")
-    at.add_argument("--bucket", type=int, default=1)
+    at.add_argument("--map", required=True,
+                    help="module:dict of source file -> node (e.g. engines.<engine>.profile_map:LAYER0), or "
+                         "module:callable taking the profile rows and returning classify(row) -> node")
+    at.add_argument("--phase", choices=["decode", "prefill", "vision"], default="decode")
+    at.add_argument("--bucket", type=int, default=1, help="decode batch, prefill chunk, or vision patches per image")
+    at.add_argument("--vision-config", help="vision: HF config.json (or its vision_config) of the image encoder")
+    at.add_argument("--images", type=int, default=1, help="vision: images encoded in one step")
+    at.add_argument("--vision-tp", type=int, help="vision: TP degree inside one encoder replica (default: all cores)")
     at.add_argument("--kv-len", type=int, default=2048)
     at.add_argument("--prefix", type=int, default=0)
     at.add_argument("--measured-us", type=float, help="default: the profile's span")

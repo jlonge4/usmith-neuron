@@ -1,6 +1,7 @@
 """Check the campaign record before saying it is captured.
 
   usmith audit CAMPAIGN [--docs README.md ...] [--config trn2-lnc1:1 ...] [--repo .]
+               [--vision-config config.json --vision PATCHES:IMAGES:TP ...]
 
 Reports:
 * Schemas: campaign.yaml and roofs.json parse cleanly against Pydantic models,
@@ -8,6 +9,8 @@ Reports:
 * TACTICS: ids in tactics.jsonl unique and 1..N, and every id has its TACTICS.md heading.
 * Floors: every "<n> ms" or "<n> us" next to the word "floor" in the docs matches a
   factory floor (``entitle`` at the campaign config or a ``--config hardware:tp``) within 1%.
+  With ``--vision-config``, the image-encoder floors (``entitle --phase vision``) at each
+  ``--vision PATCHES:IMAGES:TP`` layout count too, on the campaign's cores and hardware.
 * STATUS.md length: must stay a concise snapshot (<= ``--max-status-lines``, default 100).
 * Unmerged work: commits on other local branches and dirty worktrees that HEAD does not
   contain (fails); unmerged remote origin/* branches (warning).
@@ -106,6 +109,34 @@ def factory_floors_ms(campaign, configs: list, kv_len: int | None = None) -> dic
         for k in sorted({kv, 2048}):
             e = entitle(c.programs()[("decode", bucket)], c.hw, {"kv_len": k})
             out[f"{c.hw.name} TP{c.layout.tp} kv{k}"] = e.floor_ideal * 1e3
+    return out
+
+
+def vision_floors_ms(campaign, vision_config, layouts: list, configs: list = ()) -> dict:
+    """Image-encoder floors: ``entitle --phase vision`` for each (patches, images, vision_tp) layout, at the
+    campaign config and each ``(hardware, tp)`` in ``configs`` (tp = the cores the images spread over)."""
+    from ..models.vision import VisionConfig, build_layout
+    cfg = VisionConfig.from_hf(vision_config)
+    out = {}
+    for hw, tp in [(None, None), *configs]:
+        c = load(campaign, hw, tp)
+        for patches, images, vt in layouts:
+            if c.layout.tp % vt:
+                continue
+            p = build_layout(cfg, patches, images, c.layout.tp, vt, c.layout.dtype)
+            e = entitle(p, c.hw, {})
+            out[f"{c.hw.name} vision {images}x{patches} TP{vt} on {c.layout.tp} cores"] = e.floor_ideal * 1e3
+    return out
+
+
+def parse_vision_layouts(specs: list) -> list[tuple[int, int, int]]:
+    """``PATCHES:IMAGES:TP`` strings -> (patches, images, vision_tp)."""
+    out = []
+    for s in specs:
+        parts = s.split(":")
+        if len(parts) != 3 or not all(x.isdigit() and int(x) > 0 for x in parts):
+            raise ValueError(f"--vision {s!r}: expected PATCHES:IMAGES:TP, e.g. 784:1:8")
+        out.append(tuple(int(x) for x in parts))
     return out
 
 
@@ -249,11 +280,27 @@ def main(argv=None):
     ap.add_argument("--max-status-lines", type=int, default=MAX_STATUS_LINES,
                     help="fail if STATUS.md exceeds this many lines (0 disables)")
     ap.add_argument("--repo", default=".")
+    ap.add_argument("--vision-config", help="HF config.json (or its vision_config) of the image encoder")
+    ap.add_argument("--vision", nargs="*", default=[], metavar="PATCHES:IMAGES:TP",
+                    help="image-encoder layouts whose floors the docs quote (needs --vision-config)")
     a = ap.parse_args(argv)
+    if bool(a.vision_config) != bool(a.vision):
+        ap.error("--vision-config and --vision go together")
+    try:
+        vlayouts = parse_vision_layouts(a.vision)
+    except ValueError as ex:
+        ap.error(str(ex))
     configs = [(h, int(t)) for h, _, t in (c.partition(":") for c in a.config)]
     docs = a.docs if a.docs is not None else default_docs(a.campaign, a.repo)
     errs = check_schemas(a.campaign)
     floors = factory_floors_ms(a.campaign, configs) if not errs else {}
+    if floors and vlayouts:
+        floors |= vision_floors_ms(a.campaign, a.vision_config, vlayouts, configs)
+    vision_warn = []
+    if not vlayouts and (Path(a.campaign) / "vision_config.json").exists():
+        vc = Path(a.campaign) / "vision_config.json"
+        msg = f"image-encoder floors not checked: pass --vision-config {vc} --vision PATCHES:IMAGES:TP"
+        vision_warn = [msg + " for the layouts the docs quote"]
     if floors:
         errs += check_floors(docs, floors)
     errs += check_tactics(a.campaign) + check_status_length(a.campaign, a.max_status_lines)
@@ -266,7 +313,7 @@ def main(argv=None):
         print("FAIL", e)
     for p in pending:
         print("UNMERGED", p)
-    for w in tactics_warnings(a.campaign) + unmerged_remotes(a.repo):
+    for w in vision_warn + tactics_warnings(a.campaign) + unmerged_remotes(a.repo):
         print("WARN", w)
     pend_refs = refs.pending(a.campaign)
     if pend_refs:
