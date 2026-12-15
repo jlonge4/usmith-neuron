@@ -160,7 +160,7 @@ class UniqueNames:
             assert not dup, f"buffer names made twice in one trace (the device tracer rejects them): {dup[:10]}"
 
 
-def run(make, per_rank, states, work):
+def run(make, per_rank, states, work, n_out=2):
     """Rank outputs (next tokens, x, then ``states``) of the kernel ``make()`` returns. On the device the NEFF
     runs DEVICE_RUNS times through ``nrt_run_tp`` (the engine's libnrt path) and every run must be bit-identical."""
     kernel = make()
@@ -192,9 +192,10 @@ def run(make, per_rank, states, work):
         for r in range(TP):
             d, src = out / f"rank{r}", dict(zip(names, ins[r][0]))
             nt = np.fromfile(d / "output_0.bin", np.uint32)
-            x = (np.fromfile(d / "output_1.bin", np.uint16).astype(np.uint32) << 16).view(np.float32)
+            xs = [(np.fromfile(d / f"output_{j}.bin", np.uint16).astype(np.uint32) << 16).view(np.float32)
+                  for j in range(1, n_out)]
             st = [np.fromfile(d / f"{n}.bin", src[n].dtype).reshape(src[n].shape) for n in states]
-            rank.append((nt, x, *st))
+            rank.append((nt, *xs, *st))
         runs.append(rank)
     for k, other in enumerate(runs[1:], 1):
         for r in range(TP):
@@ -212,10 +213,9 @@ def state_names(kinds, ple):
     return out
 
 
-@pytest.mark.parametrize("kinds,ple", [(("g",), (0,)), (("a",), ()), (("a", "g"), (1,))],
-                         ids=["g_ple", "a", "ag_ple"])
-def test_prefill_then_decode(kinds, ple, tmp_path):
-    from engines.qwen4_35b_a3b.kernels.step import decode_source, load, prefill_source
+def prefill_case(kinds, ple, tmp_path):
+    """The prefill chunk on the real-dims model, checked at its last row; returns what the decode step needs."""
+    from engines.qwen4_35b_a3b.kernels.step import load, prefill_source
     model = real_model(kinds, ple)
     cfg = Qwen4Config.from_hf(model.config)
     rng = np.random.default_rng(1)
@@ -233,8 +233,18 @@ def test_prefill_then_decode(kinds, ple, tmp_path):
     else:
         rows_p, rows_d = np.zeros((C, 2048)), np.zeros((1, 2048))
     names = state_names(kinds, ple)
+    pre = prefill_inputs(ids, rows_p)
+    src = prefill_source(list(kinds), C, PRIOR, ple)
+    n_load = iter(range(100))
+    outs = run(lambda: load(src, tmp_path / f"pre{next(n_load)}.py"), [{**w[r], **st[r], **pre} for r in range(TP)],
+               names, tmp_path / "pre")
+    check(outs, ref[N0 - 1], xref[N0 - 1], w, "prefill")
+    st = [dict(zip(names, (np.asarray(o) for o in outs[r][2:]))) for r in range(TP)]
+    return model, ids, ref, xref, w, st, rows_d, names, n_load
 
-    # prefill: N0 real rows, pad rows to scratch KV rows (page 0) and token 0
+
+def prefill_inputs(ids, rows_p):
+    """prefill: N0 real rows, pad rows to scratch KV rows (page 0) and token 0"""
     tok = np.zeros(C, np.int32)
     tok[:N0] = ids[:N0]
     pos = np.arange(C, dtype=np.int32)
@@ -247,12 +257,14 @@ def test_prefill_then_decode(kinds, ple, tmp_path):
         pre["mask_pack"] = build_mask_pack().astype(np.float32)
     except ImportError:
         pre["mask_pack"] = np.zeros((1, 1), np.float32)
-    src = prefill_source(list(kinds), C, PRIOR, ple)
-    n_load = iter(range(100))
-    outs = run(lambda: load(src, tmp_path / f"pre{next(n_load)}.py"), [{**w[r], **st[r], **pre} for r in range(TP)],
-               names, tmp_path / "pre")
-    check(outs, ref[N0 - 1], xref[N0 - 1], w, "prefill")
-    st = [dict(zip(names, (np.asarray(o) for o in outs[r][2:]))) for r in range(TP)]
+    return pre
+
+
+@pytest.mark.parametrize("kinds,ple", [(("g",), (0,)), (("a",), ()), (("a", "g"), (1,))],
+                         ids=["g_ple", "a", "ag_ple"])
+def test_prefill_then_decode(kinds, ple, tmp_path):
+    from engines.qwen4_35b_a3b.kernels.step import decode_source, load
+    _, ids, ref, xref, w, st, rows_d, names, n_load = prefill_case(kinds, ple, tmp_path)
 
     # decode: token N0 at position N0, attending to the N0 cached rows
     dec = {"tokens": ids[N0:N0 + 1], "positions": np.array([N0], np.int32),
@@ -283,3 +295,31 @@ def check(outs, ref, xref, w, what):
     assert tok == best or ref[best] - ref[tok] < TOL * np.abs(ref).max(), what
     for r in range(1, TP):
         assert int(np.asarray(outs[r][0]).reshape(-1)[0]) == tok, f"rank {r} token"
+
+
+def test_prefill_all_rows(tmp_path):
+    """The logits gate's prefill variant: x of every real chunk row against transformers, every rank."""
+    from engines.qwen4_35b_a3b.kernels.step import load, prefill_source
+    kinds, ple = ("a", "g"), (1,)
+    model = real_model(kinds, ple)
+    cfg = Qwen4Config.from_hf(model.config)
+    ids = np.random.default_rng(1).integers(6, V, N0 + 1).astype(np.int32)
+    ref, xref = hf_run(model, ids)
+    w = rank_tensors(model, cfg, kinds)
+    st = init_states(cfg, kinds, ple)
+    hasher = NGramHasher.from_hf(model.config)
+    table = model.model.layers[ple[0]].ple.ple_embedding.ngram_embedding.weight.detach().numpy()
+    rows_p = np.zeros((C, 2048), np.float32)
+    rows_p[:N0] = gather_rows(table, hasher.ids(ids[:N0])[0])
+    pre = prefill_inputs(ids, rows_p)
+    src = prefill_source(list(kinds), C, PRIOR, ple, all_rows=True)
+    outs = run(lambda: load(src, tmp_path / "rows.py"), [{**w[r], **st[r], **pre} for r in range(TP)],
+               state_names(kinds, ple), tmp_path / "rows", n_out=3)
+    lm = np.concatenate([np.asarray(w[r]["lm_head"], np.float32) for r in range(TP)], axis=1)
+    for r in range(TP):
+        x = np.asarray(outs[r][2], np.float32).reshape(C, -1)[:N0]
+        assert np.array_equal(x[N0 - 1], np.asarray(outs[r][1], np.float32).reshape(-1)), f"rank {r}: last row"
+        ex = max(rel(x[i], xref[i]) for i in range(N0))
+        el = max(rel(x[i] @ lm, ref[i]) for i in range(N0))
+        print(f"all rows rank {r}: max over {N0} rows x rel L2 {ex:.2e}, logits rel L2 {el:.2e}")
+        assert ex < TOL and el < TOL, f"rank {r}"

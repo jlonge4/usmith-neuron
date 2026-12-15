@@ -1,6 +1,6 @@
 """Compile one Qwen4 step program to a NEFF with the export's tensor names and shapes (Neuron host).
 
-    python -m engines.qwen4_35b_a3b.build_neffs <export_dir> decode1|decode8|prefill1024|mixed8 [--layers N]
+    python -m engines.qwen4_35b_a3b.build_neffs <export_dir> decode1|decode8|prefill1024|prefill1024rows|mixed8 [--layers N]
 
 The entry kernel comes from ``kernels/step.py`` for the checkpoint's layer kinds (the first N with
 ``--layers``; PLE on layer index 1 when it is included). ``nki.multi_rank_execute`` compiles it and runs it
@@ -70,11 +70,12 @@ def main(argv=None):
                 "ple_rows": ((C + B, 2048), ml_dtypes.bfloat16)}
         key = f"mixed_{B}"
     else:
-        C = int(name[7:])
-        k = load(prefill_source(kinds, C, P, ple), gen / f"q4_prefill{C}{tag}.py")
+        rows = name.endswith("rows")  # prefill1024rows: the logits gate's variant (x of every row)
+        C = int(name[7:].removesuffix("rows"))
+        k = load(prefill_source(kinds, C, P, ple, all_rows=rows), gen / f"q4_prefill{C}{'rows' if rows else ''}{tag}.py")
         step = {"tokens": (C,), "positions": (C,), "slots": (C,), "chunk_len": (1, 1), "prior_rows": (P,),
                 "prior_used": (1,), "state_slot": (1,), "ple_rows": ((C, 2048), ml_dtypes.bfloat16)}
-        key = f"prefill_{C}"
+        key = f"prefill_{C}" + ("_rows" if rows else "")
     fn = getattr(k, "func", None) or getattr(k, "fn", None) or k
     args = []
     for n in inspect.signature(fn).parameters:

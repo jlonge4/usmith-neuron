@@ -1,14 +1,16 @@
-"""Real-weight logits gate: the exported 40-layer NEFFs on the NeuronCores vs transformers on the CPU.
+"""Real-weight logits gate, teacher-forced: the exported 40-layer NEFFs on the NeuronCores vs transformers (CPU).
 
 Two phases, run separately so only one large job holds host memory at a time:
 
-    python -m engines.qwen4_35b_a3b.logits_gate golden <model_dir> <out.npz> [--steps N]
-        transformers (bf16, CPU, layers past --cpu-gb offloaded to disk): greedy continuation of a fixed prompt; saves the prompt, the greedy tokens
-        and the logits of the last prompt row and of every greedy row.
+    python -m engines.qwen4_35b_a3b.logits_gate golden <model_dir> <text_file> <out.npz> [--tokens 512]
+        transformers, bf16 weights memory-mapped from the checkpoint: one forward over the first N tokens of
+        the text; saves the tokens and the logits at every position.
     python -m engines.qwen4_35b_a3b.logits_gate device <export_dir> <golden.npz> <work_dir> --run <nrt_run_tp>
-        prefill:1024 on the prompt, then decode:1 steps fed the golden tokens (teacher forcing), each from the
-        state the previous run dumped. The programs return the LM-head input x; logits = x @ lm_head on the
-        host. Reports rel L2, top-1 and top-5 overlap per row.
+            [--decode 64]
+        (A) the all-rows variant of prefill:1024 (``build_neffs prefill1024rows``) on all N tokens: x of every
+        position. (B) the serving programs: prefill:1024 on the first N - decode tokens, then decode:1 on each
+        remaining token, each from the state the previous run dumped. logits = x @ lm_head on the host.
+        Reports per position rel L2, top-1 agreement and max abs diff against the golden.
 
 The device phase uses rust/usmith-serve's ``nrt_run_tp`` (inputs ``<dir>/rank<r>/<name>.bin``; outputs and
 updated states dumped per rank). Weights are symlinks into the export; ``ple_rows`` come from the host n-gram
@@ -23,31 +25,134 @@ from pathlib import Path
 
 import numpy as np
 
-PROMPT = ("The history of the printing press begins in the fifteenth century, when Johannes Gutenberg "
-          "combined movable metal type, oil-based ink and a wooden screw press. Within fifty years")
 D, TP = 2048, 8
 
 
-def golden(model_dir, out, steps, cpu_gb=20):
+class ShardedTable:
+    """The checkpoint's n-gram table: ``ngram_embedding.shard_{i}.weight`` [rows_i, 128] bf16 memory-mapped,
+    concatenated along rows in shard order (as transformers and the server read it), or one unsharded weight.
+    ``table[ids]`` gathers rows (fp32) without reading the rest (the table is 41 GB)."""
+
+    def __init__(self, tensors: dict):
+        import re
+        parts = {}
+        for k, v in tensors.items():
+            m = re.search(r"ngram_embedding\.(?:shard_(\d+)\.)?weight$", k)
+            if m:
+                parts[int(m.group(1) or 0)] = v
+        assert parts and sorted(parts) == list(range(len(parts))), f"n-gram table shards: {sorted(parts)[:5]}"
+        self.parts = [parts[i] for i in range(len(parts))]
+        self.starts = np.cumsum([0] + [p.shape[0] for p in self.parts])
+        self.shape = (int(self.starts[-1]), self.parts[0].shape[1])
+
+    def __getitem__(self, ids):
+        ids = np.asarray(ids, np.int64)
+        flat = ids.reshape(-1)
+        out = np.empty((flat.size, self.shape[1]), np.float32)
+        shard = np.searchsorted(self.starts, flat, side="right") - 1
+        for j, (s, i) in enumerate(zip(shard, flat)):
+            out[j] = np.asarray(self.parts[s][i - self.starts[s]], np.float32)
+        return out.reshape(*ids.shape, self.shape[1])
+
+
+def _checkpoint_tensors(model_dir) -> dict:
+    from usmith.models.qwen3 import read_safetensors
+    out = {}
+    for f in sorted(Path(model_dir).glob("*.safetensors")):
+        out.update(read_safetensors(f))  # memory-mapped
+    return out
+
+
+def mmap_model(model_dir):
+    """transformers' Qwen4MoeForCausalLM whose parameters are views of the memory-mapped safetensors (bf16 as
+    stored): no copy of the 70 GB of weights in anonymous memory, the pages are file cache the kernel can drop."""
+    import torch
+    from transformers import AutoConfig
+    from transformers.models.qwen4_moe.modeling_qwen4_moe import (
+        Qwen4MoeForCausalLM,
+        Qwen4MoeTextNGramEmbedding,
+    )
+
+    from engines.qwen4_35b_a3b.ngram import NGramHasher
+    cfg = AutoConfig.from_pretrained(model_dir)
+    text = getattr(cfg, "text_config", cfg)
+    with torch.device("meta"):
+        model = Qwen4MoeForCausalLM(text)
+    want = model.state_dict()
+    tensors = _checkpoint_tensors(model_dir)
+    sd = {}
+    for k, v in tensors.items():
+        name = k.replace("model.language_model.", "model.", 1)
+        if name not in want:
+            continue
+        t = torch.from_numpy(v.view(np.int16)).view(torch.bfloat16) if v.dtype.name == "bfloat16" else torch.from_numpy(v)
+        sd[name] = t
+    # the n-gram table (sharded in the checkpoint, 41 GB) is read row by row; its index buffers (not in the
+    # checkpoint) are the module's own sizes/offsets, checked against the host NGramHasher
+    table = ShardedTable(tensors)
+    hasher = NGramHasher.from_hf(text)
+    for mname, mod in model.named_modules():
+        if isinstance(mod, Qwen4MoeTextNGramEmbedding):
+            mod.ngram_embedding = _TableRows(table)
+            if (list(mod.head_vocab_sizes), list(mod.head_offsets)) != (hasher.sizes, hasher.offsets):
+                raise SystemExit(f"{mname}: head sizes/offsets differ from the host NGramHasher")
+            for b, vals in (("ngram_heads_vocab_sizes", mod.head_vocab_sizes), ("ngram_heads_offsets", mod.head_offsets)):
+                mod._buffers[b] = torch.tensor(vals, dtype=torch.long)
+                sd.pop(f"{mname}.{b}", None)
+    want = model.state_dict()
+    missing = sorted(set(want) - set(sd) - {k for k in want if ".ple_embedding.ngram_heads_" in k})
+    if missing:
+        raise SystemExit(f"checkpoint lacks {len(missing)} tensors, e.g. {missing[:5]}")
+    model.load_state_dict(sd, assign=True, strict=False)
+    # non-persistent buffers (rotary inv_freq) are still meta: rebuild those parameter-free modules on the CPU
+    for mname, mod in list(model.named_modules()):
+        if any(b.is_meta for b in mod.buffers(recurse=False)):
+            if any(True for _ in mod.parameters(recurse=False)):
+                raise SystemExit(f"{mname}: meta buffers in a module with parameters")
+            fresh = type(mod)(text)
+            for bname, b in fresh.named_buffers(recurse=False):
+                mod._buffers[bname] = b
+    left = [n for n, b in model.named_buffers() if b.is_meta]
+    if left:
+        raise SystemExit(f"buffers without values: {left[:5]}")
+    return model.eval()
+
+
+def _TableRows(table):
+    """An ``nn.Embedding`` stand-in over the sharded table: ids -> bf16 rows, read on demand."""
+    import torch
+
+    class TableRows(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.table = table
+            self.weight = torch.empty(0)  # transformers reads .weight.device (plain attribute, not a parameter)
+
+        def forward(self, ids):
+            return torch.from_numpy(self.table[ids.numpy()]).to(torch.bfloat16)
+
+    return TableRows()
+
+
+def golden(model_dir, text_file, out, n):
+    """transformers' bf16 logits at every position of the first ``n`` tokens of ``text_file`` (one forward)."""
+    import warnings
+
     import torch
     from transformers import AutoTokenizer
-    from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeForCausalLM
+    warnings.filterwarnings("ignore")
     tok = AutoTokenizer.from_pretrained(model_dir)
-    ids = tok(PROMPT)["input_ids"]
-    # weights beyond ``cpu_gb`` stay on disk and load per module on use (accelerate offload): the host keeps
-    # its memory headroom; each forward re-reads the offloaded layers from the NVMe
-    model = Qwen4MoeForCausalLM.from_pretrained(model_dir, dtype=torch.bfloat16, device_map="auto",
-                                                max_memory={"cpu": f"{cpu_gb}GiB"},
-                                                offload_folder=str(Path(out).parent / "offload")).eval()
-    seq, rows = list(ids), []
+    ids = tok(Path(text_file).read_text())["input_ids"][:n]
+    if len(ids) < n:
+        raise SystemExit(f"{text_file}: {len(ids)} tokens < {n}")
+    model = mmap_model(model_dir)
     with torch.no_grad():
-        for _ in range(steps + 1):  # no cache: every row from a full forward
-            lg = model(torch.tensor([seq])).logits[0, -1].float().numpy()
-            rows.append(lg)
-            seq.append(int(lg.argmax()))
-    np.savez(out, prompt=np.array(ids, np.int32), tokens=np.array(seq[len(ids):], np.int32),
-             logits=np.stack(rows))
-    print("golden:", len(ids), "prompt tokens; greedy:", repr(tok.decode(seq[len(ids):])))
+        lg = model(torch.tensor([ids]), use_cache=False).logits[0].float().numpy()
+    np.savez(out, prompt=np.array(ids, np.int32), logits=lg)
+    top = lg.argmax(-1)
+    agree = float((top[:-1] == np.array(ids[1:])).mean())
+    print(f"golden: {n} tokens, logits {lg.shape}; next-token top-1 = text token at {agree:.3f} of positions")
+
 
 
 def _bf16(a) -> bytes:
@@ -70,15 +175,9 @@ class Host:
         from transformers import AutoConfig
 
         from engines.qwen4_35b_a3b.ngram import NGramHasher
-        from usmith.models.qwen3 import read_safetensors
         cfg = AutoConfig.from_pretrained(model_dir)
         self.hasher = NGramHasher.from_hf(getattr(cfg, "text_config", cfg))
-        self.table = None
-        for f in sorted(Path(model_dir).glob("*.safetensors")):
-            for k, v in read_safetensors(f).items():
-                if k.endswith("ngram_embedding.weight"):
-                    self.table = v
-        assert self.table is not None, "no ngram_embedding.weight in the checkpoint"
+        self.table = ShardedTable(_checkpoint_tensors(model_dir))
         self.hist = None
 
     def rows(self, tokens):
@@ -116,65 +215,100 @@ def _run(run_bin, neff, d: Path, out: Path):
         raise SystemExit(f"nrt_run_tp failed:\n{p.stdout[-3000:]}\n{p.stderr[-3000:]}")
 
 
-def _compare(what, x_rows, lm, ref):
-    """Per-rank logits of row 0 of the x dumps vs the golden row."""
-    out = []
-    for r, x in enumerate(x_rows):
-        lg = x.reshape(-1, D)[0] @ lm
-        e = float(np.linalg.norm(lg - ref) / np.linalg.norm(ref))
-        top5 = len(set(np.argsort(-lg)[:5]) & set(np.argsort(-ref)[:5]))
-        out.append((e, int(lg.argmax()) == int(ref.argmax()), top5))
-    e = max(o[0] for o in out)
-    print(f"{what}: logits rel L2 max over ranks {e:.3e}; top-1 {'match' if out[0][1] else 'MISMATCH'} "
-          f"(device {int((x_rows[0].reshape(-1, D)[0] @ lm).argmax())}, golden {int(ref.argmax())}); "
-          f"top-5 overlap {out[0][2]}/5")
-    return out
+def _stats(dev, ref):
+    """Per position: logits rel L2, top-1 agreement, max abs diff."""
+    e = np.linalg.norm(dev - ref, axis=-1) / np.linalg.norm(ref, axis=-1)
+    return e, dev.argmax(-1) == ref.argmax(-1), np.abs(dev - ref).max(-1)
 
 
-def device(export_dir, gold, work, run_bin, steps=None):
+def _report(what, pos, dev, ref):
+    e, t1, mx = _stats(dev, ref)
+    srt = np.sort(ref, axis=-1)
+    gap = srt[:, -1] - srt[:, -2]
+    for i in range(len(pos)):
+        print(f"{what} pos {pos[i]:4d}: rel L2 {e[i]:.3e} top-1 {'ok' if t1[i] else 'DIFF'} max abs {mx[i]:.3e} "
+              f"(golden top-1 gap {gap[i]:.3e})")
+    bad = ~t1
+    print(f"{what}: {len(pos)} positions; rel L2 median {np.median(e):.3e} p99 {np.quantile(e, 0.99):.3e} max "
+          f"{e.max():.3e} (pos {pos[int(e.argmax())]}); top-1 agreement {t1.mean():.4f} ({int(bad.sum())} differ, "
+          f"golden gaps there {np.round(gap[bad], 3).tolist()[:20]}); max abs diff {mx.max():.3e}")
+    return e, t1, mx
+
+
+def _ranks_equal(paths):
+    a = [np.fromfile(p, np.uint16) for p in paths]
+    return all(np.array_equal(a[0], b) for b in a[1:])
+
+
+def device(export_dir, gold, work, run_bin, n_dec=64):
+    """Teacher-forced: (A) the all-rows prefill variant on all N tokens gives every position; (B) the serving
+    programs, prefill:C on the first N - n_dec tokens then decode:1 on each remaining token from the dumped
+    state, give positions N - n_dec - 1 .. N - 1."""
+    import time
     export_dir, work = Path(export_dir).resolve(), Path(work)
     man = json.loads((export_dir / "manifest.json").read_text())
     host = Host((export_dir / man["ple"]["model_path"]).resolve())
     g = np.load(gold)
-    prompt, toks, ref = g["prompt"], g["tokens"], g["logits"]
-    n0, steps = len(prompt), min(steps or len(toks) - 1, len(toks) - 1)
+    prompt, ref = g["prompt"], g["logits"]
+    N = len(prompt)
     ps = man["layout"]["page_size"]
     P = ps * man["layout"]["max_pages_per_seq"]
     C = max(man["prefill_buckets"][:1] or [1024])
     lm = np.concatenate([_from_bf16(export_dir / f"rank{r}/lm_head.bin").reshape(D, -1) for r in range(TP)], axis=1)
-    neff = lambda k: export_dir / man["neffs"][k]
+    neff = lambda k: export_dir / man["neffs"].get(k, f"neff/step_{k}.neff")
 
     def kv(p):
         return ps + np.asarray(p)  # the sequence's pages are 1.. (page 0 is scratch)
 
-    pos = np.arange(C)
-    tok = np.zeros(C, np.int32)
-    tok[:n0] = prompt
-    rows = np.zeros((C, 2048), np.float32)
-    rows[:n0] = host.rows(prompt)
-    inputs = {"tokens": _i32(tok), "positions": _i32(pos), "chunk_len": _i32([[n0]]),
-              "slots": _i32(np.where(pos < n0, kv(pos), pos % ps)), "prior_rows": _i32(np.zeros(P)),
-              "prior_used": _i32([0]), "state_slot": _i32([1]), "ple_rows": _bf16(rows)}
-    d = _stage(work, "prefill", export_dir, man, inputs, None)
-    _run(run_bin, neff(f"prefill_{C}"), d, work / "prefill_out")
-    res = [_compare("prefill", [_from_bf16(work / f"prefill_out/rank{r}/output_1.bin") for r in range(TP)], lm,
-                    ref[0])]
-    prev = work / "prefill_out"
-    for k in range(steps):
-        p = n0 + k
+    def prefill(name, n, key):
+        host.hist = None
+        pos = np.arange(C)
+        tok = np.zeros(C, np.int32)
+        tok[:n] = prompt[:n]
+        rows = np.zeros((C, 2048), np.float32)
+        rows[:n] = host.rows(prompt[:n])
+        inputs = {"tokens": _i32(tok), "positions": _i32(pos), "chunk_len": _i32([[n]]),
+                  "slots": _i32(np.where(pos < n, kv(pos), pos % ps)), "prior_rows": _i32(np.zeros(P)),
+                  "prior_used": _i32([0]), "state_slot": _i32([1]), "ple_rows": _bf16(rows)}
+        d = _stage(work, name, export_dir, man, inputs, None)
+        t = time.time()
+        _run(run_bin, neff(key), d, work / f"{name}_out")
+        print(f"{name}: nrt_run_tp {time.time() - t:.1f} s", flush=True)
+        return work / f"{name}_out"
+
+    # (A) every position from one chunk
+    out = prefill("rows", N, f"prefill_{C}_rows")
+    xs = [out / f"rank{r}/output_2.bin" for r in range(TP)]
+    print("rows: x identical on all ranks:", _ranks_equal(xs))
+    xa = _from_bf16(xs[0]).reshape(C, D)[:N]
+    ea, ta, ma = _report("A all-rows prefill", np.arange(N), xa @ lm, ref)
+
+    # (B) the serving programs: prefill then teacher-forced decode steps
+    p0 = N - n_dec
+    prev = prefill("prefill", p0, f"prefill_{C}")
+    xb = [_from_bf16(prev / "rank0/output_1.bin")]
+    for k in range(n_dec):
+        p = p0 + k
         prior = np.where(np.arange(P) < p, kv(np.arange(P)), 0)
-        inputs = {"tokens": _i32([toks[k]]), "positions": _i32([p]), "slots": _i32([kv(p)]),
+        inputs = {"tokens": _i32([prompt[p]]), "positions": _i32([p]), "slots": _i32([kv(p)]),
                   "prior_rows": _i32(prior[None]), "prior_used": _i32([p]), "state_slots": _i32([1]),
-                  "ple_rows": _bf16(host.rows([toks[k]]))}
+                  "ple_rows": _bf16(host.rows([prompt[p]]))}
         d = _stage(work, f"dec{k}", export_dir, man, inputs, prev)
+        t = time.time()
         _run(run_bin, neff("decode_1"), d, work / f"dec{k}_out")
-        res.append(_compare(f"decode {k}", [_from_bf16(work / f"dec{k}_out/rank{r}/output_1.bin")
-                                            for r in range(TP)], lm, ref[k + 1]))
+        if k == 0:
+            print(f"decode: nrt_run_tp {time.time() - t:.1f} s per step", flush=True)
         prev = work / f"dec{k}_out"
-    e = max(o[0] for row in res for o in row)
-    top1 = sum(row[0][1] for row in res)
-    print(f"GATE: {len(res)} rows, logits rel L2 max {e:.3e}, top-1 {top1}/{len(res)}")
-    return res
+        xb.append(_from_bf16(prev / "rank0/output_1.bin"))
+    pb, xb = np.arange(p0 - 1, N), np.stack(xb)  # prefill gives position p0 - 1, decode step k position p0 + k
+    eb, tb, mb = _report("B prefill+decode", pb, xb @ lm, ref[pb])
+    ab = np.linalg.norm(xa[pb] - xb, axis=-1) / np.linalg.norm(xa[pb], axis=-1)
+    print(f"A vs B x rel L2 at the shared positions: max {ab.max():.3e}")
+    np.savez(work / "gate_stats.npz", pos_a=np.arange(N), rel_a=ea, top1_a=ta, maxabs_a=ma, pos_b=pb, rel_b=eb,
+             top1_b=tb, maxabs_b=mb)
+    print(f"GATE: A {N} positions rel L2 max {ea.max():.3e}, top-1 {ta.mean():.4f}; B {len(pb)} positions rel L2 "
+          f"max {eb.max():.3e}, top-1 {tb.mean():.4f}")
+
 
 
 def main(argv=None):
@@ -182,20 +316,20 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("golden")
     a.add_argument("model_dir")
+    a.add_argument("text")
     a.add_argument("out")
-    a.add_argument("--steps", type=int, default=8)
-    a.add_argument("--cpu-gb", type=int, default=20, help="weights kept in host memory; the rest is read from disk")
+    a.add_argument("--tokens", type=int, default=512)
     b = sub.add_parser("device")
     b.add_argument("export_dir")
     b.add_argument("golden")
     b.add_argument("work")
     b.add_argument("--run", required=True)
-    b.add_argument("--steps", type=int)
+    b.add_argument("--decode", type=int, default=64)
     o = ap.parse_args(argv)
     if o.cmd == "golden":
-        golden(o.model_dir, o.out, o.steps, o.cpu_gb)
+        golden(o.model_dir, o.text, o.out, o.tokens)
     else:
-        device(o.export_dir, o.golden, o.work, o.run, o.steps)
+        device(o.export_dir, o.golden, o.work, o.run, o.decode)
 
 
 if __name__ == "__main__":
