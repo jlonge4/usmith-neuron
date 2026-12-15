@@ -1,0 +1,44 @@
+# Machine-readable half of GOAL.md. Changing it changes the definition of success:
+# only with the human's approval (record the change in STATUS.md).
+name: qwen4-35b-a3b
+model: Qwen/Qwen4-35B-A3B
+model_path: random-weights          # CPU phase first; real weights for the device gates
+hardware: trn2-lnc1                 # usmith.hw name; the target is trn2.3xlarge at LNC1
+roofs: roofs.json                   # measured on trn2.3xlarge (copied from qwen3.6-35b-a3b)
+engine: engines.qwen4_35b_a3b.engine
+
+layout:                             # per TP rank
+  tp: 8
+  page_size: 32
+  num_pages: 2048                   # 65,536 KV tokens total
+  max_pages_per_seq: 64             # 2,048-token context: QSA selects every block (dense)
+  dtype: bf16
+  kv_dtype: bf16
+  moe_layout: tp                    # same as qwen3.6 (TACTICS T001 there)
+
+buckets:
+  decode: [1, 8]
+  prefill: [1024, 2048]
+  mixed:
+    - {batch: 8, chunk: 1024}
+
+budget:
+  neuron_cores: 8
+  max_campaign_days: 10
+
+benchmark:
+  isl: 1024
+  osl: 512
+  concurrency: [1, 4, 8]
+  metric: interactivity_p90
+
+gates:
+  - name: unit
+    cmd: python -m pytest -q tests
+    timeout: 900
+  - name: qwen36-golden
+    cmd: python -m pytest -q engines/qwen3_6_35b_a3b/tests
+    timeout: 7200
+  - name: qwen4-golden
+    cmd: python -m pytest -q engines/qwen4_35b_a3b/tests
+    timeout: 7200
