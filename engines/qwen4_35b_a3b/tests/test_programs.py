@@ -164,3 +164,34 @@ def test_config_from_hf_real_shapes():
     cfg = Qwen4Config.from_hf(tiny_config(LAYERS["4L"]))
     assert cfg.ple_layers == (1,) and cfg.output_gate == "sigmoid" and cfg.hc_lowrank == 16
     assert replace(cfg, hc_shard=True).hc_rank(8)["dr"] == 8
+
+
+def test_qsa_equals_dense_at_2048_tokens():
+    """A 2048-token prefill through two attention layers matches transformers with its QSA indexer:
+    up to the 2048-token budget every key block is selected, so dense attention is exact."""
+    model, _cfg, hasher, table, _ = _setup(["indexed_attention", "linear_attention", "indexed_attention"], seed=14)
+    cfg = Qwen4Config.from_hf(model.config, hc_shard=False)
+    lay = replace(LAY, num_pages=512, max_pages_per_seq=512)
+    ex = CpuExecutor({("prefill", 2048): build_prefill(cfg, lay, 2048)},
+                     program_weights(state_dict_np(model), cfg, 1, 0))
+    ids = np.random.default_rng(4).integers(6, 256, 2048)
+    ref = hf_logits(model, ids)
+    rows = gather_rows(table, hasher.ids(ids)[0])
+    pos = np.arange(2048, dtype=np.int32)
+    out = ex.run(("prefill", 2048), {"tokens": ids.astype(np.int32), "positions": pos, "slots": pos,
+                                     "block_table": np.arange(512, dtype=np.int32), "ple_rows": rows})
+    _close(out["logits"][0], ref[-1], "prefill:2048 last row (QSA in transformers, dense here)")
+
+
+@pytest.mark.parametrize("change", ["silu_gate", "no_ple"])
+def test_negative_controls(change):
+    """The goldens notice the two Qwen4 changes a port is most likely to miss."""
+    model, _cfg, hasher, table, _ = _setup(LAYERS["4L"], seed=11)
+    over = {"output_gate": "silu"} if change == "silu_gate" else {"ple_layers": ()}
+    cfg = Qwen4Config.from_hf(model.config, hc_shard=False, **over)
+    ex = CpuExecutor({("prefill", 12): build_prefill(cfg, LAY, 12)}, program_weights(state_dict_np(model), cfg, 1, 0))
+    s = Seq(model, np.random.default_rng(1).integers(6, 256, 12), 0)
+    got = _prefill(ex, s, hasher, table, 12, 12)
+    err = np.abs(got - s.ref[11]).max() / np.abs(s.ref[11]).max()
+    print(f"negative control {change}: max err / max |ref| = {err:.2e}")
+    assert err > 1e-2
