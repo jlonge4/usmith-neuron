@@ -183,6 +183,7 @@ async fn completions(
         max_tokens: req.max_tokens,
         ignore_eos: req.ignore_eos,
         sink,
+        mm: None,
     };
     if s.tx.lock().unwrap().send(cmd).is_err() {
         return err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
