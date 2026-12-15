@@ -370,7 +370,7 @@ def mlp(
         out = sbm.alloc(
             (mlp_params.batch_size, mlp_params.sequence_len, mlp_params.hidden_size),
             dtype=mlp_params.output_dtype,
-            buffer=nl.shared_hbm,
+            buffer=nl.shared_hbm,  # hbm-lint: allowed (vit.py calls this under private_shared_hbm)
             name="output_tensor_hbm",
         )
     elif transposed_out:
@@ -382,7 +382,7 @@ def mlp(
         out = sbm.alloc(
             (H0, n_prgs, H1_shard, T),
             dtype=mlp_params.output_dtype,
-            buffer=nl.shared_hbm,
+            buffer=nl.shared_hbm,  # hbm-lint: allowed (vit.py calls this under private_shared_hbm)
             name="output_tensor_hbm_transposed",
         )
     output_tensors.append(out)
@@ -393,7 +393,7 @@ def mlp(
         fused_add_out = sbm.alloc(
             (mlp_params.batch_size, mlp_params.sequence_len, mlp_params.hidden_size),
             dtype=mlp_params.output_dtype,
-            buffer=nl.shared_hbm,
+            buffer=nl.shared_hbm,  # hbm-lint: allowed (vit.py calls this under private_shared_hbm)
             name="output_stored_add_tensor_hbm",
         )
         output_tensors.append(fused_add_out)

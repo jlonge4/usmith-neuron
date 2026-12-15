@@ -43,7 +43,6 @@ measured, P 78.6 TF/s spec, link 640 GB/s spec, collective latency measured in-k
 - TP8 at 1 image: TE 1.20 ms plus collectives 0.79 ms. Collectives are 40% of it, and their byte term
   still uses the spec link bandwidth.
 - Replicated beats TP8 only at 6 or more simultaneous images. The ranking of layouts did not change.
-- For scale, text prefill C1024 entitles to 30.9 ms ideal.
 - Risks: per-rank matmuls are narrow (qkv 432 columns, fc1 538, proj 144 rows); 784 is not a multiple of 128.
 
 ## CPU kernel phase
@@ -70,27 +69,33 @@ bf16 weights (`vit_golden.py`), with the residual rounded to bf16 between all-re
 - The usmith reference program matches transformers at 2.1e-6 to 2.5e-6 (fp32), including TP8 ranks.
 - Attention scale 72^-0.5 is folded into the q weights (the bounds path needs scale 1.0); packed lengths
   are padded to a multiple of 128.
-- Remaining for goal 1: the full 27-block NEFF compile (needs the device box or a Linux compiler).
+- NEFF entry `vision_encode` (`kernels/vit_step.py`) traced whole for 2 blocks in the simulator (rank 0, other
+  shards zeroed, collectives replaced): matches the reference. Remaining for goal 1: the 27-block compile.
 
 ## Gates
 
-`pytest -q tests`: 155 passed, 6 skipped. `ruff check .` clean. Engine tests with nkilib on PYTHONPATH:
-35 passed, 5 skipped. Golden venv: `test_vision_golden.py` and `test_vision_encoder.py` pass (12).
-The campaign gates have not been run.
+`pytest -q tests` 155 passed, 6 skipped; `ruff check .` and `usmith lint` (kernels) clean. Engine tests with
+nkilib on PYTHONPATH: 39 passed, 5 skipped. Golden venv: `test_vision_golden.py`, `test_vision_encoder.py` and
+`test_vision_export.py` pass. The campaign gates have not been run.
 
-## Next device session plan
+## Next device session plan (encoder; tools on this branch, all untested on device)
 
-- Measure the link bandwidth: all-reduce and all-gather at 1.8 MB and 7.2 MB, TP8 at LNC1 (the encoder's
-  message sizes). Write the results to `roofs.json`.
-- Compile the 27-block encoder at TP8 and profile one 784-patch image against its 1.99 ms entitlement.
+1. Lease the 8 cores and a port. Text export first, then
+   `python -m engines.qwen4_35b_a3b.vision_export export <model> <ex>` (adds `rank*/vision/`, manifest `vision`).
+2. `vision_export neff <ex> --blocks 2`, then the 27-block NEFF. Record compile time, NEFF size and memory.
+3. `vit_device golden <model> g.npz <3 images, 448x448>` in the torch venv, then
+   `vit_device device <ex> g.npz <work> --run <nrt_run_tp>`. Proposed gate (Question 1): rel L2 vs fp32
+   HF <= 1.5 x bf16 HF vs fp32, all 8 ranks identical.
+4. Profile one 784-patch image against the 1.99 ms entitlement; measure all-reduce at 1.8 MB and the link
+   bandwidth (all-gather 7.2 MB) and write them to `roofs.json`.
 
 ## Next directions (encoder; serving side is on branch qwen4-vision-serve)
 
-1. Encoder NEFF build script (TP8 per-rank, 784 patches) and the export of its weights.
-2. Device test plan: compile, 3 images vs HF, profile against the 1.99 ms entitlement.
-3. Program tensor names are fixed for the serving agent (inputs pixels, pos_idx, pos_w, cos, sin; output
-   image_embeds). Changes go through the coordinator first.
+- Program and NEFF tensor names are fixed for the serving agent: inputs pixels, pos_idx, pos_w, cos, sin
+  (cos/sin bf16 in the NEFF), output image_embeds. Changes go through the coordinator first.
+- After the device check: specialize the encoder against its profile (largest loss first).
 
 ## Questions for the human
 
-None open.
+1. Image-embedding gate for goal 2 is not defined. Proposed: device rel L2 vs fp32 HF no worse than
+   1.5 x the bf16 HF vs fp32 rel L2, per image (the logits gate keeps its own rule).

@@ -35,3 +35,16 @@
   sums the ranks and adds the residual in bf16, as the step will. `tests/test_vision_golden.py` checks
   the usmith reference program against transformers; `tests/test_vit_encoder_sim.py` checks the kernels
   against that reference program.
+- NEFF entry: `kernels/vit_step.py` generates `vision_encode` (inputs pixels, pos_idx, pos_w, cos, sin, then
+  the weights in `weight_names(depth)` order; output image_embeds [196, 2048] bf16). Every nkilib call runs
+  under `vit.lib(tag)`: `private_shared_hbm()` (nkilib's shared_hbm intermediates would race between the
+  two ranks of an HBM pair at LNC1) plus SBUF and op name prefixes, so 27 blocks trace into one program.
+  The vendored MLP's three `shared_hbm` allocations carry `hbm-lint: allowed` for that reason.
+- The CPU simulator has no collectives. `encoder_source(..., sim=True)` turns each all-reduce into the
+  rank's own partial; `tests/test_vit_step.py` runs rank 0 with every other shard zeroed, so the whole
+  entry is checked against the TP1 reference without collectives.
+- Export: `vision_export export` writes `rank{r}/vision/<name>.bin` and the manifest's `vision` section.
+  The checkpoint has no vision rope_theta; the export fills in transformers' axial default 10000.
+  `vit_device` (golden in the torch venv, device with `nrt_run_tp`) checks the NEFF on real weights. Both
+  were run on the laptop against a small fake checkpoint with a stand-in for `nrt_run_tp`; neither has seen
+  the real checkpoint or a NeuronCore.

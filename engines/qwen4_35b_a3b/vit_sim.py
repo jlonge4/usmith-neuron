@@ -27,15 +27,15 @@ import nki
 from nkilib.core.utils.common_types import ActFnType, NormType
 
 from engines.qwen4_35b_a3b.kernels.vit import (
-    fold_q_scale,
     k_attn,
     k_embed,
     k_merger,
     pad_len,
 )
 from engines.qwen4_35b_a3b.kernels.vit_mlp import mlp
+from engines.qwen4_35b_a3b.vision_export import kernel_weights
 from usmith.kernels import vision as _vk  # noqa: F401
-from usmith.models.vision import VisionConfig, build_encoder, shard_weights
+from usmith.models.vision import VisionConfig, build_encoder
 from usmith.runtime.executor import CpuExecutor
 
 BF = ml_dtypes.bfloat16
@@ -49,32 +49,6 @@ def f32(x):
     return np.asarray(x).astype(np.float32)
 
 
-def rank_weights(cfg: VisionConfig, W: dict, tp: int, blocks: int) -> list[dict]:
-    """Per-rank kernel operands: bf16, q columns pre-scaled, row-parallel biases on rank 0 only."""
-    hr, d, D = cfg.shard(tp)["h"], cfg.head_dim, cfg.hidden
-    out = []
-    for r in range(tp):
-        s = shard_weights(cfg, W, tp, r)
-        k = {}
-        for i in range(blocks):
-            B = f"v{i}"
-            wq, bq = fold_q_scale(s[f"{B}.qkv_w"], s[f"{B}.qkv_b"], hr, d)
-            k[f"{B}.qkv_w"], k[f"{B}.qkv_b"] = bf(wq), bf(bq)[None]
-            for nm in ("norm1_w", "norm1_b", "norm2_w", "norm2_b", "fc1_b"):
-                k[f"{B}.{nm}"] = bf(s[f"{B}.{nm}"])[None]
-            for nm in ("proj_w", "fc1_w", "fc2_w"):
-                k[f"{B}.{nm}"] = bf(s[f"{B}.{nm}"])
-            for nm in ("proj_b", "fc2_b"):
-                k[f"{B}.{nm}"] = bf(s[f"{B}.{nm}"] if r == 0 else np.zeros(D))[None]
-        for nm in ("norm_w", "norm_b", "fc1_b"):
-            k[f"merger.{nm}"] = bf(s[f"merger.{nm}"])[None]
-        for nm in ("fc1_w", "fc2_w"):
-            k[f"merger.{nm}"] = bf(s[f"merger.{nm}"])
-        k["merger.fc2_b"] = bf(s["merger.fc2_b"] if r == 0 else np.zeros(cfg.out_hidden))[None]
-        out.append(k)
-    return out
-
-
 def encode(cfg: VisionConfig, W: dict, ins: dict, lens: list[int], tp: int = 8, blocks: int | None = None,
            log=None) -> np.ndarray:
     """image_embeds [n / merge^2, out_hidden] fp32 from the simulated per-rank kernels."""
@@ -83,7 +57,7 @@ def encode(cfg: VisionConfig, W: dict, ins: dict, lens: list[int], tp: int = 8, 
     n = sum(lens)
     packed = len(lens) > 1
     S = pad_len(n) if packed else n
-    ks = rank_weights(cfg, W, tp, blocks)
+    ks = [kernel_weights(cfg, W, tp, r, blocks) for r in range(tp)]
 
     x0 = nki.simulate(k_embed)(bf(ins["pixels"]), bf(W["patch_w"]), bf(W["patch_b"])[None], bf(W["pos_table"]),
                                np.ascontiguousarray(ins["pos_idx"], np.int32),
@@ -103,15 +77,15 @@ def encode(cfg: VisionConfig, W: dict, ins: dict, lens: list[int], tp: int = 8, 
         t0 = time.time()
         B = f"v{i}"
         xb = bf(x)[None]
-        part = sum(f32(nki.simulate(k_attn)(xb, k[f"{B}.qkv_w"], k[f"{B}.qkv_b"], k[f"{B}.norm1_w"],
-                                            k[f"{B}.norm1_b"], cos, sin, bmin, bmax, k[f"{B}.proj_w"],
-                                            k[f"{B}.proj_b"], heads=hr, d=d, packed=packed))[0] for k in ks)
+        part = sum(f32(nki.simulate(k_attn)(xb, k[f"{B}_qkv_w"], k[f"{B}_qkv_b"], k[f"{B}_norm1_w"],
+                                            k[f"{B}_norm1_b"], cos, sin, bmin, bmax, k[f"{B}_proj_w"],
+                                            k[f"{B}_proj_b"], heads=hr, d=d, packed=packed))[0] for k in ks)
         x = f32(bf(x + part))
         xb = bf(x)[None]
         part = sum(f32(nki.simulate(mlp)(
-            xb, k[f"{B}.fc1_w"], k[f"{B}.fc1_w"], k[f"{B}.fc2_w"], normalization_weights_tensor=k[f"{B}.norm2_w"],
-            normalization_bias_tensor=k[f"{B}.norm2_b"], up_proj_bias_tensor=k[f"{B}.fc1_b"],
-            down_proj_bias_tensor=k[f"{B}.fc2_b"], activation_fn=ActFnType.GELU_Tanh_Approx,
+            xb, k[f"{B}_fc1_w"], k[f"{B}_fc1_w"], k[f"{B}_fc2_w"], normalization_weights_tensor=k[f"{B}_norm2_w"],
+            normalization_bias_tensor=k[f"{B}_norm2_b"], up_proj_bias_tensor=k[f"{B}_fc1_b"],
+            down_proj_bias_tensor=k[f"{B}_fc2_b"], activation_fn=ActFnType.GELU_Tanh_Approx,
             normalization_type=NormType.LAYER_NORM, skip_gate_proj=True, force_cte_mode=True,
             eps=cfg.eps)[0])[0] for k in ks)
         x = f32(bf(x + part))
@@ -119,8 +93,8 @@ def encode(cfg: VisionConfig, W: dict, ins: dict, lens: list[int], tp: int = 8, 
             log(f"block {i}: {time.time() - t0:.1f}s")
     xm = bf(x[:n])
     rows = n // cfg.spatial_merge_size ** 2
-    return sum(f32(nki.simulate(k_merger)(xm, k["merger.norm_w"], k["merger.norm_b"], k["merger.fc1_w"],
-                                          k["merger.fc1_b"], k["merger.fc2_w"], k["merger.fc2_b"])
+    return sum(f32(nki.simulate(k_merger)(xm, k["merger_norm_w"], k["merger_norm_b"], k["merger_fc1_w"],
+                                          k["merger_fc1_b"], k["merger_fc2_w"], k["merger_fc2_b"])
                    ).reshape(rows, cfg.out_hidden) for k in ks)
 
 

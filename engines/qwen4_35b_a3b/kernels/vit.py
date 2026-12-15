@@ -23,6 +23,8 @@ rows get bounds [0, 0) and are dropped. Neuron host only: imports nki.
 """
 from __future__ import annotations
 
+import contextlib
+
 import nki
 import nki.isa as nisa
 import nki.language as nl
@@ -39,10 +41,21 @@ from nkilib.core.utils.common_types import (
     QKVOutputLayout,
 )
 
+from engines.qwen3_6_35b_a3b.kernels.mixed_attention import _op_name_scope
 from engines.qwen4_35b_a3b.kernels.vit_mlp import mlp
+from usmith.kernels.nki_utils import private_shared_hbm, sbuf_name_scope
 
 P = 128
 EPS = 1e-6
+
+
+@contextlib.contextmanager
+def lib(tag: str):
+    """Around every nkilib call: its ``shared_hbm`` intermediates become private HBM (two LNC1 ranks of an
+    HBM pair would race on them), and its fixed buffer and op names get ``tag`` so 27 blocks trace into one
+    program."""
+    with private_shared_hbm(), sbuf_name_scope(f"{tag}_"), _op_name_scope(f"{tag}_"):
+        yield
 
 
 def pad_len(n: int) -> int:
@@ -99,9 +112,10 @@ def attn_partial(x, w_qkv, b_qkv, g1, b1, cos, sin, bmin, bmax, w_o, b_o, heads,
     x [1, S, H] bf16; w_qkv [H, 3*h*d] (q columns pre-scaled); b_qkv [1, 3*h*d]; g1, b1 [1, H];
     cos, sin [1, S, d]; bmin, bmax [h, S, 1] int32 (used when ``packed``); w_o [h*d, H]; b_o [1, H]."""
     _, S, _ = x.shape
-    qkv_o = qkv(x, w_qkv, output_layout=QKVOutputLayout.BSD, bias=b_qkv, fused_norm_type=NormType.LAYER_NORM,
-                gamma_norm_weights=g1, layer_norm_bias=b1, norm_eps=EPS, fused_rope=True, cos_cache=cos,
-                sin_cache=sin, d_head=d, num_q_heads=heads, num_kv_heads=heads)
+    with lib(f"{name}_qkv"):
+        qkv_o = qkv(x, w_qkv, output_layout=QKVOutputLayout.BSD, bias=b_qkv, fused_norm_type=NormType.LAYER_NORM,
+                    gamma_norm_weights=g1, layer_norm_bias=b1, norm_eps=EPS, fused_rope=True, cos_cache=cos,
+                    sin_cache=sin, d_head=d, num_q_heads=heads, num_kv_heads=heads)
     qkv2 = qkv_o.reshape((S, 3 * heads * d))
     parts = []
     for j, nm in enumerate(("q", "k", "v")):
@@ -111,16 +125,20 @@ def attn_partial(x, w_qkv, b_qkv, g1, b1, cos, sin, bmin, bmax, w_o, b_o, heads,
             nisa.dma_copy(dst=t[hh, 0:S, 0:d], src=qkv2[0:S, c0:c0 + d])
         parts.append(t)
     q, k, v = parts
-    o = attention_cte(q, k, v, scale=1.0, causal_mask=False, tp_q=True, tp_k=True,
-                      bound_min=bmin if packed else None, bound_max=bmax if packed else None)
-    return output_projection_cte(o.reshape((1, heads, S, d)), w_o, b_o, attention_layout=OProjAttentionLayout.BNSd)
+    with lib(f"{name}_fa"):
+        o = attention_cte(q, k, v, scale=1.0, causal_mask=False, tp_q=True, tp_k=True,
+                          bound_min=bmin if packed else None, bound_max=bmax if packed else None)
+    with lib(f"{name}_o"):
+        return output_projection_cte(o.reshape((1, heads, S, d)), w_o, b_o,
+                                     attention_layout=OProjAttentionLayout.BNSd)
 
 
-def mlp_partial(x, g2, b2, w1, b1, w2, b2_fc):
+def mlp_partial(x, g2, b2, w1, b1, w2, b2_fc, name="mlp"):
     """One rank's MLP-branch partial [1, S, H]: LN2 + fc1 + bias + tanh GELU + fc2 + bias (rank-0 bias)."""
-    return mlp(x, w1, w1, w2, normalization_weights_tensor=g2, normalization_bias_tensor=b2, up_proj_bias_tensor=b1,
-               down_proj_bias_tensor=b2_fc, activation_fn=ActFnType.GELU_Tanh_Approx,
-               normalization_type=NormType.LAYER_NORM, skip_gate_proj=True, force_cte_mode=True, eps=EPS)[0]
+    with lib(name):
+        return mlp(x, w1, w1, w2, normalization_weights_tensor=g2, normalization_bias_tensor=b2, up_proj_bias_tensor=b1,
+                   down_proj_bias_tensor=b2_fc, activation_fn=ActFnType.GELU_Tanh_Approx,
+                   normalization_type=NormType.LAYER_NORM, skip_gate_proj=True, force_cte_mode=True, eps=EPS)[0]
 
 
 def merger_partial(x, g, b, w1, b1, w2, b2, merge: int = 2, name="merger"):
@@ -136,11 +154,14 @@ def merger_partial(x, g, b, w1, b1, w2, b2, merge: int = 2, name="merger"):
     F = w1.shape[1]
     # fc1 on nkilib qkv as a plain x @ W + b (NO_NORM, BSD); output_projection_cte allows at most 17 heads
     # of D <= 128, so it cannot take K = 4608.
-    u = qkv(hn.reshape((1, rows, K)), w1, output_layout=QKVOutputLayout.BSD, bias=b1)
+    with lib(f"{name}_fc1"):
+        u = qkv(hn.reshape((1, rows, K)), w1, output_layout=QKVOutputLayout.BSD, bias=b1)
     a = nl.ndarray((rows, F), dtype=x.dtype, buffer=nl.hbm, name=f"{name}_gelu")
     gelu_rows(u.reshape((rows, F)), a, rows, F, f"{name}_gelu")
     d2 = _head_split(F)
-    return output_projection_cte(a.reshape((1, rows, F // d2, d2)), w2, b2, attention_layout=OProjAttentionLayout.BSNd)
+    with lib(f"{name}_fc2"):
+        return output_projection_cte(a.reshape((1, rows, F // d2, d2)), w2, b2,
+                                     attention_layout=OProjAttentionLayout.BSNd)
 
 
 def pos_embed_rows(x, table, idx, wts, out, n, D, name):
@@ -168,13 +189,16 @@ def pos_embed_rows(x, table, idx, wts, out, n, D, name):
         nisa.dma_copy(dst=out[r0:r0 + tt, 0:D], src=ot)
 
 
-def embed(pixels, w_patch, b_patch, table, idx, wts, name="embed"):
+def embed(pixels, w_patch, b_patch, table, idx, wts, out=None, name="embed"):
     """Patch embed + position embedding [n, D]: nkilib ``qkv`` (no norm, BSD) as ``pixels @ W + b``, then
-    ``pos_embed_rows``. pixels [n, C*T*p*p] bf16 (merge-block order); w_patch [C*T*p*p, D]; b_patch [1, D]."""
+    ``pos_embed_rows``. pixels [n, C*T*p*p] bf16 (merge-block order); w_patch [C*T*p*p, D]; b_patch [1, D].
+    ``out``: [n, D] HBM to write (default: new private HBM)."""
     n, K = pixels.shape
     D = w_patch.shape[1]
-    x = qkv(pixels.reshape((1, n, K)), w_patch, output_layout=QKVOutputLayout.BSD, bias=b_patch)
-    out = nl.ndarray((n, D), dtype=pixels.dtype, buffer=nl.shared_hbm, name=f"{name}_out")
+    with lib(f"{name}_pe"):
+        x = qkv(pixels.reshape((1, n, K)), w_patch, output_layout=QKVOutputLayout.BSD, bias=b_patch)
+    if out is None:
+        out = nl.ndarray((n, D), dtype=pixels.dtype, buffer=nl.hbm, name=f"{name}_out")
     pos_embed_rows(x.reshape((n, D)), table, idx, wts, out, n, D, f"{name}_pos")
     return out
 
@@ -189,7 +213,9 @@ def _head_split(F: int) -> int:
 
 @nki.jit
 def k_embed(pixels, w_patch, b_patch, table, idx, wts):
-    return embed(pixels, w_patch, b_patch, table, idx, wts)
+    n, D = pixels.shape[0], w_patch.shape[1]
+    out = nl.ndarray((n, D), dtype=pixels.dtype, buffer=nl.shared_hbm, name="embed_ret")  # hbm-lint: allowed (NEFF entry argument)
+    return embed(pixels, w_patch, b_patch, table, idx, wts, out=out)
 
 
 @nki.jit
