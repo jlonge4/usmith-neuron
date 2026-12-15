@@ -44,10 +44,10 @@ Math: single-token recurrent gated delta rule (unchanged core).
     out   = (q/sqrt(K))^T @ S_out          [1, V]
 """
 
-# Vendored from nkilib.experimental.gdn.gdn_tkg (usmith campaign qwen3.6-35b-a3b). Change: silu(z) for all
-# heads is computed once before the per-head loop. In the loop, rsqrt (RMSNormGated) and silu sat in
-# different activation tables, so every head reloaded the table twice (55 loads at B = 8, profile
-# 2026-12-14); now the loop uses only the rsqrt table.
+# Vendored from nkilib.experimental.gdn.gdn_tkg (usmith campaign qwen3.6-35b-a3b). Change: the per-head
+# loop is gone. Upstream ran ~16 dependent small ops per head on [1, V] tiles (32 heads at B = 8: ~138 us
+# per layer on device, profile 2026-12-14); here all heads share each instruction (heads on the free
+# axis, K or V on partitions), with one matmul and one fused state update per head. One core (LNC1).
 
 
 import math
@@ -57,7 +57,6 @@ import nki.isa as nisa
 import nki.language as nl
 from nkilib.core.utils.kernel_assert import kernel_assert
 from nkilib.core.utils.logging import get_logger
-from nkilib.core.utils.stream_shuffle_broadcast import stream_shuffle_broadcast
 
 logger = get_logger("gdn_tkg")
 
@@ -106,9 +105,9 @@ def gdn_tkg(
         state_out (nl.NkiTensor): [BH, K, V] @ HBM, updated recurrent state (fp32).
 
     Notes:
-        - Per-head independent recurrence (no cross-head reduction), so the BH
-          axis is sharded across the SPMD grid; each core writes only its own
-          contiguous head slice. LNC1 is byte-identical to single-core.
+        - Per-head independent recurrence (no cross-head reduction). This copy
+          batches all BH heads on one core (LNC1 only, BH <= 128, K == V); the
+          upstream kernel sharded the BH axis across the SPMD grid.
         - Do NOT pre-apply exp(g) or the 1/sqrt(K) Q-scale upstream; the kernel
           applies both internally.
 
@@ -141,202 +140,171 @@ def gdn_tkg(
     )
     kernel_assert(B * num_v_heads == BH, f"BH must equal B * num_v_heads, got {B=}, {num_v_heads=}, {BH=}")
 
-    # ========== LNC Sharding ==========
-    # (heads are independent, so shard the BH axis across the SPMD grid)
-    n_prgs = nl.num_programs(0)
-    prg_id = nl.program_id(0)
-    BH_local = BH // n_prgs
-    h_start = prg_id * BH_local
-    if prg_id == n_prgs - 1:
-        BH_local = BH - h_start  # last core takes the remainder
+    # ========== All heads at once (one core) ==========
+    # The upstream kernel ran a Python-unrolled loop of ~16 dependent small ops per head on [1, V] tiles
+    # (32 heads at B = 8, ~138 us per layer on device, profile 2026-12-14). Here every head goes through
+    # the same instructions with V (or K) on partitions and heads on the free axis. Per head there is
+    # one matmul (S^T [k | q]) and one fused state update; everything else is a few batched ops.
+    #   kv  = exp(g) * (S^T k)          qS = exp(g) * (S^T q)        (S = incoming state)
+    #   delta = (v - kv) * beta         out = qS + (q . k) * delta   (= q^T S_out)
+    #   S_out = exp(g) * S + k delta^T  (one matmul per 512 columns: k rows x block-diagonal delta)
+    kernel_assert(nl.num_programs(0) == 1, "gdn_tkg (batched heads) runs on one core (LNC1)")
+    kernel_assert(K == V and BH <= 128, f"batched gdn_tkg needs K == V and BH <= 128, got {K=}, {V=}, {BH=}")
+    H, P = BH, K
+    f32, bf16 = nl.float32, nl.bfloat16
+    HVn = num_v_heads
 
     out = nl.ndarray((BH, V), dtype=nl.bfloat16, buffer=nl.shared_hbm)  # hbm-lint: allowed (called only inside private_shared_hbm: mixed_gdn._gdn_tkg)
     state_out = nl.ndarray((BH, K, V), dtype=nl.float32, buffer=nl.shared_hbm)  # hbm-lint: allowed (called only inside private_shared_hbm: mixed_gdn._gdn_tkg)
     scale = 1.0 / math.sqrt(K)
 
-    # ========== Pre-allocated Buffers ==========
-    # (sized to this core's head subset)
-    S_all = nl.ndarray((K, BH_local * V), dtype=nl.float32, buffer=nl.sbuf)
-    S_bf_all = nl.ndarray((K, BH_local * V), dtype=nl.bfloat16, buffer=nl.sbuf)
+    # State in one transposed DMA: S_all[k, h * V + v] = state_in[h, k, v].
+    S_all = nl.ndarray((K, H * V), dtype=f32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=S_all, src=state_in.ap(pattern=[[V, K], [K * V, H], [1, V]], offset=0))
 
-    Q_p = nl.ndarray((K, BH_local), dtype=nl.bfloat16, buffer=nl.sbuf)
-    K_p = nl.ndarray((K, BH_local), dtype=nl.bfloat16, buffer=nl.sbuf)
-    v_all = nl.ndarray((1, BH_local * V), dtype=nl.float32, buffer=nl.sbuf)
+    # q, k, v, z as contiguous rows, then [P, H] columns by tensor-engine transposes.
+    rows = nl.ndarray((H, 4 * K), dtype=q.dtype, buffer=nl.sbuf)
+    for j, src in enumerate((q, k, v, z)):
+        nisa.dma_copy(dst=rows[0:H, j * K:(j + 1) * K], src=src)
+    cols_ps = nl.ndarray((P, 4 * H), dtype=q.dtype, buffer=nl.psum)
+    for j in range(4):
+        nisa.nc_transpose(dst=cols_ps[0:P, j * H:(j + 1) * H], data=rows[0:H, j * K:(j + 1) * K])
+    cols = nl.ndarray((P, 4 * H), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=cols, src=cols_ps)
+    qT, kT, vT, zT = (cols[0:P, j * H:(j + 1) * H] for j in range(4))
 
-    exp_g_K = nl.ndarray((K, BH_local), dtype=nl.float32, buffer=nl.sbuf)
-    beta_K = nl.ndarray((K, BH_local), dtype=nl.float32, buffer=nl.sbuf)
+    # Gates on every partition (partition-broadcast loads): g = -exp(A_log) * softplus(a + dt_bias),
+    # exp(g), beta = sigmoid(b). Heads cycle v-head fastest, so A_log / dt_bias tile B times.
+    a3 = nl.ndarray((P, B, HVn), dtype=f32, buffer=nl.sbuf)
+    b3 = nl.ndarray((P, B, HVn), dtype=f32, buffer=nl.sbuf)
+    al3 = nl.ndarray((P, B, HVn), dtype=f32, buffer=nl.sbuf)
+    dt3 = nl.ndarray((P, B, HVn), dtype=f32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=a3, src=a.ap(pattern=[[0, P], [HVn, B], [1, HVn]], offset=0))
+    nisa.dma_copy(dst=b3, src=b.ap(pattern=[[0, P], [HVn, B], [1, HVn]], offset=0))
+    nisa.dma_copy(dst=al3, src=A_log.ap(pattern=[[0, P], [0, B], [1, HVn]], offset=0))
+    nisa.dma_copy(dst=dt3, src=dt_bias.ap(pattern=[[0, P], [0, B], [1, HVn]], offset=0))
+    sp3 = nl.ndarray((P, B, HVn), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=sp3, data1=a3, data2=dt3, op=nl.add)
+    nisa.activation(dst=sp3, data=sp3, op=nl.softplus)
+    ea3 = nl.ndarray((P, B, HVn), dtype=f32, buffer=nl.sbuf)
+    nisa.activation(dst=ea3, data=al3, op=nl.exp)
+    g3 = nl.ndarray((P, B, HVn), dtype=f32, buffer=nl.sbuf)
+    nisa.scalar_tensor_tensor(dst=g3, data=sp3, op0=nl.multiply, operand0=-1.0, op1=nl.multiply, operand1=ea3)
+    eg3 = nl.ndarray((P, B, HVn), dtype=f32, buffer=nl.sbuf)
+    nisa.activation(dst=eg3, data=g3, op=nl.exp)
+    beta3 = nl.ndarray((P, B, HVn), dtype=f32, buffer=nl.sbuf)
+    nisa.activation(dst=beta3, data=b3, op=nl.sigmoid)
+    eg, beta = eg3.flatten_dims(1, 2), beta3.flatten_dims(1, 2)
 
-    out_sb = nl.ndarray((1, BH_local * V), dtype=nl.bfloat16, buffer=nl.sbuf)
+    # l2norm(q), l2norm(k) over K, and q . k: sums over the partition axis by one ones-matmul whose
+    # result lands broadcast on every partition.
+    ones = nl.ndarray((P, P), dtype=f32, buffer=nl.sbuf)
+    nisa.memset(ones, 1.0)
+    sq = nl.ndarray((P, 3 * H), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=sq[0:P, 0:H], data1=qT, data2=qT, op=nl.multiply)
+    nisa.tensor_tensor(dst=sq[0:P, H:2 * H], data1=kT, data2=kT, op=nl.multiply)
+    nisa.tensor_tensor(dst=sq[0:P, 2 * H:3 * H], data1=qT, data2=kT, op=nl.multiply)
+    ss = nl.ndarray((P, 3 * H), dtype=f32, buffer=nl.psum)
+    nisa.nc_matmul(ss, ones, sq)
+    rqk = nl.ndarray((P, 2 * H), dtype=f32, buffer=nl.sbuf)
+    nisa.activation(dst=rqk, data=ss[0:P, 0:2 * H], op=nl.rsqrt, bias=1e-6)
+    rq, rk = rqk[0:P, 0:H], rqk[0:P, H:2 * H]
+    qn = nl.ndarray((P, H), dtype=f32, buffer=nl.sbuf)
+    nisa.scalar_tensor_tensor(dst=qn, data=qT, op0=nl.multiply, operand0=scale, op1=nl.multiply, operand1=rq)
+    kn = nl.ndarray((P, H), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=kn, data1=kT, data2=rk, op=nl.multiply)
+    qk = nl.ndarray((P, H), dtype=f32, buffer=nl.sbuf)
+    nisa.scalar_tensor_tensor(dst=qk, data=ss[0:P, 2 * H:3 * H], op0=nl.multiply, operand0=scale,
+                              op1=nl.multiply, operand1=rq)
+    nisa.tensor_tensor(dst=qk, data1=qk, data2=rk, op=nl.multiply)
 
-    # ========== Bulk Preloads + Folded Pre-ops ==========
-    # (each core loads only its head slice, offset by h_start)
-    nisa.dma_copy(dst=Q_p, src=q.ap(pattern=[[1, K], [K, BH_local]], offset=h_start * K))
-    nisa.dma_copy(dst=K_p, src=k.ap(pattern=[[1, K], [K, BH_local]], offset=h_start * K))
+    # Moving operand per head: [k_h | q_h] (bf16, interleaved columns).
+    KQ = nl.ndarray((P, H, 2), dtype=bf16, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=KQ[0:P, 0:H, 0:1], src=kn.reshape_dim(1, (H, 1)))
+    nisa.tensor_copy(dst=KQ[0:P, 0:H, 1:2], src=qn.reshape_dim(1, (H, 1)))
+    KQ2 = KQ.flatten_dims(1, 2)
 
-    nisa.dma_copy(dst=v_all, src=v.reshape((1, BH * V))[:, h_start * V : h_start * V + BH_local * V])
+    # bf16 copy of the incoming state (stationary operand), in 512-column pieces over two engines.
+    S_bf = nl.ndarray((K, H * V), dtype=bf16, buffer=nl.sbuf)
+    CW = 4 * V
+    for c0 in range(0, H * V, CW):
+        cw = min(CW, H * V - c0)
+        eng = nisa.scalar_engine if (c0 // CW) % 2 == 0 else nisa.gpsimd_engine
+        nisa.tensor_copy(dst=S_bf[0:K, c0:c0 + cw], src=S_all[0:K, c0:c0 + cw], engine=eng)
 
-    # Fold 4 inputs: gate z [BH, V] (per-head slice on free axis) + norm_weight [V].
-    z_all = nl.ndarray((1, BH_local * V), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=z_all, src=z.reshape((1, BH * V))[:, h_start * V : h_start * V + BH_local * V])
-    nw_line = nl.ndarray((1, V), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=nw_line, src=norm_weight.reshape((1, V)))
+    # [S_h^T k_h | S_h^T q_h] for every head: V on partitions, two columns per head.
+    kvq_ps = nl.ndarray((V, 2 * H), dtype=f32, buffer=nl.psum)
+    for h in range(H):
+        nisa.nc_matmul(kvq_ps[0:V, 2 * h:2 * h + 2], S_bf[0:K, h * V:(h + 1) * V], KQ2[0:P, 2 * h:2 * h + 2])
+    kvq = nl.ndarray((V, H, 2), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=kvq.flatten_dims(1, 2), src=kvq_ps)
+    kv = nl.ndarray((V, H), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=kv.reshape_dim(1, (H, 1)), data1=kvq[0:V, 0:H, 0:1], data2=eg.reshape_dim(1, (H, 1)),
+                       op=nl.multiply)
+    o = nl.ndarray((V, H), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=o.reshape_dim(1, (H, 1)), data1=kvq[0:V, 0:H, 1:2], data2=eg.reshape_dim(1, (H, 1)),
+                       op=nl.multiply)
 
-    k_f_all = nl.ndarray((1, BH_local * K), dtype=nl.bfloat16, buffer=nl.sbuf)
-    nisa.dma_copy(dst=k_f_all, src=k.reshape((1, BH * K))[:, h_start * K : h_start * K + BH_local * K])
+    # delta = (v - kv) * beta; out = qS + (q . k) * delta
+    dl = nl.ndarray((V, H), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=dl, data1=vT, data2=kv, op=nl.subtract)
+    nisa.tensor_tensor(dst=dl, data1=dl, data2=beta, op=nl.multiply)
+    t2 = nl.ndarray((V, H), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=t2, data1=qk, data2=dl, op=nl.multiply)
+    nisa.tensor_tensor(dst=o, data1=o, data2=t2, op=nl.add)
 
-    # g (raw a), beta (raw b): broadcast via partition 0 + stream_shuffle
-    g_line = nl.ndarray((K, BH_local), dtype=nl.float32, buffer=nl.sbuf)
-    b_line = nl.ndarray((K, BH_local), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.memset(g_line, 0.0)
-    nisa.memset(b_line, 0.0)
-    nisa.dma_copy(dst=g_line[0:1, :], src=a.reshape((1, BH))[:, h_start : h_start + BH_local])
-    nisa.dma_copy(dst=b_line[0:1, :], src=b.reshape((1, BH))[:, h_start : h_start + BH_local])
+    # RMSNormGated over V (the partition axis): out * rsqrt(mean_V(out^2) + eps) * norm_weight * silu(z)
+    o2 = nl.ndarray((V, H), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=o2, data1=o, data2=o, op=nl.multiply)
+    ms = nl.ndarray((V, H), dtype=f32, buffer=nl.psum)
+    nisa.nc_matmul(ms, ones, o2)
+    rs = nl.ndarray((V, H), dtype=f32, buffer=nl.sbuf)
+    nisa.activation(dst=rs, data=ms, op=nl.rsqrt, scale=1.0 / V, bias=1e-6)
+    nw = nl.ndarray((V, 1), dtype=f32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=nw, src=norm_weight.ap(pattern=[[1, V], [1, 1]], offset=0))
+    y = nl.ndarray((V, H), dtype=f32, buffer=nl.sbuf)
+    nisa.scalar_tensor_tensor(dst=y, data=o, op0=nl.multiply, operand0=nw, op1=nl.multiply, operand1=rs)
+    sz = nl.ndarray((V, H), dtype=f32, buffer=nl.sbuf)
+    nisa.activation(dst=sz, data=zT, op=nl.silu)
+    yb = nl.ndarray((V, H), dtype=bf16, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=yb, data1=y, data2=sz, op=nl.multiply)
 
-    """
-    Fold 2: g = -exp(A_log) * softplus(a + dt_bias)  [per-v-head A_log, dt_bias]
+    # delta^T and k^T (heads on partitions) for the outer products; y^T for the store.
+    dkb = nl.ndarray((P, 2 * H), dtype=bf16, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=dkb[0:P, 0:H], src=dl)
+    nisa.tensor_copy(dst=dkb[0:P, H:2 * H], src=kn)
+    tp = nl.ndarray((H, 3 * P), dtype=bf16, buffer=nl.psum)
+    nisa.nc_transpose(dst=tp[0:H, 0:P], data=dkb[0:P, 0:H])
+    nisa.nc_transpose(dst=tp[0:H, P:2 * P], data=dkb[0:P, H:2 * H])
+    nisa.nc_transpose(dst=tp[0:H, 2 * P:3 * P], data=yb)
+    rT = nl.ndarray((H, 3 * P), dtype=bf16, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=rT, src=tp)
+    nisa.dma_copy(dst=out, src=rT[0:H, 2 * P:3 * P])
 
-    Head layout is BH = B * num_v_heads with the v-head index cycling fastest, so
-    tiling the [num_v_heads] vectors B times gives the per-global-head value. Build
-    full [1, BH] tiled lines then slice this core's contiguous head range.
-    """
-    alog_full = nl.ndarray((1, BH), dtype=nl.float32, buffer=nl.sbuf)
-    dt_full = nl.ndarray((1, BH), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=alog_full, src=A_log.ap(pattern=[[0, B], [1, num_v_heads]], offset=0))
-    nisa.dma_copy(dst=dt_full, src=dt_bias.ap(pattern=[[0, B], [1, num_v_heads]], offset=0))
-    alog_h = alog_full[0:1, nl.ds(h_start, BH_local)]
-    dt_h = dt_full[0:1, nl.ds(h_start, BH_local)]
+    # Block-diagonal delta: Dbd[p, h * V + v] = delta_h[v] if p == h else 0.
+    io = nl.ndarray((H, H), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.iota(io, [[1, H]], offset=0, channel_multiplier=-1)  # j - p
+    iof = nl.ndarray((H, H), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=iof, src=io)
+    ident = nl.ndarray((H, H, 1), dtype=bf16, buffer=nl.sbuf)
+    nisa.tensor_scalar(ident.flatten_dims(1, 2), iof, op0=nl.equal, operand0=0.0)
+    Dbd = nl.ndarray((H, H, V), dtype=bf16, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=Dbd, data1=rT.ap(pattern=[[3 * P, H], [0, H], [1, V]], offset=0),
+                       data2=ident.ap(pattern=[[H, H], [1, H], [0, V]], offset=0), op=nl.multiply)
+    Dbd2 = Dbd.flatten_dims(1, 2)
+    kmat = rT[0:H, P:2 * P]
 
-    gtmp = nl.ndarray((1, BH_local), dtype=nl.float32, buffer=nl.sbuf)
-    expA = nl.ndarray((1, BH_local), dtype=nl.float32, buffer=nl.sbuf)
-    # gtmp = softplus(a + dt_bias)
-    nisa.tensor_tensor(dst=gtmp, data1=g_line[0:1, :], data2=dt_h, op=nl.add)
-    nisa.activation(dst=gtmp, data=gtmp, op=nl.softplus)
-    # expA = exp(A_log)
-    nisa.activation(dst=expA, data=alog_h, op=nl.exp)
-    # g = (softplus * -1) * exp(A_log)  -> stored back into g_line partition 0 (log-space)
-    nisa.scalar_tensor_tensor(
-        dst=g_line[0:1, :], data=gtmp, op0=nl.multiply, operand0=-1.0, op1=nl.multiply, operand1=expA
-    )
+    # S_out = exp(g) * S + k delta^T, 4 heads (512 columns) per matmul and PSUM bank.
+    for c0 in range(0, H * V, CW):
+        cw = min(CW, H * V - c0)
+        op_ps = nl.ndarray((K, cw), dtype=f32, buffer=nl.psum)
+        nisa.nc_matmul(op_ps, kmat, Dbd2[0:H, c0:c0 + cw])
+        for hh in range(cw // V):
+            h = c0 // V + hh
+            nisa.scalar_tensor_tensor(dst=S_all[0:K, h * V:(h + 1) * V], data=S_all[0:K, h * V:(h + 1) * V],
+                                      op0=nl.multiply, operand0=eg[0:P, h:h + 1], op1=nl.add,
+                                      operand1=op_ps[0:K, hh * V:(hh + 1) * V])
 
-    stream_shuffle_broadcast(src=g_line, dst=g_line)
-    stream_shuffle_broadcast(src=b_line, dst=b_line)
-
-    # Kernel's existing exp path consumes log-space g.
-    nisa.activation(dst=exp_g_K, data=g_line, op=nl.exp)
-    # Fold 1: beta = sigmoid(b) fused (replaces plain copy of pre-sigmoid beta).
-    nisa.activation(dst=beta_K, data=b_line, op=nl.sigmoid)
-    # silu(z) for every head up front (same table family as sigmoid), off the per-head loop
-    silu_all = nl.ndarray((1, BH_local * V), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.activation(dst=silu_all, data=z_all, op=nl.silu)
-
-    # Fold 3: l2norm(q), l2norm(k) over K (partition axis), eps=1e-6.
-    # Sum of squares over the partition (K) axis via matmul-with-ones (per-head/column).
-    ones_K = nl.ndarray((K, 1), dtype=nl.bfloat16, buffer=nl.sbuf)
-    nisa.memset(ones_K, 1.0)
-    q_sq = nl.ndarray((K, BH_local), dtype=nl.bfloat16, buffer=nl.sbuf)
-    k_sq = nl.ndarray((K, BH_local), dtype=nl.bfloat16, buffer=nl.sbuf)
-    nisa.activation(dst=q_sq, data=Q_p, op=nl.square)
-    nisa.activation(dst=k_sq, data=K_p, op=nl.square)
-    q_ss = nl.ndarray((1, BH_local), dtype=nl.float32, buffer=nl.psum)
-    k_ss = nl.ndarray((1, BH_local), dtype=nl.float32, buffer=nl.psum)
-    nisa.nc_matmul(q_ss, ones_K, q_sq)
-    nisa.nc_matmul(k_ss, ones_K, k_sq)
-    # scale = rsqrt(sum(x^2) + eps) at partition 0, then broadcast over K partitions.
-    q_scale = nl.ndarray((K, BH_local), dtype=nl.float32, buffer=nl.sbuf)
-    k_scale = nl.ndarray((K, BH_local), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.activation(dst=q_scale[0:1, :], data=q_ss, op=nl.rsqrt, bias=1e-6)
-    nisa.activation(dst=k_scale[0:1, :], data=k_ss, op=nl.rsqrt, bias=1e-6)
-    stream_shuffle_broadcast(src=q_scale, dst=q_scale)
-    stream_shuffle_broadcast(src=k_scale, dst=k_scale)
-
-    # Normalize K_p in place: K_p *= k_scale (per-column, over K partitions).
-    nisa.tensor_tensor(dst=K_p, data1=K_p, data2=k_scale, op=nl.multiply)
-
-    # Pre-scale Q: Q_scaled = Q_p * (1/sqrt(K)) * q_scale (l2norm composed with Q-scale).
-    Q_scaled = nl.ndarray((K, BH_local), dtype=nl.bfloat16, buffer=nl.sbuf)
-    nisa.scalar_tensor_tensor(
-        dst=Q_scaled, data=Q_p, op0=nl.multiply, operand0=scale, op1=nl.multiply, operand1=q_scale
-    )
-
-    # Bulk load this core's states in one transposed DMA
-    nisa.dma_copy(
-        dst=S_all,
-        src=state_in.ap(pattern=[[V, K], [K * V, BH_local], [1, V]], offset=h_start * K * V),
-    )
-
-    # ========== Per-head Recurrence + Folded RMSNormGated ==========
-    # (Python-unrolled so the compiler pipelines independent head streams)
-    for head_idx in range(BH_local):
-        S = S_all[:, nl.ds(head_idx * V, V)]
-        S_bf = S_bf_all[:, nl.ds(head_idx * V, V)]
-        k_p = K_p[:, head_idx : head_idx + 1]
-        q_p = Q_scaled[:, head_idx : head_idx + 1]
-        v_f = v_all[:, nl.ds(head_idx * V, V)]
-        k_f = k_f_all[:, nl.ds(head_idx * K, K)]
-        g_K_h = exp_g_K[:, head_idx : head_idx + 1]
-        b_K_h = beta_K[:, head_idx : head_idx + 1]
-
-        # Fold 3: normalize k_f (partition-1 layout of k) by this head's l2 scale.
-        # k_scale[0, head_idx] is the per-head rsqrt(sum(k^2)+eps); broadcast scalar over free K.
-        nisa.tensor_scalar(k_f, k_f, op0=nl.multiply, operand0=k_scale[0:1, head_idx : head_idx + 1])
-
-        # Step 1: S *= exp(g)
-        nisa.tensor_scalar(S, S, op0=nl.multiply, operand0=g_K_h)
-
-        # Cast S to bf16
-        nisa.tensor_copy(dst=S_bf, src=S, engine=nisa.scalar_engine)
-
-        # Step 2: kv_mem = k^T @ S
-        kv_p = nl.ndarray((1, V), dtype=nl.float32, buffer=nl.psum)
-        nisa.nc_matmul(kv_p, k_p, S_bf)
-
-        # Step 3: delta = (v - kv_mem) * beta
-        diff = nl.ndarray((1, V), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_tensor(dst=diff, data1=v_f, data2=kv_p, op=nl.subtract)
-        delta = nl.ndarray((1, V), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_scalar(delta, diff, op0=nl.multiply, operand0=b_K_h[0:1, 0:1])
-
-        # Step 4: S += outer(k, delta)
-        delta_bf = nl.ndarray((1, V), dtype=nl.bfloat16, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=delta_bf, src=delta, engine=nisa.scalar_engine)
-        outer_p = nl.ndarray((K, V), dtype=nl.float32, buffer=nl.psum)
-        nisa.nc_matmul(outer_p, k_f, delta_bf)
-        nisa.tensor_tensor(dst=S, data1=S, data2=outer_p, op=nl.add)
-
-        # Step 5: out = q_scaled^T @ S (refresh S_bf)
-        nisa.tensor_copy(dst=S_bf, src=S, engine=nisa.scalar_engine)
-        out_p = nl.ndarray((1, V), dtype=nl.float32, buffer=nl.psum)
-        nisa.nc_matmul(out_p, q_p, S_bf)
-
-        # Fold 4: RMSNormGated. out = (o*rsqrt(mean_V(o^2)+eps)) * norm_weight * silu(z).
-        # P=1 here (one head), V on free axis => reduce over free, all broadcasts free-axis.
-        o_sb = nl.ndarray((1, V), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=o_sb, src=out_p, engine=nisa.scalar_engine)
-        ssum = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
-        sq = nl.ndarray((1, V), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.activation_reduce(sq, op=nl.square, data=o_sb, reduce_op=nl.add, reduce_res=ssum)
-        # ssum = rsqrt(mean(o^2)+eps) = rsqrt(sum/V + eps)
-        nisa.activation(dst=ssum, data=ssum, op=nl.rsqrt, scale=1.0 / V, bias=1e-6)
-        # xf = (o * ssum) * norm_weight   (ssum free-bcast scalar, norm_weight elementwise on free)
-        xf = nl.ndarray((1, V), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.scalar_tensor_tensor(
-            dst=xf,
-            data=o_sb,
-            op0=nl.multiply,
-            operand0=ssum[0:1, 0:1],
-            op1=nl.multiply,
-            operand1=nw_line,
-        )
-        # silu(z) then out = xf * silu(z), cast to bf16 into out_sb slice.
-        nisa.tensor_tensor(dst=out_sb[:, nl.ds(head_idx * V, V)], data1=xf, data2=silu_all[:, nl.ds(head_idx * V, V)],
-                           op=nl.multiply)
-
-    # ========== Bulk Stores ==========
-    # (each core writes ONLY its own head slice at offset h_start)
-    nisa.dma_copy(dst=out.reshape((1, BH * V))[:, h_start * V : h_start * V + BH_local * V], src=out_sb)
-    nisa.dma_copy(
-        dst=state_out.ap(pattern=[[V, K], [K * V, BH_local], [1, V]], offset=h_start * K * V),
-        src=S_all,
-    )
+    nisa.dma_copy(dst=state_out.ap(pattern=[[V, K], [K * V, H], [1, V]], offset=0), src=S_all)
 
     return out, state_out

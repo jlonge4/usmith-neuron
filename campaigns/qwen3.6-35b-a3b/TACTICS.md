@@ -215,3 +215,23 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - predicted: 28.8 ms vs floor 9.4 ms (3.06x the floor); basis: c=8 per-token time is the decode:8 NEFF (28.8 ms) plus mixed steps for joins; decode:8 floor 9.40 ms
 - lesson: c=1 106.8 tok/s (was 104.3), c=4 33.8 (runs the 8-row NEFF), c=8 32.4 (was 31.2), 253 tok/s total; 8/8 coherence prompts identical seq vs concurrent
 - evidence: `campaigns/qwen3.6-35b-a3b/bench/tp8_c1_isl1024_osl512_r3.jsonl`, `campaigns/qwen3.6-35b-a3b/bench/tp8_c4_isl1024_osl512_r3.jsonl`, `campaigns/qwen3.6-35b-a3b/bench/tp8_c8_isl1024_osl512_r3.jsonl`
+
+## T033 [kernel] decode attention: one nkilib attention_tkg call for all B rows over the paged KV caches (block table from prior rows, in-kernel length mask, active K/V appended) instead of per-row page gather + attention_cte -- **kept**
+- when: 2026-12-14T23:02:28+00:00, commit `b757813`
+- decode:8 NEFF ms (nrt_time_tp median, 40 layers): 28.99 -> 20.4 (-29.6%)
+- predicted: 24.0 ms vs floor 9.4 ms (2.55x the floor); basis: per layer: 8 rows x 4096 prior x (K+V) bf16 = 32 MB at 311 GB/s = 0.108 ms (entitle attn_decode 1.08 ms / 10 layers) plus ~0.1 ms fixed (qk-norm, KV write, PE transposes of K for d=256); predicted 0.2 ms/layer vs ~0.7 ms, x10 layers: 29.1 -> ~24 ms
+- lesson: measured beat the prediction: the attention layer cost ~0.85 ms (4-layer slice 3.66 -> 2.81 ms), not 0.7; decode:1 9.46 -> 8.59 ms. Cost does not depend on prior length (all 128 blocks read; scratch page past the prefix), so zero-filled nrt_time_tp is representative. nkilib attention_tkg names some ops with fixed strings: a 10-layer program needs the names prefixed per call. Simulator: B=1/B=8 rows with priors 0..4095 rel L2 < 1e-2; 256-step rollout output rel err 3.6e-3 flat. Device correctness of the full step not yet gated (serve test pending)
+
+## T034 [kernel] decode DeltaNet: gdn_tkg over all heads at once (heads on the free axis; one S^T[k|q] matmul + one fused state update per head; gates, l2/RMS sums, outer products batched) instead of the per-head loop of ~16 dependent [1,V] ops -- **kept**
+- when: 2026-12-14T23:29:39+00:00, commit `fdeabbe`
+- 40-layer decode:8 device ms (nrt_time_tp median; decode:1 9.48->9.32; 4-layer ggga slice 3.66->3.38): 28.95 -> 26.51 (-8.4%)
+- predicted: 26.0 ms vs floor 9.4 ms (2.77x the floor); basis: profile 2026-12-14 (4-layer ggga, B=8): gdn_tkg busy 413 us for 3 layers, all in the per-head loop (32 heads x 16 dependent small ops, ~4.3 us per head); batched: ~120 instructions per layer, ~25-30 us left (2 x 2 MB state DMA + ~10 us compute) -> ~108 us/layer x 30 DeltaNet layers = -3.2 ms; decode:1 4 heads ~17 -> ~8 us/layer
+- lesson: Measured -2.44 ms (-81 us per DeltaNet layer) vs -3.2 ms predicted: gdn_tkg busy 413 -> 126 us per 3 layers; the rest is now the state update (32 fused ops, 11 us/layer), 32+8 matmuls, and the state's HBM round trips outside the kernel (slot gather -> private HBM -> gdn_tkg load; gdn_tkg store -> rec_out copy -> slot_store). Simulator: decode y 2.65e-3 / rec 6.8e-4 (B=8); rollout 256 steps B=1 and B=8 bounded (rec last 3.8e-3 / 3.7e-3, growth 1.12x / 1.13x); test_step g/ga, mixed layer and mixed step pass
+- evidence: `engines/qwen3_6_35b_a3b/kernels/gdn_tkg.py`, `engines/qwen3_6_35b_a3b/tests/test_validate_gdn.py`
+
+## T035 [serving] serving with stacked decode (T033 attention_tkg + T034 batched gdn_tkg): vllm bench serve 0.32 client, ISL 1024 OSL 512, c=1/4/8 -- **kept**
+- when: 2026-12-15T00:17:28+00:00, commit `242776b`
+- c=8 output tok/s (vllm bench serve): 243.3 -> 340.5 (+40.0%)
+- predicted: 19.8 ms vs floor 9.4 ms (2.11x the floor); basis: c=8 per-token time is the decode:8 NEFF (19.8 ms nrt_time_tp, was 28.8) plus mixed steps for joins; decode:8 floor 9.40 ms
+- lesson: same-session A/B, same client: base TPOT p50 9.5/29.8/31.0 ms -> stacked 8.4/20.6/22.0 at c=1/4/8; tok/s 92/124/243 -> 102/180/341; TTFT unchanged (~184/388/390 ms); 0 failed steps. Device: decode:1 9.39->8.27, decode:8 28.8->19.8, mixed:8 175->173 ms. Greedy coherence vs base: 5/8 identical over 64 tokens, 3 split after 112-273 chars; parallel vs sequential differs on 4/8 (base also differs on 3/8), so batch-dependent bf16 near-ties predate this change
+- evidence: `campaigns/qwen3.6-35b-a3b/bench/vllm_compare/usmith_c8.json`
