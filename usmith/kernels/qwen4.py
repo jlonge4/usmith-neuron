@@ -187,9 +187,9 @@ register("hc_inject", infer=_hc_inject_infer, ref=_hc_inject_ref, cost=_hc_injec
 
 # ------------------------------------------------------------------ PLE
 def _ple_pre_infer(a, hyper, rows, wk, wv, nk, nq):
-    (n, _), dt = hyper
+    (n, _), _dt = hyper
     S = a["streams"]
-    return [((n, 2 * S + 1), "fp32"), ((n, a["dr"]), dt)]
+    return [((n, 2 * S + 1), "fp32"), ((n, a["dr"]), "fp32")]
 
 
 def _ple_pre_ref(a, ins, outs):
@@ -215,7 +215,7 @@ def _ple_pre_cost(a, ins, outs):
         rl.Transfer("w_key", _p(ins[2][1]) * E * Nk, mandatory=True),
         rl.Transfer("w_value", _p(ins[3][1]) * E * Nv, mandatory=True),
         rl.Transfer("norm_key,norm_query", 2 * p * Nk, mandatory=True),
-        rl.Transfer("partial,v", 4 * n * (2 * a["streams"] + 1) + p * n * Nv, direction="store")], dt)
+        rl.Transfer("partial,v", 4 * n * (2 * a["streams"] + 1) + 4 * n * Nv, direction="store")], dt)
 
 
 register("ple_pre", infer=_ple_pre_infer, ref=_ple_pre_ref, cost=_ple_pre_cost,
@@ -248,8 +248,8 @@ def _dil_conv(x, w, hist, dil):
 
 
 def _ple_post_infer(a, part, v, nc, conv_w, state):
-    (n, dr), dt = v
-    return [((n, a["streams"] * dr), dt), (state[0], state[1])]
+    (n, dr), _ = v
+    return [((n, a["streams"] * dr), nc[1]), (state[0], state[1])]  # out in the weights' (activation) dtype
 
 
 def _ple_post_ref(a, ins, outs):
@@ -271,12 +271,13 @@ def _ple_post_dec_ref(a, ins, outs):
 
 
 def _ple_post_cost(a, ins, outs, name="ple_post"):
-    (n, dr), dt = ins[1]
+    (n, dr), _ = ins[1]
+    dt = ins[2][1]
     C, K = ins[3][0]
     ps = _p(ins[4][1])
     nstate = int(np.prod(ins[4][0]))
     return rl.OpCost(name, 2.0 * n * C * K, [
-        rl.Transfer("partial,v", 4 * n * ins[0][0][1] + _p(dt) * n * dr),
+        rl.Transfer("partial,v", 4 * n * ins[0][0][1] + 4 * n * dr),
         rl.Transfer("norm_conv,conv_w", _p(dt) * C * (K + 1), mandatory=True),
         rl.Transfer("conv state", ps * nstate), rl.Transfer("out", _p(dt) * n * C, direction="store"),
         rl.Transfer("conv state store", ps * nstate, direction="store")], dt, engine="ve")

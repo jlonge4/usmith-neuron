@@ -109,7 +109,8 @@ def _slot_state_dma(rec_state, slot_sb, S_all, bsz, hv, dk, dv, store):
 
 
 def gdn_decode_body(qkv, z, b, a, conv_w, dt_bias, a_log, norm_w, conv_state, rec_state,
-                    bsz: int, hk: int, hv: int, dk: int, dv: int, tag: str, state_slots=None):
+                    bsz: int, hk: int, hv: int, dk: int, dv: int, tag: str, state_slots=None,
+                    gate: str = "silu"):
     """The decode mixer as a traced body; ``tag`` prefixes its buffer names so a step program can
     call it once per layer. Called from a step kernel inside ``private_shared_hbm``, its outputs are
     private HBM.
@@ -117,7 +118,7 @@ def gdn_decode_body(qkv, z, b, a, conv_w, dt_bias, a_log, norm_w, conv_state, re
     With ``state_slots`` ([B] int32), ``rec_state`` is the whole slot tensor [S, Hv, Dk, Dv]: row b's
     state is read from slot state_slots[b] straight into SBUF and written back there in place, and
     the returned rec_state is None. Without it, ``rec_state`` is [B * Hv, Dk, Dv] and a new state is
-    returned."""
+    returned. ``gate``: the output-norm activation, "silu" or "sigmoid" (Qwen4)."""
     cc = 2 * hk * dk + hv * dv
     rep = hv // hk
 
@@ -138,12 +139,12 @@ def gdn_decode_body(qkv, z, b, a, conv_w, dt_bias, a_log, norm_w, conv_state, re
     if state_slots is not None:
         from engines.qwen3_6_35b_a3b.kernels.gdn_tkg import gdn_tkg_heads
         y = nl.ndarray((bsz, hv * dv), dtype=nl.bfloat16, buffer=nl.shared_hbm)  # hbm-lint: allowed (private: called inside private_shared_hbm)
-        gdn_tkg_heads(S_all, q, k, v, bf, af, a_log, dt_bias, zf, norm_w, y.reshape((bsz * hv, dv)))
+        gdn_tkg_heads(S_all, q, k, v, bf, af, a_log, dt_bias, zf, norm_w, y.reshape((bsz * hv, dv)), gate=gate)
         _slot_state_dma(rec_state, slot_sb, S_all, bsz, hv, dk, dv, store=True)
         return y, conv_new, None
 
     out, rec_new = _gdn_tkg(q, k, v, bf, af, a_log, dt_bias, zf, norm_w,
-                           rec_state.reshape((bsz * hv, dk, dv)))
+                           rec_state.reshape((bsz * hv, dk, dv)), gate)
 
     y = nl.ndarray((bsz, hv * dv), dtype=out.dtype, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
     ys = nl.ndarray((bsz * hv, dv), dtype=out.dtype, buffer=nl.sbuf, name=f"{tag}_ys")
@@ -261,7 +262,7 @@ def _gates(b_c, a_c, dt_bias, a_log, hv, chunk, g_out, beta_out, tile_max, chunk
             nisa.dma_copy(dst=g_out[0, h, s0:s0 + tile].reshape((tile, 1)), src=at)
 
 
-def _gated_norm(o, z, norm_w, hv, chunk, dv, y, eps, tile_max):
+def _gated_norm(o, z, norm_w, hv, chunk, dv, y, eps, tile_max, gate="silu"):
     for h in nl.affine_range(hv):
         for s0 in nl.affine_range(0, chunk, tile_max):
             tile = min(tile_max, chunk - s0)
@@ -273,7 +274,7 @@ def _gated_norm(o, z, norm_w, hv, chunk, dv, y, eps, tile_max):
             nisa.tensor_tensor(x, x, w, nl.multiply)
             zt = nl.ndarray((tile, dv), dtype=nl.float32, buffer=nl.sbuf)
             nisa.dma_copy(dst=zt, src=z[s0:s0 + tile, h * dv:(h + 1) * dv])
-            nisa.activation(zt, op=nl.silu, data=zt)
+            nisa.activation(zt, op=nl.sigmoid if gate == "sigmoid" else nl.silu, data=zt)
             nisa.tensor_tensor(x, x, zt, nl.multiply)
             nisa.dma_copy(dst=y[s0:s0 + tile, h * dv:(h + 1) * dv], src=x)
 
@@ -298,11 +299,13 @@ def gdn_mixed_mixer(qkv_c, z_c, b_c, a_c, qkv_d, z_d, b_d, a_d, conv_w, dt_bias,
 
 
 def gdn_chunk_body(qkv_c, z_c, b_c, a_c, conv_w, dt_bias, a_log, norm_w, conv_state_c, rec_state_c,
-                   mask_pack, chunk_len, chunk: int, hk: int, hv: int, dk: int, dv: int, tag: str):
+                   mask_pack, chunk_len, chunk: int, hk: int, hv: int, dk: int, dv: int, tag: str,
+                   gate: str = "silu"):
     """The chunk path as a traced body: conv prefill (continuing from the 3-token state) -> L2-norm q/k
     -> gates (zeroed past ``chunk_len``, T010) -> gdn_cte -> gated norm. Returns (y [chunk, Hv*Dv],
     conv_state [cc, 3], rec_state [1, Hv, Dk, Dv]). ``tag`` prefixes its buffer names; called from a step
-    kernel inside ``private_shared_hbm`` its outputs are private HBM."""
+    kernel inside ``private_shared_hbm`` its outputs are private HBM. ``gate``: the output-norm activation,
+    "silu" or "sigmoid" (Qwen4)."""
     cc = 2 * hk * dk + hv * dv
     # raw conv input: the chunk continues from the 3-token state
     ext = nl.ndarray((1, cc, 3 + chunk), dtype=qkv_c.dtype, buffer=nl.hbm, name=f"{tag}_ext")
@@ -334,7 +337,7 @@ def gdn_chunk_body(qkv_c, z_c, b_c, a_c, conv_w, dt_bias, a_log, norm_w, conv_st
                               recurrent_state=rec_state_c.reshape((1, hv, dk, dv)))
 
     y_c = nl.ndarray((chunk, hv * dv), dtype=qkv_c.dtype, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
-    _gated_norm(o_c, z_c, norm_w, hv, chunk, dv, y_c, 1e-6, 128)
+    _gated_norm(o_c, z_c, norm_w, hv, chunk, dv, y_c, 1e-6, 128, gate)
     conv_c_new = nl.ndarray((cc, 3), dtype=qkv_c.dtype, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
     # conv state = raw inputs of the last 3 real tokens: rows [len, len + 3) of the token-major
     # [old state (3 rows) | chunk] staging buffer (covers len < 3, where old state rows remain)
