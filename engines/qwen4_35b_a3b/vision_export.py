@@ -11,7 +11,7 @@ only that key is replaced):
     "vision": {"patches", "image_tokens", "tp", "neff", "inputs": [{name, shape, dtype}],
                "output": {name, shape, dtype}, "resident": [{name, kind, shape, dtype, bytes, files}]}
 
-``neff`` compiles ``vision_encode`` with ``nki.multi_rank_execute`` on zero inputs (Neuron host; lease the
+``neff`` compiles ``vision_encode`` (``--ar bf16``: partials and all-reduces in bf16; default fp32) with ``nki.multi_rank_execute`` on zero inputs (Neuron host; lease the
 8 cores first) and copies it to ``<export_dir>/neff/vision_<patches>[_L<N>].neff``.
 """
 from __future__ import annotations
@@ -124,7 +124,7 @@ def export_vision(full: dict, cfg: VisionConfig, out_dir, *, tp: int = TP, patch
     return sec
 
 
-def build_neff(export_dir, blocks: int | None = None) -> Path:
+def build_neff(export_dir, blocks: int | None = None, ar: str = "fp32") -> Path:
     import ml_dtypes
     import nki
 
@@ -134,10 +134,10 @@ def build_neff(export_dir, blocks: int | None = None) -> Path:
     n = sec["patches"]
     depth = sum(1 for r in sec["resident"] if r["name"].endswith("_qkv_w"))
     depth = blocks or depth
-    tag = f"_L{blocks}" if blocks else ""
+    tag = (f"_L{blocks}" if blocks else "") + ("" if ar == "fp32" else f"_ar{ar}")
     gen = ex / "gen"
     gen.mkdir(exist_ok=True)
-    k = load(encoder_source(depth, n, sec["output"]["shape"][1]), gen / f"q4_vision{n}{tag}.py")
+    k = load(encoder_source(depth, n, sec["output"]["shape"][1], fp32_ar=ar == "fp32"), gen / f"q4_vision{n}{tag}.py")
     DT = {"bf16": ml_dtypes.bfloat16, "fp32": np.float32, "int32": np.int32}
     shapes = {i["name"]: i for i in sec["inputs"]} | {r["name"]: r for r in sec["resident"]}
     args = tuple(np.zeros(shapes[nm]["shape"], DT[shapes[nm]["dtype"]]) for nm in (*INPUTS, *weight_names(depth)))
@@ -169,6 +169,8 @@ def main(argv=None):
     b = sub.add_parser("neff")
     b.add_argument("export_dir")
     b.add_argument("--blocks", type=int)
+    b.add_argument("--ar", choices=("fp32", "bf16"), default="fp32",
+                   help="dtype of the row-parallel partials and their all-reduces (default fp32)")
     a = ap.parse_args(argv)
     if a.cmd == "export":
         from engines.qwen4_35b_a3b.hf_map import vision_full_weights
@@ -178,7 +180,7 @@ def main(argv=None):
         print("vision export:", len(sec["resident"]), "tensors per rank,",
               sum(r["bytes"] for r in sec["resident"]) / 1e6, "MB per rank")
     else:
-        build_neff(a.export_dir, a.blocks)
+        build_neff(a.export_dir, a.blocks, a.ar)
 
 
 if __name__ == "__main__":

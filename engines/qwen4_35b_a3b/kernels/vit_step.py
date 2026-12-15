@@ -32,45 +32,55 @@ def weight_names(depth: int) -> list[str]:
     return ["patch_w", "patch_b", "pos_table", *(f"v{i}_{k}" for i in range(depth) for k in BLOCK), *MERGER]
 
 
-def ar_residual(part, x, n, D, group, name):
-    """x + sum over ranks of part ([n, D] HBM each) -> new private HBM [n, D] bf16. ``x`` None: no residual.
-    ``group`` None (simulation): the rank's own partial."""
+def ar_residual(part, x, n, D, group, name, pdt=None):
+    """x + sum over ranks of part ([n, D] HBM each; part in ``pdt``, x bf16) -> new private HBM [n, D] bf16.
+    ``x`` None: no residual. ``group`` None (simulation): the rank's own partial.
+
+    The add is elementwise, so when n * D is a multiple of 128 the whole [n, D] goes as one [128, n*D/128]
+    message (one all-reduce: 1.8 MB bf16 measured 50 us on TP8 LNC1 vs 7 x 18.5 us for 128-row tiles)."""
     import nki.collectives as ncc
     import nki.isa as nisa
     import nki.language as nl
+    pdt = pdt or nl.bfloat16
     out = nl.ndarray((n, D), dtype=nl.bfloat16, buffer=nl.hbm, name=f"{name}_x")
-    for q, r0 in enumerate(range(0, n, 128)):
-        tl = min(128, n - r0)
-        a = nl.ndarray((tl, D), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{name}_a{q}")
-        nisa.dma_copy(dst=a, src=part[r0:r0 + tl, 0:D])
+    if (n * D) % 128 == 0:
+        views = [(part.reshape((128, n * D // 128)), None if x is None else x.reshape((128, n * D // 128)),
+                  out.reshape((128, n * D // 128)), 128, n * D // 128, 0)]
+    else:
+        views = [(part, x, out, min(128, n - r0), D, r0) for r0 in range(0, n, 128)]
+    for q, (pv, xv, ov, tl, w, r0) in enumerate(views):
+        a = nl.ndarray((tl, w), dtype=pdt, buffer=nl.sbuf, name=f"{name}_a{q}")
+        nisa.dma_copy(dst=a, src=pv[r0:r0 + tl, 0:w])
         if group is not None:
-            s = nl.ndarray((tl, D), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{name}_s{q}")
+            s = nl.ndarray((tl, w), dtype=pdt, buffer=nl.sbuf, name=f"{name}_s{q}")
             ncc.all_reduce(srcs=[a], dsts=[s], replica_group=group, op=nl.add)
         else:
             s = a
-        if x is not None:
-            h = nl.ndarray((tl, D), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{name}_h{q}")
-            nisa.dma_copy(dst=h, src=x[r0:r0 + tl, 0:D])
+        h = nl.ndarray((tl, w), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{name}_h{q}")
+        if xv is not None:
+            nisa.dma_copy(dst=h, src=xv[r0:r0 + tl, 0:w])
             nisa.tensor_tensor(h, h, s, nl.add)
-            s = h
-        nisa.dma_copy(dst=out[r0:r0 + tl, 0:D], src=s)
+        else:
+            nisa.tensor_copy(dst=h, src=s)
+        nisa.dma_copy(dst=ov[r0:r0 + tl, 0:w], src=h)
     return out
 
 
-def block(i, x, cos, sin, w, group, n, D, heads, d):
-    """Block i on one rank: [n, D] residual in, [n, D] residual out (private HBM)."""
+def block(i, x, cos, sin, w, group, n, D, heads, d, pdt=None):
+    """Block i on one rank: [n, D] residual in, [n, D] residual out (private HBM). ``pdt``: partial dtype."""
     from engines.qwen4_35b_a3b.kernels.vit import attn_partial, mlp_partial
     g = lambda k: w[f"v{i}_{k}"]
     a = attn_partial(x.reshape((1, n, D)), g("qkv_w"), g("qkv_b"), g("norm1_w"), g("norm1_b"), cos, sin, None, None,
-                     g("proj_w"), g("proj_b"), heads, d, packed=False, name=f"v{i}_at")
-    x = ar_residual(a.reshape((n, D)), x, n, D, group, f"v{i}_ar1")
+                     g("proj_w"), g("proj_b"), heads, d, packed=False, name=f"v{i}_at", out_dtype=pdt)
+    x = ar_residual(a.reshape((n, D)), x, n, D, group, f"v{i}_ar1", pdt)
     m = mlp_partial(x.reshape((1, n, D)), g("norm2_w"), g("norm2_b"), g("fc1_w"), g("fc1_b"), g("fc2_w"), g("fc2_b"),
-                    name=f"v{i}_mlp")
-    return ar_residual(m.reshape((n, D)), x, n, D, group, f"v{i}_ar2")
+                    name=f"v{i}_mlp", out_dtype=pdt)
+    return ar_residual(m.reshape((n, D)), x, n, D, group, f"v{i}_ar2", pdt)
 
 
-def encode(pixels, pos_idx, pos_w, cos, sin, w, group, depth, n, out):
-    """The whole encoder on one rank; writes image_embeds into ``out`` [n / 4, O]."""
+def encode(pixels, pos_idx, pos_w, cos, sin, w, group, depth, n, out, fp32_ar: bool = True):
+    """The whole encoder on one rank; writes image_embeds into ``out`` [n / 4, O]. ``fp32_ar``: the
+    row-parallel partials and their all-reduces in fp32 (else bf16)."""
     import nki.isa as nisa
     import nki.language as nl
 
@@ -78,14 +88,15 @@ def encode(pixels, pos_idx, pos_w, cos, sin, w, group, depth, n, out):
     D = w["patch_w"].shape[1]
     d = cos.shape[1]
     heads = w["v0_proj_w"].shape[0] // d
+    pdt = nl.float32 if fp32_ar else nl.bfloat16
     x = embed(pixels, w["patch_w"], w["patch_b"], w["pos_table"], pos_idx, pos_w, name="emb")
     cos3, sin3 = cos.reshape((1, n, d)), sin.reshape((1, n, d))
     for i in range(depth):
-        x = block(i, x, cos3, sin3, w, group, n, D, heads, d)
+        x = block(i, x, cos3, sin3, w, group, n, D, heads, d, pdt)
     rows, O = out.shape
     m = merger_partial(x, w["merger_norm_w"], w["merger_norm_b"], w["merger_fc1_w"], w["merger_fc1_b"],
-                       w["merger_fc2_w"], w["merger_fc2_b"], name="mg")
-    y = ar_residual(m.reshape((rows, O)), None, rows, O, group, "mg_ar")
+                       w["merger_fc2_w"], w["merger_fc2_b"], name="mg", out_dtype=pdt)
+    y = ar_residual(m.reshape((rows, O)), None, rows, O, group, "mg_ar", pdt)
     for q, r0 in enumerate(range(0, rows, 128)):
         tl = min(128, rows - r0)
         t = nl.ndarray((tl, O), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"ret_{q}")
@@ -94,7 +105,8 @@ def encode(pixels, pos_idx, pos_w, cos, sin, w, group, depth, n, out):
     return out
 
 
-def encoder_source(depth: int, n: int, out_hidden: int = 2048, merge: int = 2, sim: bool = False) -> str:
+def encoder_source(depth: int, n: int, out_hidden: int = 2048, merge: int = 2, sim: bool = False,
+                   fp32_ar: bool = True) -> str:
     names = weight_names(depth)
     sig = ", ".join((*INPUTS, *names))
     wd = ", ".join(f"{k!r}: {k}" for k in names)
@@ -112,7 +124,7 @@ def encoder_source(depth: int, n: int, out_hidden: int = 2048, merge: int = 2, s
         f"    w = {{{wd}}}",
         (f"    out = nl.ndarray(({n // merge ** 2}, {out_hidden}), dtype=nl.bfloat16, buffer=nl.shared_hbm, "
          "name='image_embeds')  # hbm-lint: allowed (NEFF entry argument)"),
-        f"    return encode(pixels, pos_idx, pos_w, cos, sin, w, group, {depth}, {n}, out)",
+        f"    return encode(pixels, pos_idx, pos_w, cos, sin, w, group, {depth}, {n}, out, fp32_ar={fp32_ar})",
         "",
     ])
 

@@ -53,7 +53,8 @@ def _rank0_only(cfg, W):
     return W
 
 
-def test_vision_encode_entry_two_blocks(tmp_path):
+@pytest.mark.parametrize("fp32_ar", [True, False])
+def test_vision_encode_entry_two_blocks(tmp_path, fp32_ar):
     vc = dict(json.loads((ROOT / "campaigns/qwen4-35b-a3b-vision/vision_config.json").read_text())["vision_config"],
               depth=2)
     cfg = VisionConfig.from_hf({"vision_config": vc})
@@ -88,7 +89,7 @@ def test_vision_encode_entry_two_blocks(tmp_path):
     assert set(kw) == set(weight_names(cfg.depth))
     args += [kw[k] for k in weight_names(cfg.depth)]
     assert [s["name"] for s in specs] == list(INPUTS)
-    k = load(encoder_source(cfg.depth, n, cfg.out_hidden, sim=True), tmp_path / "q4_vision_sim.py")
+    k = load(encoder_source(cfg.depth, n, cfg.out_hidden, sim=True, fp32_ar=fp32_ar), tmp_path / "q4_vision_sim.py")
     got = np.asarray(nki.simulate(k)(*args)).astype(np.float32)
     assert got.shape == tuple(out_spec["shape"]) == want.shape
     assert not np.isnan(got).any()

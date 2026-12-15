@@ -19,7 +19,8 @@ runs on nkilib kernels; the step all-reduces each returned partial and adds the 
 
 Row-parallel bias (proj, fc2, merger fc2) is the real bias on rank 0 and zeros elsewhere, so the
 all-reduce adds it once. Packed lengths with bounds are padded to a multiple of 128 (``pad_len``); pad
-rows get bounds [0, 0) and are dropped. Neuron host only: imports nki.
+rows get bounds [0, 0) and are dropped. Row-parallel partials can come out in fp32 (``out_dtype``) so the
+all-reduce sums unrounded partials. Neuron host only: imports nki.
 """
 from __future__ import annotations
 
@@ -106,7 +107,8 @@ def gelu_rows(x, out, n, F, name):
         nisa.dma_copy(dst=out[r0:r0 + tt, 0:F], src=ot)
 
 
-def attn_partial(x, w_qkv, b_qkv, g1, b1, cos, sin, bmin, bmax, w_o, b_o, heads, d, packed: bool, name="attn"):
+def attn_partial(x, w_qkv, b_qkv, g1, b1, cos, sin, bmin, bmax, w_o, b_o, heads, d, packed: bool, name="attn",
+                 out_dtype=None):
     """One rank's attention-branch partial [1, S, H] (before the all-reduce and residual).
 
     x [1, S, H] bf16; w_qkv [H, 3*h*d] (q columns pre-scaled); b_qkv [1, 3*h*d]; g1, b1 [1, H];
@@ -129,19 +131,20 @@ def attn_partial(x, w_qkv, b_qkv, g1, b1, cos, sin, bmin, bmax, w_o, b_o, heads,
         o = attention_cte(q, k, v, scale=1.0, causal_mask=False, tp_q=True, tp_k=True,
                           bound_min=bmin if packed else None, bound_max=bmax if packed else None)
     with lib(f"{name}_o"):
-        return output_projection_cte(o.reshape((1, heads, S, d)), w_o, b_o,
+        return output_projection_cte(o.reshape((1, heads, S, d)), w_o, b_o, output_dtype=out_dtype,
                                      attention_layout=OProjAttentionLayout.BNSd)
 
 
-def mlp_partial(x, g2, b2, w1, b1, w2, b2_fc, name="mlp"):
+def mlp_partial(x, g2, b2, w1, b1, w2, b2_fc, name="mlp", out_dtype=None):
     """One rank's MLP-branch partial [1, S, H]: LN2 + fc1 + bias + tanh GELU + fc2 + bias (rank-0 bias)."""
     with lib(name):
         return mlp(x, w1, w1, w2, normalization_weights_tensor=g2, normalization_bias_tensor=b2, up_proj_bias_tensor=b1,
                    down_proj_bias_tensor=b2_fc, activation_fn=ActFnType.GELU_Tanh_Approx,
-                   normalization_type=NormType.LAYER_NORM, skip_gate_proj=True, force_cte_mode=True, eps=EPS)[0]
+                   normalization_type=NormType.LAYER_NORM, skip_gate_proj=True, force_cte_mode=True, eps=EPS,
+                   output_dtype=out_dtype)[0]
 
 
-def merger_partial(x, g, b, w1, b1, w2, b2, merge: int = 2, name="merger"):
+def merger_partial(x, g, b, w1, b1, w2, b2, merge: int = 2, name="merger", out_dtype=None):
     """One rank's merger partial [1, n/m^2, out]: LN(1152) per patch, 2x2 view, fc1 + bias, erf GELU, fc2 + bias.
 
     x [n, H] bf16 (the residual after the last block); g, b [1, H]; w1 [m^2*H, F]; b1 [1, F]; w2 [F, out];
@@ -160,7 +163,7 @@ def merger_partial(x, g, b, w1, b1, w2, b2, merge: int = 2, name="merger"):
     gelu_rows(u.reshape((rows, F)), a, rows, F, f"{name}_gelu")
     d2 = _head_split(F)
     with lib(f"{name}_fc2"):
-        return output_projection_cte(a.reshape((1, rows, F // d2, d2)), w2, b2,
+        return output_projection_cte(a.reshape((1, rows, F // d2, d2)), w2, b2, output_dtype=out_dtype,
                                      attention_layout=OProjAttentionLayout.BSNd)
 
 
