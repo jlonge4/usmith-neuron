@@ -57,12 +57,12 @@ The reruns were stopped when the CPU box was retired. Next, on the device host (
   collective in a NEFF adds about 0.44 ms, each further one about 22 us (n=1) or 78 us (all_reduce n=32).
 - decode_1_L0 compare, 256 steps: rel L2 median 0.0079, max 0.099, argmax 240/256, no drift (gap now logged).
 
-Gap ranking (STOP rule after T009-T011; rerank on the decode_1_L0_1 profile):
-1. Per-layer kernel compute and DMA: about 1.3 ms per layer at B1 against about 0.1 ms entitled.
-   Collectives explain only about 2.4 ms per step at B1 (6.7 ms at B32). Next: profile decode_1_L0_1.
-2. Per-row experts work, about 92 us per row per layer (T011: h-major down, s2 after the matmul).
-3. Fixed per step: about 0.65 ms (launch + first collective); segments (T010) would add about 6 ms.
-4. Head gathers 8 -> 1 (T009): about 0.15 ms.
+Gaps, decode_1_L0_1 profile (`profile/`, `profile_map.py`): device 2.93 ms vs 230.9 us entitled (12.7x).
+1. hc_pre / hc_post on one vector lane: 1162 us busy, about 0.5 ms per layer (T012: D on partitions).
+2. hc_mix: 1312 us busy (Sinkhorn on one lane, 320 matmuls of 24 columns, a 17 us activation per call).
+3. Argmax over the gathered 129280 logits on one lane: 307 us per step.
+4. Attention linears: about 255 us busy per layer against a 45 us region floor; fp8 quant 135 us.
+5. Collectives about 0.3 ms per 2 layers; experts 0.2 ms.
 ## Serving path (Rust, usmith-serve over libnrt)
 
 - `executor/slot_rows.rs` builds the state-slot step inputs: a state slot per row, `nvalid`, engram

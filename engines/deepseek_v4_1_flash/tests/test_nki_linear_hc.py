@@ -36,7 +36,7 @@ def test_linear(name, n):
     assert rel < 5e-3, rel
 
 
-@pytest.mark.parametrize("n", [1, 32, 200])
+@pytest.mark.parametrize("n", [1, 3, 8, 32, 200])  # 1-8: D on partitions; 32, 200: rows on partitions
 def test_hc_pre_post(n):
     rng = np.random.default_rng(n)
     x = (rng.standard_normal((n, HC, D)) * 2).astype(BF)
