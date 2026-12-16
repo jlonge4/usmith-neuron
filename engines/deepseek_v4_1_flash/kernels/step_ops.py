@@ -310,13 +310,17 @@ def op_router(x, gate, bias, idx, wt, tag, top_k=6, route_scale=1.5):
         _copy(wt, w, f"{tag}_w")
 
 
-def op_experts(x, idx, wt, w13, w2, out, tag, e_first=0, limit=10.0, top_k=6, ep_groups=1, scale_per_value=0.0):
+def op_experts(*args, tag, e_first=0, limit=10.0, top_k=6, ep_groups=1, scale_per_value=0.0):
+    """reads x, idx, wt, w13, w2 [, s13, s2 (per-output-channel scales)], then out."""
     assert e_first == 0 and ep_groups == 1 and not scale_per_value, "experts TP layout only (T001)"
+    x, idx, wt, w13, w2 = args[:5]
+    s13, s2 = (args[5], args[6]) if len(args) == 8 else (None, None)
+    out = args[-1]
     with scope(tag):
         if x.shape[0] > 32 and x.shape[0] % 128 == 0:  # a prefill chunk: 128-token blocks per expert
-            y = experts_prefill.ds_experts_prefill(x, idx, wt, w13, w2, limit=limit)
+            y = experts_prefill.ds_experts_prefill(x, idx, wt, w13, w2, limit=limit, s13=s13, s2=s2)
         else:
-            y = experts.ds_experts_decode(x, idx, wt, w13, w2, limit=limit)
+            y = experts.ds_experts_decode(x, idx, wt, w13, w2, limit=limit, s13=s13, s2=s2)
         _copy(out, y, tag)
 
 

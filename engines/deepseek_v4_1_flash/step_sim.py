@@ -100,13 +100,17 @@ def rank_data(progs, seed: int, inputs: dict, state_scale: float = 0.5):
 QUANTIZERS = ("ds_kv_new", "ds_o_post", "ds_compress", "ds_router", "ds_index_select")
 
 
-def lockstep(progs, data, forced=None):
+def lockstep(progs, data, forced=None, inplace=False):
     """The programs of all ranks, node by node, on fp32 copies; returns per-rank env.
 
     forced = (kernel names, kernel envs from ``exposed_envs``): the outputs of those nodes are taken from
     the kernel (teacher forcing), so a quantizer step flip or a near-tie routing / top-k pick in the
-    kernel does not propagate; everything else is the reference on the reference's own values."""
-    envs = [{k: (np.asarray(v, F32) if v.dtype != np.int32 else v).copy() for k, v in d.items()} for d in data]
+    kernel does not propagate; everything else is the reference on the reference's own values.
+    inplace: run on ``data`` itself (no fp32 copies), for multi-step rollouts with large weights."""
+    if inplace:  # data are fp32 / int32 envs already; run on them (states carry over between calls)
+        envs = data
+    else:
+        envs = [{k: (np.asarray(v, F32) if v.dtype != np.int32 else v).copy() for k, v in d.items()} for d in data]
     fk, kenv = forced if forced else ((), None)
     for j, n0 in enumerate(progs[0].nodes):
         nodes = [p.nodes[j] for p in progs]

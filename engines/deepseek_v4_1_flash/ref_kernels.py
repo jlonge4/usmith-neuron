@@ -467,7 +467,10 @@ _reg("ds_router", infer=lambda a, x, w, b: [((x[0][0], a["top_k"]), "int32"), ((
 
 
 def _experts_ref(a, ins, outs):
-    x, idx, wt, w13, w2 = ins
+    """ins: x, idx, wt, w13, w2 and, with per-output-channel scales, s13 [E, 2I] and s2 [E, H] (fp32):
+    gate|up = (x @ w13[e]) * s13[e], y += (h @ w2[e]) * s2[e]."""
+    x, idx, wt, w13, w2 = ins[:5]
+    s13, s2 = (ins[5], ins[6]) if len(ins) > 5 else (None, None)
     e0, E_loc, lim = a["e_first"], w13.shape[0], a["limit"]
     I = w2.shape[1]
     x = np.asarray(x, F32)
@@ -478,8 +481,11 @@ def _experts_ref(a, ins, outs):
             if not 0 <= e < E_loc:
                 continue
             gu = x[r] @ np.asarray(w13[e], F32)
+            if s13 is not None:
+                gu = gu * np.asarray(s13[e], F32)
             h = M.swiglu_clamped(gu[:I], gu[I:], lim) * wt[r, j]
-            y[r] += h @ np.asarray(w2[e], F32)
+            d = h @ np.asarray(w2[e], F32)
+            y[r] += d * np.asarray(s2[e], F32) if s2 is not None else d
     return [y]
 
 
@@ -499,7 +505,7 @@ def _experts_cost(a, ins, outs):
         note=f"{used} experts read, {picks} picks")
 
 
-_reg("ds_experts", infer=lambda a, x, i, w, w13, w2: [(x[0], x[1])], ref=_experts_ref, cost=_experts_cost,
+_reg("ds_experts", infer=lambda a, x, i, w, w13, w2, *scales: [(x[0], x[1])], ref=_experts_ref, cost=_experts_cost,
      doc="this rank's routed experts (its EP group, its TP column slice) for the rows routed to them")
 
 _reg("ds_swiglu",

@@ -30,8 +30,11 @@ def _hw_queue(n: int):
     return {"dge_mode": nisa.dge_mode.hwdge, "engine": nisa.engine.sync if n % 2 == 0 else nisa.engine.scalar}
 
 
-def ds_experts_decode_sb(xn, idx, wt, w13, w2, limit: float = 10.0, tag: str = "dx"):
+def ds_experts_decode_sb(xn, idx, wt, w13, w2, limit: float = 10.0, tag: str = "dx", s13=None, s2=None):
     """xn [B, H] bf16 HBM, idx [B, K] int32 HBM, wt [B, K] fp32 HBM, w13 [E, H, 2I], w2 [E, I, H].
+    s13 [E, 2I] / s2 [E, H] fp32 (optional): per-output-channel weight scales. The gate-up scale is
+    applied to the matmul result; the down weights are dequantized to bf16 in SBUF (two experts per
+    tile share one PSUM accumulation, so their scales cannot be applied after it).
     Returns the partial [B, H] fp32 as an SBUF tile."""
     B, H = xn.shape
     K = idx.shape[1]
@@ -59,22 +62,41 @@ def ds_experts_decode_sb(xn, idx, wt, w13, w2, limit: float = 10.0, tag: str = "
         wds = []
         for pr in range(K // 2):
             wd = nl.ndarray((2 * I, H), dtype=w2.dtype, buffer=nl.sbuf, name=nm(f"{t}_wd{pr}"))
-            for s2 in range(2):
-                e_sb = ids[0:1, b * K + 2 * pr + s2:b * K + 2 * pr + s2 + 1]
-                nisa.dma_copy(dst=wd[s2 * I:(s2 + 1) * I, 0:H],  # dma-lint: allowed
+            for h_ in range(2):
+                e_sb = ids[0:1, b * K + 2 * pr + h_:b * K + 2 * pr + h_ + 1]
+                nisa.dma_copy(dst=wd[h_ * I:(h_ + 1) * I, 0:H],  # dma-lint: allowed
                               src=w2.ap(pattern=[[H, I], [1, H]], offset=0, scalar_offset=e_sb),
-                              **_hw_queue(s2 + 1))
+                              **_hw_queue(h_ + 1))
+            if s2 is not None:  # dequantize: row block h_ times s2[e_h] (broadcast over the I rows)
+                sc = nl.ndarray((2 * I, H), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{t}_s2{pr}"))
+                for h_ in range(2):
+                    e_sb = ids[0:1, b * K + 2 * pr + h_:b * K + 2 * pr + h_ + 1]
+                    nisa.dma_copy(dst=sc[h_ * I:(h_ + 1) * I, 0:H],  # dma-lint: allowed
+                                  src=s2.ap(pattern=[[0, I], [1, H]], offset=0, scalar_offset=e_sb))
+                wdq = nl.ndarray((2 * I, H), dtype=nl.bfloat16, buffer=nl.sbuf, name=nm(f"{t}_wdq{pr}"))
+                nisa.tensor_tensor(wdq, wd, sc, nl.multiply)
+                wd = wdq
             wds.append(wd)
+        if s13 is not None:
+            sg = nl.ndarray((1, K * G), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{t}_s13"))
+            for q in range(K):
+                e_sb = ids[0:1, b * K + q:b * K + q + 1]
+                nisa.dma_copy(dst=sg[0:1, q * G:(q + 1) * G],  # dma-lint: allowed
+                              src=s13.ap(pattern=[[G, 1], [1, G]], offset=0, scalar_offset=e_sb))
         gu = nl.ndarray((1, K * G), dtype=nl.float32, buffer=nl.psum)
         for j in range(J):
             nisa.nc_matmul(dst=gu, stationary=xT[0:P, b * J + j:b * J + j + 1],
                            moving=wgu.ap(pattern=[[K * J * G, P], [J * G, K], [1, G]], offset=j * G),
                            accumulate=j > 0)
+        if s13 is not None:
+            gsc = nl.ndarray((1, K * G), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{t}_gsc"))
+            nisa.tensor_tensor(gsc, gu, sg, nl.multiply)
+            gu = gsc
         acts = []
         for pr in range(K // 2):
             act = nl.ndarray((1, 2 * I), dtype=nl.bfloat16, buffer=nl.sbuf, name=nm(f"{t}_act{pr}"))
-            for s2 in range(2):
-                q = 2 * pr + s2
+            for hh in range(2):
+                q = 2 * pr + hh
                 c0 = q * G
                 gs = nl.ndarray((1, I), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{t}_gs{q}"))
                 nisa.tensor_scalar(gs, gu[0:1, c0:c0 + I], op0=nl.minimum, operand0=limit)
@@ -83,7 +105,7 @@ def ds_experts_decode_sb(xn, idx, wt, w13, w2, limit: float = 10.0, tag: str = "
                 up = nl.ndarray((1, I), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{t}_up{q}"))
                 nisa.tensor_scalar(up, gu[0:1, c0 + I:c0 + G], op0=nl.minimum, operand0=limit,
                                    op1=nl.maximum, operand1=-limit)
-                nisa.tensor_tensor(act[0:1, s2 * I:(s2 + 1) * I], gs, up, nl.multiply)
+                nisa.tensor_tensor(act[0:1, hh * I:(hh + 1) * I], gs, up, nl.multiply)
             tp = nl.ndarray((2 * I, 1), dtype=nl.bfloat16, buffer=nl.psum)
             nisa.nc_transpose(dst=tp, data=act)
             aT = nl.ndarray((2 * I, 1), dtype=nl.bfloat16, buffer=nl.sbuf, name=nm(f"{t}_aT{pr}"))
@@ -103,10 +125,10 @@ def ds_experts_decode_sb(xn, idx, wt, w13, w2, limit: float = 10.0, tag: str = "
 
 
 @nki.jit
-def ds_experts_decode(xn, idx, wt, w13, w2, limit: float = 10.0):
+def ds_experts_decode(xn, idx, wt, w13, w2, limit: float = 10.0, s13=None, s2=None):
     """HBM entry: this rank's routed-expert partial [B, H] fp32 (see ds_experts_decode_sb)."""
     B, H = xn.shape
-    y = ds_experts_decode_sb(xn, idx, wt, w13, w2, limit)
+    y = ds_experts_decode_sb(xn, idx, wt, w13, w2, limit, s13=s13, s2=s2)
     o = nl.ndarray((B, H), dtype=nl.float32, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
     nisa.dma_copy(dst=o, src=y)
     return o

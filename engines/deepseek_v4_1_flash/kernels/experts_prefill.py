@@ -176,7 +176,7 @@ def routing_metadata(idx, aff_k, T: int, K: int, E: int, tag: str = "md"):
     return slot_T, tok_T, aff_T, b2e
 
 
-def _expert_tile(xT, wgu, wd, scale, I: int, H: int, limit: float, tag):
+def _expert_tile(xT, wgu, wd, scale, I: int, H: int, limit: float, tag, sg=None, sd=None):
     """One expert on P tokens: (scale * silu(min(g, limit)) * clip(u, +-limit)) @ d, as [P, H] fp32 SBUF.
     xT [P, J * P] (column j * P + r: x[tok_r, h = j * P + p]); wgu [P, J * 2I] (h = j * P + p); wd [I, H]."""
     J = H // P
@@ -184,6 +184,10 @@ def _expert_tile(xT, wgu, wd, scale, I: int, H: int, limit: float, tag):
     for j in range(J):
         nisa.nc_matmul(dst=gu, stationary=xT[0:P, j * P:(j + 1) * P], moving=wgu[0:P, j * 2 * I:(j + 1) * 2 * I],
                        accumulate=j > 0)
+    if sg is not None:  # per-output-channel scales [P, 2I] (rows broadcast)
+        gsc = nl.ndarray((P, 2 * I), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_gsc"))
+        nisa.tensor_tensor(gsc, gu, sg, nl.multiply)
+        gu = gsc
     gs = nl.ndarray((P, I), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_gs"))
     nisa.tensor_scalar(gs, gu[0:P, 0:I], op0=nl.minimum, operand0=limit)
     nisa.activation(gs, op=nl.silu, data=gs)
@@ -201,14 +205,18 @@ def _expert_tile(xT, wgu, wd, scale, I: int, H: int, limit: float, tag):
     for h0 in range(0, H, 512):
         ps = nl.ndarray((P, 512), dtype=nl.float32, buffer=nl.psum)
         nisa.nc_matmul(dst=ps, stationary=actT, moving=wd[0:I, h0:h0 + 512])
-        nisa.tensor_copy(dst=out[0:P, h0:h0 + 512], src=ps)
+        if sd is None:
+            nisa.tensor_copy(dst=out[0:P, h0:h0 + 512], src=ps)
+        else:
+            nisa.tensor_tensor(out[0:P, h0:h0 + 512], ps, sd[0:P, h0:h0 + 512], nl.multiply)
     return out
 
 
 @nki.jit
-def ds_experts_prefill(x, idx, wt, w13, w2, limit: float = 10.0):
+def ds_experts_prefill(x, idx, wt, w13, w2, limit: float = 10.0, s13=None, s2=None):
     """x [T, H] bf16 (post-norm), idx [T, K] int32, wt [T, K] fp32 (routing weights), w13 [E, H, 2I]
-    ([gate I | up I] per row), w2 [E, I, H] -> this rank's routed partial [T, H] fp32. T % 128 == 0."""
+    ([gate I | up I] per row), w2 [E, I, H] -> this rank's routed partial [T, H] fp32. T % 128 == 0.
+    s13 [E, 2I] / s2 [E, H] fp32 (optional): per-output-channel scales, applied to each matmul result."""
     T, H = x.shape
     K = idx.shape[1]
     E, _, I2 = w13.shape
@@ -239,7 +247,15 @@ def ds_experts_prefill(x, idx, wt, w13, w2, limit: float = 10.0):
             tp = nl.ndarray((P, P), dtype=x.dtype, buffer=nl.psum)
             nisa.nc_transpose(dst=tp, data=xg[0:P, j * P:(j + 1) * P])
             nisa.tensor_copy(dst=xT[0:P, j * P:(j + 1) * P], src=tp)
-        o = _expert_tile(xT, wgu, wd, aff_T[0:P, n:n + 1], I, H, limit, t)
+        sg = sd = None
+        if s13 is not None:  # this block's expert's scales, broadcast over the 128 token partitions
+            sg = nl.ndarray((P, I2), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{t}_sg"))
+            nisa.dma_copy(dst=sg, src=s13.ap(pattern=[[0, P], [1, I2]], offset=0, scalar_offset=e_sb),  # dma-lint: allowed
+                          oob_mode=skip)
+            sd = nl.ndarray((P, H), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{t}_sd"))
+            nisa.dma_copy(dst=sd, src=s2.ap(pattern=[[0, P], [1, H]], offset=0, scalar_offset=e_sb),  # dma-lint: allowed
+                          oob_mode=skip)
+        o = _expert_tile(xT, wgu, wd, aff_T[0:P, n:n + 1], I, H, limit, t, sg=sg, sd=sd)
         nisa.dma_copy(dst=routed.ap(pattern=[[H, P], [1, H]], offset=0, vector_offset=slot_T[0:P, n:n + 1],  # dma-lint: allowed
                                     indirect_dim=0), src=o, oob_mode=skip)
     y = nl.ndarray((T, H), dtype=nl.float32, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)

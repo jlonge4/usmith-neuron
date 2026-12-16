@@ -37,3 +37,18 @@ def test_experts_prefill(weights, T):
     ref, = get("ds_experts").ref({"e_first": 0, "limit": 10.0}, [f(x), idx, wt, w13, w2], None)
     rel = np.linalg.norm(y - ref) / np.linalg.norm(ref)
     assert rel < 1e-2, rel
+
+
+def test_experts_prefill_channel_scales(weights):
+    w13, w2 = weights
+    rng = np.random.default_rng(3)
+    T = 256
+    s13 = (np.exp2(rng.integers(-9, -5, (E, 2 * I))) * (1 + 0.5 * rng.random((E, 2 * I)))).astype(np.float32)
+    s2 = (np.exp2(rng.integers(-9, -5, (E, H))) * (1 + 0.5 * rng.random((E, H)))).astype(np.float32)
+    x = rng.standard_normal((T, H)).astype(BF)
+    idx = np.stack([rng.choice(E, K, replace=False) for _ in range(T)]).astype(np.int32)
+    wt = (rng.random((T, K)) * 0.5).astype(np.float32)
+    y = f(nki.simulate(ds_experts_prefill)(x, idx, wt, w13, w2, limit=10.0, s13=s13, s2=s2))
+    ref, = get("ds_experts").ref({"e_first": 0, "limit": 10.0}, [f(x), idx, wt, w13, w2, s13, s2], None)
+    rel = np.linalg.norm(y - ref) / np.linalg.norm(ref)
+    assert rel < 1e-2, rel

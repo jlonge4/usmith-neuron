@@ -46,5 +46,9 @@ required-features = ["neuron"]
 name = "nrt_run_tp"
 required-features = ["neuron"]
 
+[[example]]
+name = "nrt_rollout_tp"
+required-features = ["neuron"]
+
 [profile.release]
 debug = 1
