@@ -114,6 +114,9 @@ class Hardware:
             hw = replace(hw, link_bw=Roof(cfg.link_bw, "measured", note))
         if cfg.collective_latency:
             lat = dict(hw.collective_latency)
+            for op in cfg.collective_latency:
+                if "@" not in op:  # a campaign measurement of an op replaces the built-in per-group table
+                    lat = {k: v for k, v in lat.items() if k.split("@")[0] != op}
             for op, v in cfg.collective_latency.items():
                 lat[op] = Roof(v, "measured", note)
             hw = replace(hw, collective_latency=lat, collective_group=cfg.collective_group)
@@ -171,6 +174,12 @@ TRN2_LNC2 = Hardware(
         "all_reduce": Roof(8.0e-6, "measured", "nccom-test all_reduce g=4 on_chip, 256 B"),
         "all_gather": Roof(3.3e-6, "measured", "nccom-test all_gather g=4 on_chip, 256 B"),
         "reduce_scatter": Roof(8.5e-6, "measured", "nccom-test reduce_scatter g=4 on_chip, 256 B"),
+        # Same source, larger groups (contiguous ranks across chips, 256 B, p50, nightly 2026-10-14/19).
+        # Lower bounds: at 4-16 KB the measured time is up to 2x these (see methodology/hw/trn2.md).
+        **{f"{op}@{g}": Roof(us * 1e-6, "measured", f"nccom-test {op} g={g} contiguous, 256 B")
+           for op, row in (("all_reduce", (8.0, 8.7, 9.8, 10.4)), ("all_gather", (7.5, 6.5, 8.7, 12.5)),
+                           ("reduce_scatter", (11.6, 11.7, 12.2, 14.6)), ("all_to_all", (7.4, 13.6, 19.05, 33.57)))
+           for g, us in zip((8, 16, 32, 64), row)},
     },
     collective_group=4,
     min_dma_row_bytes=512,
