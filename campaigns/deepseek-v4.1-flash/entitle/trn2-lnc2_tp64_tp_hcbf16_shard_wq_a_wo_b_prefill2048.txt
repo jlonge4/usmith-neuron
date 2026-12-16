@@ -1,0 +1,24 @@
+trn2-lnc2 (LNC=2, per logical core)
+  P[bf16] = 158.00 TFLOP/s (spec) ridge=221
+  P[fp8] = 316.00 TFLOP/s (spec) ridge=441
+  BW = 716.0 GB/s (spec)
+  link = 329 GB/s (measured)
+Entitlement of dsv41.prefill.C2048 on trn2-lnc2  context={'prefix': 0}
+  roofs: {'P[bf16]': '158.00T spec', 'P[fp8]': '316.00T spec', 'BW': '716G spec'}
+  floor_ideal          30031.0 us   (W=2075.866 GFLOP, mandatory Q=9.099 GB, collectives 16892.7 us)
+  floor_as_written     97368.3 us   (sum of node floors, no cross-node overlap)
+  structure headroom   67337.2 us   (fix Q: fuse / keep resident)
+  by kernel (sum of node floors):
+    ds_hc_post          21088.7 us   21.7%
+    all_reduce          15099.4 us   15.5%
+    ds_experts          14205.6 us   14.6%
+    ds_hc_pre           11862.4 us   12.2%
+    ds_hc_mix            9504.6 us    9.8%
+    linear               8372.4 us    8.6%
+    rmsnorm              5274.8 us    5.4%
+    add                  3514.8 us    3.6%
+    ds_router            2038.8 us    2.1%
+    all_gather           1793.2 us    1.8%
+    ds_engram_gate        761.8 us    0.8%
+    ds_sparse_attn        657.5 us    0.7%
+

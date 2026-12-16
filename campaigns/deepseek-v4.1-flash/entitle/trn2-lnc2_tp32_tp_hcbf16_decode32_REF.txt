@@ -1,0 +1,24 @@
+trn2-lnc2 (LNC=2, per logical core)
+  P[bf16] = 158.00 TFLOP/s (spec) ridge=221
+  P[fp8] = 316.00 TFLOP/s (spec) ridge=441
+  BW = 716.0 GB/s (spec)
+  link = 329 GB/s (measured)
+Entitlement of dsv41.decode.B32 on trn2-lnc2  context={'kv_len': 1536}
+  roofs: {'P[bf16]': '158.00T spec', 'P[fp8]': '316.00T spec', 'BW': '716G spec'}
+  floor_ideal          14966.1 us   (W=76.845 GFLOP, mandatory Q=9.899 GB, collectives 1141.3 us)
+  floor_as_written     16016.3 us   (sum of node floors, no cross-node overlap)
+  structure headroom    1050.1 us   (fix Q: fuse / keep resident)
+  by kernel (sum of node floors):
+    ds_experts          11899.0 us   74.3%
+    linear               1124.7 us    7.0%
+    all_reduce           1081.1 us    6.8%
+    ds_sparse_attn        378.6 us    2.4%
+    ds_hc_post            329.5 us    2.1%
+    ds_hc_mix             256.6 us    1.6%
+    ds_router             238.2 us    1.5%
+    ds_hc_pre             185.3 us    1.2%
+    ds_grouped_linear      124.5 us    0.8%
+    ds_compress           100.0 us    0.6%
+    rmsnorm                85.9 us    0.5%
+    all_gather             60.1 us    0.4%
+  => decode ceiling 66.8 tok/s per request

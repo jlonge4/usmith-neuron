@@ -1,0 +1,28 @@
+trn2-lnc1 (LNC=1, per logical core)
+  P[bf16] = 78.60 TFLOP/s (spec) ridge=210
+  P[fp8] = 158.00 TFLOP/s (spec) ridge=421
+  P[fp32] = 20.00 TFLOP/s (spec) ridge=53
+  BW = 375.0 GB/s (spec)
+  link = 640 GB/s (spec)
+Entitlement of dsv41.decode.B32 on trn2-lnc1  context={'kv_len': 1536}
+  WARNING: no measured all_reduce latency at world 64 on trn2-lnc1: collective floors are link bandwidth only
+  WARNING: no measured all_reduce latency at world 128 on trn2-lnc1: collective floors are link bandwidth only
+  WARNING: no measured all_gather latency at world 128 on trn2-lnc1: collective floors are link bandwidth only
+  roofs: {'P[bf16]': '78.60T spec', 'P[fp8]': '158.00T spec', 'P[fp32]': '20.00T spec', 'BW': '375G spec'}
+  floor_ideal          11046.4 us   (W=57.302 GFLOP, mandatory Q=4.097 GB, collectives 122.3 us)
+  floor_as_written     13020.5 us   (sum of node floors, no cross-node overlap)
+  structure headroom    1974.1 us   (fix Q: fuse / keep resident)
+  by kernel (sum of node floors):
+    ds_experts           7619.7 us   58.5%
+    linear               1881.2 us   14.4%
+    ds_sparse_attn        715.8 us    5.5%
+    ds_hc_post            629.1 us    4.8%
+    ds_hc_mix             490.0 us    3.8%
+    ds_router             454.7 us    3.5%
+    ds_hc_pre             353.9 us    2.7%
+    ds_compress           190.9 us    1.5%
+    rmsnorm               164.0 us    1.3%
+    ds_grouped_linear      122.3 us    0.9%
+    add                   104.9 us    0.8%
+    all_reduce            104.4 us    0.8%
+  => decode ceiling 90.5 tok/s per request
