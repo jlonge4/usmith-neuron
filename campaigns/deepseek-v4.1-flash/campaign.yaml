@@ -1,0 +1,51 @@
+# Machine-readable half of GOAL.md. Changing it changes the definition of success:
+# only with the human's approval (record the change in STATUS.md).
+# Pre-approved edit: step 0 may set hardware / layout.tp / layout.moe_layout to the T001 winner.
+name: deepseek-v4.1-flash
+model: deepseek-ai/DeepSeek-V4.1-Flash
+model_path: random-weights          # CPU phase: random weights in the chosen device dtypes
+hardware: trn2-lnc2                 # provisional; T001 picks LNC1 TP64 vs LNC2 TP32 by entitlement
+roofs: roofs.json                   # spec roofs until measured on trn2.48xlarge
+engine: engines.deepseek_v4_1_flash.engine
+
+references:                         # inspected during project init before editing engines/ (findings: REFERENCES.md)
+  - transformers:models/deepseek_v41                             # the reference forward (v5.6.0); the golden for every kernel
+  - engines/qwen3_6_35b_a3b                                      # closest usmith MoE engine: routing, expert layout, mixed steps
+  - nkilib                                                       # attention / mlp / moe / norm kernels to specialize
+  - neuronx-distributed-inference:models/deepseek                # DeepSeek MLA + MoE on Neuron
+  - vllm-neuron:docs/model-recipes                               # released large-MoE serving recipes on trn2.48xlarge
+
+layout:                             # per TP rank
+  tp: 32                            # provisional, see hardware
+  page_size: 32
+  num_pages: 4096
+  max_pages_per_seq: 256            # 8,192-token context: exercises indexer top-512 and candidate blocks
+  dtype: bf16
+  kv_dtype: bf16
+  moe_layout: ep                    # provisional; T001 decides tp | ep
+  weight_dtype: fp8                 # provisional; T002 decides fp8 | bf16 | fp4-in-hbm
+
+buckets:
+  decode: [1, 8, 32]
+  prefill: [1024, 2048]
+  mixed:                            # decode rows + one prefill chunk, one program
+    - {batch: 8, chunk: 1024}
+    - {batch: 32, chunk: 1024}
+
+budget:
+  neuron_cores: 64
+  max_campaign_days: 14
+
+benchmark:
+  isl: 1024
+  osl: 512
+  concurrency: [1, 8, 32]
+  metric: interactivity_p90
+
+gates:
+  - name: unit
+    cmd: python -m pytest -q tests
+    timeout: 900
+  - name: dsv41-golden
+    cmd: python -m pytest -q engines/deepseek_v4_1_flash/tests
+    timeout: 7200
