@@ -5,6 +5,7 @@ pub mod mm_io;
 pub mod nrt;
 pub mod pool;
 pub mod pyref;
+pub mod slot_rows;
 pub mod staged;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

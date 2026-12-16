@@ -55,7 +55,9 @@ fn main() -> Result<()> {
 fn run(neff: &[u8], dir: &Path, out: &Path, tp: usize, steps: Option<usize>, start: i32) -> Result<()> {
     let n_steps = match steps {
         Some(n) => n,
-        None => (0..).take_while(|k| dir.join("steps").join(k.to_string()).is_dir()).count(),
+        None => (0..)
+            .take_while(|k| dir.join("steps").join(k.to_string()).is_dir())
+            .count(),
     };
     if n_steps == 0 {
         bail!("no step inputs under {}/steps/0", dir.display());
@@ -78,7 +80,11 @@ fn run(neff: &[u8], dir: &Path, out: &Path, tp: usize, steps: Option<usize>, sta
             }
         }
         let ln = LoadedNeff::load(neff, core, r, tp, &resident)?;
-        for t in ln.tensors.iter().filter(|t| t.is_input && ln.owned.contains_key(&t.name)) {
+        for t in ln
+            .tensors
+            .iter()
+            .filter(|t| t.is_input && ln.owned.contains_key(&t.name))
+        {
             if find(&step0, r, &t.name).is_some() {
                 continue; // a step input: written every step
             }
@@ -109,7 +115,11 @@ fn run(neff: &[u8], dir: &Path, out: &Path, tp: usize, steps: Option<usize>, sta
     for k in 0..n_steps {
         let sd = dir.join("steps").join(k.to_string());
         for (r, ln) in ranks.iter().enumerate() {
-            for t in ln.tensors.iter().filter(|t| t.is_input && ln.owned.contains_key(&t.name)) {
+            for t in ln
+                .tensors
+                .iter()
+                .filter(|t| t.is_input && ln.owned.contains_key(&t.name))
+            {
                 if let Some(p) = find(&sd, r, &t.name) {
                     ln.owned[&t.name].write(&read_exact(&p, t.size)?, 0)?;
                 }
@@ -139,7 +149,11 @@ fn run(neff: &[u8], dir: &Path, out: &Path, tp: usize, steps: Option<usize>, sta
         let od = out.join(format!("step{k}"));
         std::fs::create_dir_all(&od)?;
         let ln = &ranks[0];
-        for t in ln.tensors.iter().filter(|t| !t.is_input && dump.iter().any(|d| d == &t.name)) {
+        for t in ln
+            .tensors
+            .iter()
+            .filter(|t| !t.is_input && dump.iter().any(|d| d == &t.name))
+        {
             let Some(dt) = ln.owned.get(&t.name) else { continue };
             let mut buf = vec![0u8; t.size];
             dt.read(&mut buf, 0)?;

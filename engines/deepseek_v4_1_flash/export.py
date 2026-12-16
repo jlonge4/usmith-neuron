@@ -32,7 +32,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -160,7 +159,7 @@ def export_globals(ck, cfg, sh, tp, out: Out, decl):
 
 def export_layer(ck, cfg, sh, tp, i: int, out: Out, decl):
     L, P = f"layers.{i}", f"l{i}"
-    d, D = cfg.head_dim, cfg.dim
+    d = cfg.head_dim
 
     def dt(f):
         return decl[f"{P}.{f}"].dtype
@@ -285,9 +284,9 @@ def _export_engram(ck, cfg, tp, i, out: Out, decl, chunk_rows=1 << 20):
 # ------------------------------------------------------------------ driver
 def _job(args):
     ckpt, out_dir, layers, opts, tp, what = args
+    from engines.deepseek_v4_1_flash.build_step import CAMPAIGN
     from engines.deepseek_v4_1_flash.config import DSV41_FLASH, shard
     from usmith.campaign import load
-    from engines.deepseek_v4_1_flash.build_step import CAMPAIGN
     lay = load(CAMPAIGN).layout
     cfg = DSV41_FLASH
     sh = shard(cfg, tp, lay.moe_layout)

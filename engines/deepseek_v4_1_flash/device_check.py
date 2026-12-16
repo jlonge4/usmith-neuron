@@ -27,8 +27,10 @@ from pathlib import Path
 import numpy as np
 
 F32 = np.float32
-# entitlement floors (ms): floor_ideal / with collectives at measured nccom latency (T001, STATUS.md)
-FLOORS = {"decode:1": (2.571, 3.41), "decode:32": (8.77, 10.85)}
+# entitlement floors (ms): fp8 weights floor_ideal / with collectives at measured nccom latency (T001, STATUS.md),
+# and floor_ideal of the first-device format (T008: bf16 dense linears, e4m3 experts), which these NEFFs use
+FLOORS = {"decode:1": {"fp8_ideal": 2.571, "fp8_nccom": 3.41, "t008_ideal": 3.463},
+          "decode:32": {"fp8_ideal": 8.77, "fp8_nccom": 10.85, "t008_ideal": 9.98}}
 SLOT = 1
 
 
@@ -59,6 +61,7 @@ def _engram_ids(ckpt_dir, tokens):
     checkpoint's tokenizer and its inference/config.json."""
     import torch
     from transformers import AutoTokenizer
+
     from engines.deepseek_v4_1_flash.golden import engram as E
     from engines.deepseek_v4_1_flash.golden import model as G
     cfgj = json.loads((Path(ckpt_dir) / "inference" / "config.json").read_text())
@@ -184,10 +187,11 @@ def time_neffs(a):
             env["NRT_TIME_FILL"] = f"nvalid={b}"
         elif prog.startswith("mixed"):
             B, C = b.split("x")
-            env["NRT_TIME_FILL"] = f"nvalid={B},nvalid_chunk={C}"
+            env["NRT_TIME_FILL"] = f"nvalid_dec={B},nvalid_chunk={C}"
         else:
             env["NRT_TIME_FILL"] = f"nvalid={b}"
-        cp = subprocess.run([a.nrt_time, str(neff), "64", str(a.k), "1", "0"], capture_output=True, text=True, env=env)
+        cp = subprocess.run([a.nrt_time, str(neff), "64", str(a.k), "1", "0"], capture_output=True, text=True, env=env,
+                            check=False)
         m = re.search(r"median ([0-9.]+) us", cp.stdout)
         res[prog] = {"median_ms": float(m.group(1)) / 1e3 if m else None, "floors_ms": FLOORS.get(prog),
                      "rc": cp.returncode, "tail": cp.stdout[-400:] + cp.stderr[-400:]}

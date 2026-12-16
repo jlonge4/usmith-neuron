@@ -288,6 +288,7 @@ pub fn resolve(call: &CallSpec, base: &str, is_resident: impl Fn(&str) -> bool, 
         Target::Resident(name.to_string())
     } else if ENGINE_INPUTS.contains(&name)
         || super::mm_io::MM_INPUTS.contains(&name)
+        || super::slot_rows::SLOT_ROW_INPUTS.contains(&name)
         || (paged && DERIVED_INPUTS.contains(&name))
     {
         Target::Input(name.to_string())

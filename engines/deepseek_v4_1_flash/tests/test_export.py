@@ -2,7 +2,6 @@
 DSV41_CKPT points at a checkpoint directory holding the shards of layer 2 (and the embed / head shards)."""
 import json
 import os
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -60,7 +59,8 @@ CKPT = os.environ.get("DSV41_CKPT")
 
 @pytest.mark.skipif(not CKPT, reason="set DSV41_CKPT to a checkpoint directory with the layer-2 shards")
 def test_real_layer_export(tmp_path):
-    from engines.deepseek_v4_1_flash.config import DSV41_FLASH as cfg, shard
+    from engines.deepseek_v4_1_flash.config import DSV41_FLASH as cfg
+    from engines.deepseek_v4_1_flash.config import shard
     ck = X.Checkpoint(CKPT)
     tp = 64
     sh = shard(cfg, tp, "tp")

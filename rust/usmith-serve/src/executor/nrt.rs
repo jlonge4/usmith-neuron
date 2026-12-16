@@ -23,6 +23,10 @@
 //! * PLE (manifest `ple`): a NEFF input named `ple_rows` gets the step's `StepInputs::ple_rows`
 //!   (bf16 `[rows, ple_embed_dim]`, host-gathered n-gram table rows) every step, on every rank.
 //!   A program that reads `ple_rows` with no manifest `ple` is a load error.
+//! * State-slot programs (manifest `slot_rows`, DeepSeek-V4.1): the step inputs come from
+//!   `super::slot_rows` (state slot per row, `nvalid`, engram n-gram ids, `_chunk` / `_dec` row sets of
+//!   mixed steps) instead of the paged-KV view; a mixed program writes `next_tokens` (the chunk's token)
+//!   and `next_tokens_dec`, returned as `[chunk, decode rows...]`.
 //! * Images (manifest `mm`, Qwen4 with `vision=True` step programs): the host gathers the step's
 //!   rotary rows (`rope_cos` / `rope_sin`, and the `_c` / `_d` halves of mixed steps) from rank 0's
 //!   `cos_table` / `sin_table` files at `StepInputs::rope_pos`, and writes `image_slots`
@@ -53,6 +57,7 @@ use serde::Deserialize;
 
 use super::mm_io::{self, MM_INPUTS, RopeTables};
 use super::pool::{Job, RankPool};
+use super::slot_rows::{NEXT_TOKENS_DEC, SLOT_ROW_INPUTS, SlotRows};
 use super::staged::{self, NEXT_TOKENS, Plan, ProgramSpec, Target};
 use super::{Executor, Phase, StepInputs};
 use crate::config::{Layout, MmSpec, ModelInfo};
@@ -414,8 +419,18 @@ struct Manifest {
     mm: Option<MmSpec>,
     #[serde(default)]
     vision: Option<VisionSection>,
+    #[serde(default)]
+    slot_rows: Option<SlotRowsSection>,
     programs: HashMap<String, ProgramSpec>,
     resident: Vec<ResidentSpec>,
+}
+
+/// Manifest `slot_rows` (`engines/deepseek_v4_1_flash/serve_manifest.py`): the programs take state-slot
+/// step inputs (`super::slot_rows`); `engram` is the n-gram hash tables file, relative to the manifest.
+#[derive(Deserialize)]
+struct SlotRowsSection {
+    #[serde(default)]
+    engram: Option<String>,
 }
 
 /// Manifest `vision` (`engines/qwen4_35b_a3b/vision_export.py`).
@@ -485,6 +500,8 @@ pub struct NrtExecutor {
     rope: Option<RopeTables>,
     enc_cache: Option<EncCache>,
     vision: Option<Vision>,
+    /// State-slot step inputs (manifest `slot_rows`).
+    slot_rows: Option<SlotRows>,
     _resident: Vec<HashMap<String, DevTensor>>,
 }
 
@@ -652,6 +669,32 @@ impl NrtExecutor {
             (Some(_), false) => eprintln!("usmith-serve: manifest has `ple` but no program reads {PLE_ROWS}"),
             _ => {}
         }
+        let reads_slot_rows = programs
+            .iter()
+            .any(|p| SLOT_ROW_INPUTS.iter().any(|n| p.inputs[0].contains_key(*n)));
+        let slot_rows = match &m.slot_rows {
+            Some(sec) => {
+                let engram = match &sec.engram {
+                    Some(f) => Some(crate::engram::EngramHash::from_file(&root.join(f))?),
+                    None => None,
+                };
+                let reads_engram = programs
+                    .iter()
+                    .any(|p| p.inputs[0].keys().any(|n| n.starts_with(crate::engram::ENGRAM_IDS)));
+                if reads_engram != engram.is_some() {
+                    bail!(
+                        "slot_rows: programs read engram ids: {reads_engram}, manifest has engram tables: {}",
+                        engram.is_some()
+                    );
+                }
+                let n = state_slots.context("slot_rows programs need seq_state tensors (state slots)")?;
+                Some(SlotRows::new(engram, n))
+            }
+            None if reads_slot_rows => {
+                bail!("a program reads state-slot inputs ({SLOT_ROW_INPUTS:?}) but the manifest has no `slot_rows`")
+            }
+            None => None,
+        };
         let reads_mm = programs
             .iter()
             .any(|p| MM_INPUTS.iter().any(|n| p.inputs[0].contains_key(*n)));
@@ -728,6 +771,7 @@ impl NrtExecutor {
                 rope,
                 enc_cache,
                 vision,
+                slot_rows,
                 _resident: resident,
             },
             info,
@@ -749,6 +793,9 @@ impl Executor for NrtExecutor {
                 for (name, row) in &self.seq_state {
                     res[name].write(&self.zeros[..*row], slot as usize * row)?;
                 }
+            }
+            if let Some(sr) = &mut self.slot_rows {
+                sr.reset(slot);
             }
         }
         Ok(())
@@ -805,8 +852,14 @@ impl Executor for NrtExecutor {
             };
             staged::pick(variants, fits)
         };
+        let bytes: Vec<(String, Vec<u8>)> = match &mut self.slot_rows {
+            Some(sr) => sr.step_bytes(phase, bucket, inputs)?,
+            None => staged::step_input_bytes(&inputs.named(phase), bucket, self.programs[i].paged_kv.as_ref())?
+                .into_iter()
+                .map(|(n, b)| (n.to_string(), b))
+                .collect(),
+        };
         let p = &self.programs[i];
-        let bytes = staged::step_input_bytes(&inputs.named(phase), bucket, p.paged_kv.as_ref())?;
         let mm_bytes = if MM_INPUTS.iter().any(|n| p.inputs[0].contains_key(*n)) {
             let what = || format!("{}:{bucket} reads the image inputs", phase.as_str());
             let rope_pos = inputs
@@ -858,12 +911,20 @@ impl Executor for NrtExecutor {
         }
         // Decode writes one token per row; a prefill NEFF may write only the last row's token (the engine
         // uses out[0] for prefill), so read what the tensor holds, up to one token per row.
+        let read = |t: &DevTensor, n: usize| -> Result<Vec<i32>> {
+            let mut v = vec![0i32; n];
+            let buf = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), n * 4) };
+            t.read(buf, 0)?;
+            Ok(v)
+        };
         let out = &p.acts[0][NEXT_TOKENS];
-        let n = (out.size / 4).min(bucket);
-        let mut v = vec![0i32; n];
-        let buf = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), n * 4) };
-        out.read(buf, 0)?;
-        Ok(v)
+        if let Some(dec) = p.acts[0].get(NEXT_TOKENS_DEC) {
+            // state-slot mixed program: the chunk's token, then one per decode row
+            let mut v = read(out, 1)?;
+            v.extend(read(dec, (dec.size / 4).min(bucket))?);
+            return Ok(v);
+        }
+        read(out, (out.size / 4).min(bucket))
     }
 }
 
