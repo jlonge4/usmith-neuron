@@ -80,3 +80,57 @@ def test_serve_manifest_binds_every_input(tmp_path):
         if phase == "mixed":
             assert {"next_tokens", "next_tokens_dec"} <= set(bind.values())
     assert Path(exp / sm["neffs"]["decode_1"]).resolve() == (neffs / "decode_1_Lall/kernel.neff").resolve()
+
+
+def test_segmented_programs_bind_like_the_rust_loader(tmp_path):
+    """A step built as segments: one call per segment; walking the calls the way ``load_program`` does
+    (``staged::resolve``), every NEFF input is resident, a step input, or an activation an earlier call wrote,
+    and some call writes next_tokens."""
+    from engines.deepseek_v4_1_flash import segments as S
+    layers = [0, 1, 2, 3, 20, 21]
+    exp = _fake_export(tmp_path, layers)
+    neffs = tmp_path / "neffs"
+    cases = (("decode", 1, "decode:1"), ("prefill", 1024, "prefill:1024"), ("mixed", "32x1024", "mixed:32"))
+    for phase, bucket, _ in cases:
+        _, parts, gs, _ = S.plan(phase, bucket, layers, DEV_OPTS, "layer")
+        for g, ks in enumerate(gs):
+            d = S.neff_dir(neffs, phase, bucket, g)
+            d.mkdir(parents=True)
+            (d / "kernel.neff").write_bytes(b"")
+            (d / "build.json").write_text(json.dumps({"opts": DEV_OPTS, "canon": S.canon_hash(parts[ks[0]])}))
+        (neffs / f"{phase}_{bucket}_plan.json").write_text(json.dumps({"rule": "layer", "opts": DEV_OPTS}))
+    ck = tmp_path / "ck"
+    ck.mkdir()
+    (ck / "config.json").write_text(json.dumps({"eos_token_id": 1}))
+    sm = serve_manifest(exp, neffs, ck, engram=False)
+    res = {r["name"] for r in sm["resident"]}
+    step_inputs = (_rust_names("executor/staged.rs", "ENGINE_INPUTS")
+                   | _rust_names("executor/slot_rows.rs", "SLOT_ROW_INPUTS"))
+    from usmith.graph.lower_nki import neff_output_name
+    for phase, bucket, key in cases:
+        _, parts, gs, _ = S.plan(phase, bucket, layers, DEV_OPTS, "layer")
+        calls = sm["programs"][key]["calls"]
+        assert len(calls) == len(layers) and sm["programs"][key]["segments"] == [[i] for i in layers]
+        acts = set()
+        for call in calls:
+            g = int(call["neff"].rsplit("_G", 1)[1])
+            rep = parts[gs[g][0]]
+            b = call["bind"]
+            outs = [t for t in rep.tensors.values() if t.kind == "output"]
+            for t in rep.tensors.values():
+                if t.kind not in ("weight", "state", "input"):
+                    continue
+                n = b.get(ident(t.name), ident(t.name))
+                assert n in res or n in step_inputs or n in acts, (key, call["neff"], t.name, n)
+                if t.kind == "state":
+                    assert n in res
+            acts |= {b[neff_output_name(i)] for i in range(len(outs))}
+        assert "next_tokens" in acts
+        if phase == "mixed":
+            assert "next_tokens_dec" in acts
+    # a NEFF built from another structure is refused
+    d = S.neff_dir(neffs, "decode", 1, 0)
+    (d / "build.json").write_text(json.dumps({"opts": DEV_OPTS, "canon": "0" * 16}))
+    import pytest
+    with pytest.raises(SystemExit):
+        serve_manifest(exp, neffs, ck, engram=False)

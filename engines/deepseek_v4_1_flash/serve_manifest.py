@@ -4,7 +4,9 @@ export.py writes the per-rank weights and a weights-only ``manifest.json``. This
 --manifest`` needs and writes ``serve_manifest.json`` next to it:
 
 * ``programs`` / ``neffs``: decode:B, prefill:C and mixed:B (the engine runs one mixed program, at the
-  largest decode bucket) from ``NEFFS/<phase>_<bucket>_Lall/kernel.neff``; each binds the NEFF's returned
+  largest decode bucket) from ``NEFFS/<phase>_<bucket>_Lall/kernel.neff``, or, for a step built as segments
+  (``segments.py build``: ``<phase>_<bucket>_plan.json`` and ``<phase>_<bucket>_G<g>/kernel.neff``), one call
+  per segment with its ``bind`` map; each binds the NEFF's returned
   outputs (``output_<i>``) to program names; a mixed program's chunk token is bound as ``next_tokens``;
 * the per-sequence state (window ring, compressed KV, index keys, pooling state) as ``seq_state``
   ``[state_slots, ...]`` tensors, and ``state_slots``;
@@ -32,6 +34,31 @@ def _opts_key(opts: str) -> dict:
     return d
 
 
+def _segmented(key, phase, bucket, neffs: Path, out: Path):
+    """(neffs, program, full program) of a step built as segments (``<phase>_<bucket>_plan.json`` and
+    ``<phase>_<bucket>_G<g>/``), or None if a group's NEFF is missing. Each group's NEFF must have been built
+    from the segment structure the plan gives now (canonical hash in its build.json)."""
+    from engines.deepseek_v4_1_flash import segments as S
+    pj = json.loads((neffs / f"{phase}_{bucket}_plan.json").read_text())
+    layers = None if _LAYERS[0] is None else _LAYERS[0]
+    p, parts, gs, calls = S.plan(phase, bucket, layers, pj["opts"], pj["rule"])
+    nf = {}
+    for g, ks in enumerate(gs):
+        d = S.neff_dir(neffs, phase, bucket, g)
+        if not (d / "kernel.neff").exists():
+            return None
+        bj = json.loads((d / "build.json").read_text())
+        if bj.get("canon") != S.canon_hash(parts[ks[0]]):
+            raise SystemExit(f"{d}: built from another segment structure ({bj.get('canon')})")
+        nf[f"{phase}_{bucket}_G{g}"] = os.path.relpath((d / "kernel.neff").resolve(), out.resolve())
+    prog = {"calls": [{"neff": f"{phase}_{bucket}_G{g}", "bind": b} for g, b in calls], "build_opts": pj["opts"],
+            "segments": [q.meta["layers"] for q in parts]}
+    return nf, prog, p
+
+
+_LAYERS = [None]  # the export's layer subset, for _segmented (set by serve_manifest)
+
+
 def programs_for(campaign_buckets, neffs: Path, out: Path, build):
     """(neffs, programs, built programs by key, missing) for the step NEFFs found under ``neffs``."""
     from usmith.runtime.export import _io
@@ -43,6 +70,14 @@ def programs_for(campaign_buckets, neffs: Path, out: Path, build):
     nf, progs, built, missing = {}, {}, {}, []
     for key, phase, bucket in keys:
         d = neffs / f"{phase}_{bucket}_Lall"
+        if (neffs / f"{phase}_{bucket}_plan.json").exists():  # segmented step (segments.py build)
+            got = _segmented(key, phase, bucket, neffs, out)
+            if got is None:
+                missing.append(key)
+                continue
+            nf.update(got[0])
+            progs[key], built[key] = got[1], got[2]
+            continue
         if not (d / "kernel.neff").exists():
             missing.append(key)
             continue
@@ -81,6 +116,8 @@ def serve_manifest(export_dir, neffs_dir, ckpt, out_name="serve_manifest.json", 
 
     def build(phase, bucket):
         return build_program(phase, bucket, layers, opts, rank=0)
+
+    _LAYERS[0] = layers
 
     nf, progs, built, missing = programs_for((c.decode_buckets(), c.prefill_buckets(), mixed), Path(neffs_dir), exp,
                                              build)

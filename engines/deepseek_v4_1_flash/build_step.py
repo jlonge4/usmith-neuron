@@ -4,7 +4,8 @@
 
 ``--layers`` picks the model layers (a subset keeps each layer's real index, so its type is kept: layer 0
 window only, 1 engram, 2 ratio-2 with index keys, 20 ratio 1; ``all`` = the 40-layer model). Writes
-``step.py`` (the lowered kernel), ``kernel.neff`` and ``build.json``. Per-rank shapes are the campaign's
+``step.py`` (the lowered kernel), ``kernel.neff`` and ``build.json``. ``--segment K`` builds segment K of the
+program only (``segments.py``: the step as several NEFFs whose compile time does not grow with the layers). Per-rank shapes are the campaign's
 (T001 LNC2 TP64); ``--opts`` adds model options (default ``cache_dtype=bf16,hc_dtype=bf16``: the CPU-phase
 cache storage and T006). The ImportError from the absent libnrt ends a CPU compile.
 """
@@ -78,6 +79,8 @@ def main(argv=None):
     ap.add_argument("--rank", type=int, default=0)
     ap.add_argument("--out", required=True)
     ap.add_argument("--no-compile", action="store_true")
+    ap.add_argument("--segment", type=int, help="build only this segment of the program (segments.py)")
+    ap.add_argument("--rule", default="index", help="segment cut rule (segments.cuts)")
     a = ap.parse_args(argv)
     from engines.deepseek_v4_1_flash.engine import NKI_KERNELS
     from usmith.graph.lower_nki import ident, lower
@@ -86,10 +89,16 @@ def main(argv=None):
     out.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     p = build_program(a.phase, a.bucket, layers, a.opts, a.rank)
-    fn = f"step_{a.phase}_{str(a.bucket).replace('x', '_')}"
+    seg = {}
+    if a.segment is not None:
+        from engines.deepseek_v4_1_flash import segments
+        _, parts, _, _ = segments.plan(a.phase, a.bucket, layers, a.opts, a.rule, a.rank)
+        p = parts[a.segment]
+        seg = {"segment": a.segment, "rule": a.rule, "seg_layers": p.meta["layers"], "canon": segments.canon_hash(p)}
+    fn = f"step_{a.phase}_{str(a.bucket).replace('x', '_')}" + (f"_s{a.segment}" if a.segment is not None else "")
     (out / "step.py").write_text(lower(p, NKI_KERNELS, func_name=fn))
     rec = {"phase": a.phase, "bucket": a.bucket, "layers": a.layers, "opts": a.opts, "rank": a.rank,
-           "nodes": len(p.nodes), "lower_s": round(time.time() - t0, 2)}
+           "nodes": len(p.nodes), "lower_s": round(time.time() - t0, 2), **seg}
     if not a.no_compile:
         os.environ.setdefault("NEURON_LOGICAL_NC_CONFIG", "2")
         os.environ.setdefault("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
