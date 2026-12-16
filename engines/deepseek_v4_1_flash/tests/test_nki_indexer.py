@@ -29,7 +29,7 @@ def test_index_score(n):
     pos[0] = 3
     slots = rng.permutation(S)[:n].astype(np.int32)
     c, s = M.rope_cos_sin(M.layer_rope(C, LAYER), pos)
-    y = np.asarray(nki.simulate(ds_index_score_decode)(x, qr, wq, wp, np.ascontiguousarray(idxk.transpose(0, 2, 1)),
+    y = np.asarray(nki.simulate(ds_index_score_decode)(x, qr, wq, wp, idxk,
                                                        c, s, pos, slots, ratio=RATIO, n_heads=C.index_heads), np.float32)
     f = lambda a: np.asarray(a, np.float32)
     ref, = get("ds_index_score").ref({"ih": 1, "d": DI, "ratio": RATIO, "n_heads": C.index_heads, **_rope_attrs(C, LAYER)},

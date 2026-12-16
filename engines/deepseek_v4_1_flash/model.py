@@ -29,7 +29,7 @@ from .ref_math import layer_rope
 #     wo_b (all-reduce of z inside the o-group, then the rank's rows of wo_b)
 #   attn_dp: attention data parallel over this many groups (attention TP = tp / attn_dp)
 #   hc_dtype: fp32 (reference) or bf16
-DEFAULT_OPTS = {"shard": frozenset(), "attn_dp": 1, "hc_dtype": "fp32"}
+DEFAULT_OPTS = {"shard": frozenset(), "attn_dp": 1, "hc_dtype": "fp32", "cache_dtype": None}
 
 
 def opts_from(s: str | None) -> dict:
@@ -45,6 +45,8 @@ def opts_from(s: str | None) -> dict:
             o["attn_dp"] = int(v)
         elif k == "hc_dtype":
             o["hc_dtype"] = v
+        elif k == "cache_dtype":  # bf16: the CPU-phase NKI kernels store the window / compressed caches as bf16
+            o["cache_dtype"] = v
         else:
             raise ValueError(f"unknown option {k!r}")
     return o
@@ -86,7 +88,7 @@ def declare(p: Program, cfg: DSV41Config, lay, slots: int, rank: int = 0, o=None
     p.weight("embed", (cfg.vocab, D), "bf16")
     p.weight("head", (D, sh.vocab_local), "bf16")
     p.weight("norm", (D,), "fp32")
-    for i in range(cfg.n_layers):
+    for i in cfg.layers():
         L = f"l{i}"
         for s in ("attn", "ffn"):
             p.weight(f"{L}.hc_{s}_fn", (mix, hc * D // (tp if "hc" in sd else 1)), o["hc_dtype"])
@@ -106,7 +108,7 @@ def declare(p: Program, cfg: DSV41Config, lay, slots: int, rank: int = 0, o=None
         p.weight(f"{L}.wo_a", (g, sa.hq * cfg.head_dim // g, cfg.o_lora), "bf16")
         rpg = _ranks_per_group(cfg, sa) if "wo_b" in sd else 1
         p.weight(f"{L}.wo_b", (g * cfg.o_lora // rpg, D), "fp8")
-        p.state(f"{L}.win", (slots, cfg.window, cfg.head_dim), "fp8")
+        p.state(f"{L}.win", (slots, cfg.window, cfg.head_dim), o["cache_dtype"] or "fp8")
         r = cfg.ratio(i)
         if cfg.is_kv_source(i):
             wd = "fp32" if r > 1 else "bf16"
@@ -117,11 +119,11 @@ def declare(p: Program, cfg: DSV41Config, lay, slots: int, rank: int = 0, o=None
                 p.state(f"{L}.c_kv", (slots, r, cfg.head_dim), "fp32")
                 p.state(f"{L}.c_score", (slots, r, cfg.head_dim), "fp32")
             p.weight(f"{L}.c_norm", (cfg.head_dim,), "fp32")
-            p.state(f"{L}.ckv", (slots, Lmax // r, cfg.head_dim), "fp4")
+            p.state(f"{L}.ckv", (slots, Lmax // r, cfg.head_dim), o["cache_dtype"] or "fp4")
             if cfg.is_index_source(i):
                 p.weight(f"{L}.i_wk", (cfg.head_dim, cfg.index_dim), "bf16")
                 p.weight(f"{L}.i_knorm", (cfg.index_dim,), "fp32")
-                p.state(f"{L}.idxk", (slots, Lmax // r, cfg.index_dim), "fp4")
+                p.state(f"{L}.idxk", (slots, Lmax // r, cfg.index_dim), o["cache_dtype"] or "fp4")
         if cfg.is_index_source(i):
             p.weight(f"{L}.i_wq", (cfg.q_lora, sa.ih * cfg.index_dim), "fp8")
             p.weight(f"{L}.i_wproj", (D, sa.ih), "bf16")
@@ -183,8 +185,8 @@ def _layer(p: Program, cfg: DSV41Config, lay, i: int, h: str, pre: str, n: int, 
         k = cfg.engram_layers.index(i)
         rows = -(-cfg.engram_rows[k] // tp)
         (ids,) = p.call("ds_slice_ids", [io["eids"]], name=N("e_ids"), k=k)
-        (vals,) = p.call("ds_engram_gather", [ids, f"{L}.e_table"], name=N("e_gather"), row_first=rank * rows,
-                         world=tp)
+        (vals,) = p.call("ds_engram_gather", [ids, f"{L}.e_table", io["erow0"]], name=N("e_gather"),
+                         row_first=rank * rows, world=tp, k=k)
         if tp > 1:
             (vals,) = p.call("all_reduce", [vals], name=N("e_ar"), world=tp)
         (kv,) = p.call("linear", [vals, f"{L}.e_wkv"], name=N("e_wkv"), label="engram_wkv")
@@ -296,8 +298,11 @@ def _layer(p: Program, cfg: DSV41Config, lay, i: int, h: str, pre: str, n: int, 
 def _row_inputs(p: Program, cfg, n: int, sfx: str = ""):
     io = {"pos": p.input(f"positions{sfx}", (n,), "int32"), "slots": p.input(f"slots{sfx}", (n,), "int32"),
           "nvalid": p.input(f"nvalid{sfx}", (1,), "int32")}
-    if any(i < cfg.n_layers for i in cfg.engram_layers):
+    if any(cfg.has(i) for i in cfg.engram_layers):
         io["eids"] = p.input(f"engram_ids{sfx}", (n, len(cfg.engram_layers), cfg.n_hash_cols), "int32")
+        # this rank's first table row per engram layer (rank * rows per rank): a per-rank input, so one step
+        # NEFF serves every rank (the row_first attribute is the same value, for the reference)
+        io["erow0"] = p.input(f"engram_row0{sfx}", (len(cfg.engram_layers),), "int32")
     return io
 
 
@@ -328,7 +333,7 @@ def build_decode(cfg, lay, batch, rank=0, slots=None, opts=None):
     io = _row_inputs(p, cfg, batch)
     h, pre = _embed(p, cfg, tok, "")
     shared: dict = {}
-    for i in range(cfg.n_layers):
+    for i in cfg.layers():
         h, pre = _layer(p, cfg, lay, i, h, pre, batch, io, rank, "", shared, False, opts)
     _head(p, cfg, lay, h, pre)
     return p
@@ -342,7 +347,7 @@ def build_prefill(cfg, lay, chunk, rank=0, slots=None, opts=None):
     h, pre = _embed(p, cfg, tok, "")
     shared: dict = {}
     o = opts
-    for i in range(cfg.n_layers):
+    for i in cfg.layers():
         h, pre = _layer(p, cfg, lay, i, h, pre, chunk, io, rank, "", shared, True, o)
     _head(p, cfg, lay, h, pre, nvalid=io["nvalid"])
     return p
@@ -363,7 +368,7 @@ def build_mixed(cfg, lay, batch, chunk, rank=0, slots=None, opts=None):
     sd: dict = {}
     sc: dict = {}
     oc = opts
-    for i in range(cfg.n_layers):
+    for i in cfg.layers():
         hc_, pc = _layer(p, cfg, lay, i, hc_, pc, chunk, io_c, rank, "c_", sc, True, oc)
         hd, pd = _layer(p, cfg, lay, i, hd, pd, batch, io_d, rank, "", sd, False, opts)
     _head(p, cfg, lay, hd, pd, tag="_dec", out="logits_dec")

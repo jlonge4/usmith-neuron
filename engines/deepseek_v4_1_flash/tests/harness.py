@@ -95,7 +95,8 @@ class Pyref:
         for r, (s, t, p, e) in enumerate(rows):
             tok[r], pos[r], sl[r], eid[r] = t, p, s, e
         d = {f"tokens{sfx}": tok, f"positions{sfx}": pos, f"slots{sfx}": sl,
-             f"nvalid{sfx}": np.array([k], np.int32), f"engram_ids{sfx}": eid}
+             f"nvalid{sfx}": np.array([k], np.int32), f"engram_ids{sfx}": eid,
+             f"engram_row0{sfx}": np.zeros(self.n_e, np.int32)}
         return d
 
     def _chunk(self, slot, toks, eids, sfx=""):
@@ -106,7 +107,7 @@ class Pyref:
         eid[:n] = eids
         return {f"tokens{sfx}": tok, f"positions{sfx}": np.arange(CHUNK, dtype=np.int32),
                 f"slots{sfx}": np.full(CHUNK, slot, np.int32), f"nvalid{sfx}": np.array([n], np.int32),
-                f"engram_ids{sfx}": eid}
+                f"engram_ids{sfx}": eid, f"engram_row0{sfx}": np.zeros(self.n_e, np.int32)}
 
     def _strip(self, key, d):
         names = {n for n, t in self.progs[key].tensors.items() if t.kind == "input"}

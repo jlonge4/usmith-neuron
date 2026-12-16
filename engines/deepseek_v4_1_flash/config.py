@@ -58,6 +58,8 @@ class DSV41Config:
     beta_fast: int = 32
     beta_slow: int = 1
     eps: float = 1e-20
+    # a subset of the layers (real indices, so each keeps its kind) for 1- and 2-layer builds; () = all
+    layer_ids: tuple[int, ...] = ()
     extra: dict = field(default_factory=dict, compare=False, hash=False)
 
     def __post_init__(self):
@@ -67,6 +69,12 @@ class DSV41Config:
             raise ValueError("compress_ratios shorter than n_layers")
 
     # ------------------------------------------------------------ layer kinds
+    def layers(self) -> tuple[int, ...]:
+        return self.layer_ids or tuple(range(self.n_layers))
+
+    def has(self, i: int) -> bool:
+        return i in self.layers()
+
     def ratio(self, i: int) -> int:
         return self.compress_ratios[i]
 
@@ -74,7 +82,7 @@ class DSV41Config:
         """The KV-source layer whose compressed cache layer ``i`` reads (None: window only)."""
         if not self.ratio(i):
             return None
-        src = [s for s in self.kv_sources if s <= i and s < self.n_layers]
+        src = [s for s in self.kv_sources if s <= i and self.has(s)]
         if not src or self.ratio(src[-1]) != self.ratio(i):
             raise ValueError(f"layer {i} (ratio {self.ratio(i)}) has no KV source with its ratio")
         return src[-1]
@@ -82,19 +90,19 @@ class DSV41Config:
     def index_source_of(self, i: int) -> int | None:
         if not self.ratio(i):
             return None
-        src = [s for s in self.index_sources if s <= i and s < self.n_layers]
+        src = [s for s in self.index_sources if s <= i and self.has(s)]
         if not src:
             raise ValueError(f"layer {i} has no index source")
         return src[-1]
 
     def is_kv_source(self, i: int) -> bool:
-        return i in self.kv_sources and i < self.n_layers
+        return i in self.kv_sources and self.has(i)
 
     def is_index_source(self, i: int) -> bool:
-        return i in self.index_sources and i < self.n_layers
+        return i in self.index_sources and self.has(i)
 
     def uses_candidates(self, i: int) -> bool:
-        return self.is_index_source(i) and 0 <= self.candidate_source < i
+        return self.is_index_source(i) and 0 <= self.candidate_source < i and self.has(self.candidate_source)
 
     def is_candidate_source(self, i: int) -> bool:
         return self.is_index_source(i) and i == self.candidate_source

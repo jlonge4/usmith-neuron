@@ -21,6 +21,8 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
+from engines.deepseek_v4_1_flash.kernels.scope import nm
+
 P = 128
 
 
@@ -38,17 +40,17 @@ def ds_experts_decode_sb(xn, idx, wt, w13, w2, limit: float = 10.0, tag: str = "
     G = 2 * I
     HB = 512
     assert H % P == 0 and K * G <= HB and K % 2 == 0 and 2 * I <= P
-    out = nl.ndarray((B, H), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_out")
-    xT = nl.ndarray((P, B * J), dtype=xn.dtype, buffer=nl.sbuf, name=f"{tag}_xT")  # column b*J + j: h = p*J + j
+    out = nl.ndarray((B, H), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_out"))
+    xT = nl.ndarray((P, B * J), dtype=xn.dtype, buffer=nl.sbuf, name=nm(f"{tag}_xT"))  # column b*J + j: h = p*J + j
     nisa.dma_copy(dst=xT, src=xn.ap(pattern=[[J, P], [H, B], [1, J]], offset=0))  # dma-lint: allowed (B * 10 KB total)
-    ids = nl.ndarray((1, B * K), dtype=nl.int32, buffer=nl.sbuf, name=f"{tag}_ids")
+    ids = nl.ndarray((1, B * K), dtype=nl.int32, buffer=nl.sbuf, name=nm(f"{tag}_ids"))
     nisa.dma_copy(dst=ids, src=idx.reshape((1, B * K)))
-    afs = nl.ndarray((1, B * K), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_afs")
+    afs = nl.ndarray((1, B * K), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_afs"))
     nisa.dma_copy(dst=afs, src=wt.reshape((1, B * K)))
 
     for b in range(B):
         t = f"{tag}_r{b}"
-        wgu = nl.ndarray((P, K * J * G), dtype=w13.dtype, buffer=nl.sbuf, name=f"{t}_wgu")
+        wgu = nl.ndarray((P, K * J * G), dtype=w13.dtype, buffer=nl.sbuf, name=nm(f"{t}_wgu"))
         for q in range(K):
             e_sb = ids[0:1, b * K + q:b * K + q + 1]
             nisa.dma_copy(dst=wgu[0:P, q * J * G:(q + 1) * J * G],  # dma-lint: allowed
@@ -56,7 +58,7 @@ def ds_experts_decode_sb(xn, idx, wt, w13, w2, limit: float = 10.0, tag: str = "
                           **_hw_queue(q))
         wds = []
         for pr in range(K // 2):
-            wd = nl.ndarray((2 * I, H), dtype=w2.dtype, buffer=nl.sbuf, name=f"{t}_wd{pr}")
+            wd = nl.ndarray((2 * I, H), dtype=w2.dtype, buffer=nl.sbuf, name=nm(f"{t}_wd{pr}"))
             for s2 in range(2):
                 e_sb = ids[0:1, b * K + 2 * pr + s2:b * K + 2 * pr + s2 + 1]
                 nisa.dma_copy(dst=wd[s2 * I:(s2 + 1) * I, 0:H],  # dma-lint: allowed
@@ -70,26 +72,26 @@ def ds_experts_decode_sb(xn, idx, wt, w13, w2, limit: float = 10.0, tag: str = "
                            accumulate=j > 0)
         acts = []
         for pr in range(K // 2):
-            act = nl.ndarray((1, 2 * I), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{t}_act{pr}")
+            act = nl.ndarray((1, 2 * I), dtype=nl.bfloat16, buffer=nl.sbuf, name=nm(f"{t}_act{pr}"))
             for s2 in range(2):
                 q = 2 * pr + s2
                 c0 = q * G
-                gs = nl.ndarray((1, I), dtype=nl.float32, buffer=nl.sbuf, name=f"{t}_gs{q}")
+                gs = nl.ndarray((1, I), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{t}_gs{q}"))
                 nisa.tensor_scalar(gs, gu[0:1, c0:c0 + I], op0=nl.minimum, operand0=limit)
                 nisa.activation(gs, op=nl.silu, data=gs)
                 nisa.tensor_scalar(gs, gs, op0=nl.multiply, operand0=afs[0:1, b * K + q:b * K + q + 1])
-                up = nl.ndarray((1, I), dtype=nl.float32, buffer=nl.sbuf, name=f"{t}_up{q}")
+                up = nl.ndarray((1, I), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{t}_up{q}"))
                 nisa.tensor_scalar(up, gu[0:1, c0 + I:c0 + G], op0=nl.minimum, operand0=limit,
                                    op1=nl.maximum, operand1=-limit)
                 nisa.tensor_tensor(act[0:1, s2 * I:(s2 + 1) * I], gs, up, nl.multiply)
             tp = nl.ndarray((2 * I, 1), dtype=nl.bfloat16, buffer=nl.psum)
             nisa.nc_transpose(dst=tp, data=act)
-            aT = nl.ndarray((2 * I, 1), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{t}_aT{pr}")
+            aT = nl.ndarray((2 * I, 1), dtype=nl.bfloat16, buffer=nl.sbuf, name=nm(f"{t}_aT{pr}"))
             nisa.tensor_copy(dst=aT, src=tp)
             acts.append((aT, wds[pr]))
         # engine ops may write a 1-partition slice only at partition 0/32/64/96, so row b > 0 is built
         # on partition 0 and placed by one SBUF DMA
-        row = out if b == 0 else nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf, name=f"{t}_row")
+        row = out if b == 0 else nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{t}_row"))
         for h0 in range(0, H, HB):
             ps = nl.ndarray((1, HB), dtype=nl.float32, buffer=nl.psum)
             for k, (aT, wd) in enumerate(acts):

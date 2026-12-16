@@ -65,7 +65,7 @@ def test_compress_decode(layer, n, nvalid):
     if ratio > 1:
         kw.update(wgate=wg, c_kv=st_kv.copy(), c_score=st_sc.copy())
     if owns:
-        kw.update(wk=wk, knorm=kn, idxkT=np.ascontiguousarray(idxk.transpose(0, 2, 1)))
+        kw.update(wk=wk, knorm=kn, idxk=idxk.copy())
     outs = nki.simulate(ds_compress_decode)(x, wkv, cn, pos, slots, nv, c, s, ckv.copy(), **kw)
     outs = [f(o) for o in outs]
     # reference: Compressor.forward + index-key append, on fp32 copies of the caches
@@ -73,8 +73,6 @@ def test_compress_decode(layer, n, nvalid):
     reads = [f(x), f(wkv)] + ([wg] if ratio > 1 else []) + [cn] + ([f(wk), kn] if owns else []) + [pos, slots, nv]
     a = {"ratio": ratio, "owns_k": owns, "eps": C.eps, "rd": C.rope_dim, **_rope_attrs(C, layer)}
     exp = get("ds_compress").ref(a, reads, exp)
-    if owns:
-        outs[1] = outs[1].transpose(0, 2, 1)
     # rows of an open group write their (unused) next entry p // r; the reference leaves it alone
     written, scratch = [], []
     for r in range(nvalid):

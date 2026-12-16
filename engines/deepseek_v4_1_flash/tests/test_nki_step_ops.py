@@ -1,0 +1,103 @@
+"""Step-op kernels (kernels/step_ops.py) and the program-layout paths of hc_mix / engram gather, in
+nki.simulate against the refs."""
+import numpy as np
+import pytest
+
+nki = pytest.importorskip("nki", reason="needs NKI (the Neuron SDK, or the NKI CPU simulator)")
+import ml_dtypes
+
+from engines.deepseek_v4_1_flash import ref_kernels  # noqa: F401  (registers the ds_* refs)
+from engines.deepseek_v4_1_flash import ref_math as M
+from engines.deepseek_v4_1_flash.config import DSV41_FLASH as C
+from engines.deepseek_v4_1_flash.kernels import step_ops as S
+from engines.deepseek_v4_1_flash.kernels.engram import ds_engram_gather
+from engines.deepseek_v4_1_flash.kernels.hc_mix import ds_hc_mix
+from usmith.kernels.registry import get
+
+BF = ml_dtypes.bfloat16
+f = lambda a: np.asarray(a, np.float32)
+
+
+@pytest.mark.parametrize("layer", [0, 2])
+@pytest.mark.parametrize("shift", [0, -1])
+def test_rope_cs(layer, shift):
+    rng = np.random.default_rng(layer)
+    pos = np.concatenate([[0, 1, 2, 8191, 65535], rng.integers(0, 8192, 27)]).astype(np.int32)
+    fr = M.layer_rope(C, layer)
+    c, s = nki.simulate(S.ds_rope_cs)(pos, freqs=tuple(float(x) for x in fr), shift=shift)
+    ec, es = M.rope_cos_sin(fr, pos + shift)
+    assert np.abs(f(c) - ec).max() < 2e-6 and np.abs(f(s) - es).max() < 2e-6
+
+
+@pytest.mark.parametrize("dt", [np.float32, BF])
+@pytest.mark.parametrize("n", [1, 32])
+def test_hc_mix_program_layout(dt, n):
+    rng = np.random.default_rng(n)
+    hc, D = C.hc, C.dim
+    x = rng.standard_normal((n, hc, D)).astype(BF)
+    fn = (rng.standard_normal((24, hc * D)) * 0.01).astype(dt)
+    sc = np.array([0.5, 0.7, 0.9], np.float32)
+    base = (rng.standard_normal(24) * 0.1).astype(np.float32)
+    outs = nki.simulate(ds_hc_mix)(x, fn, sc, base, iters=20, hc_eps=1e-6, norm_eps=C.eps, mix_major=True)
+    refs = get("ds_hc_mix").ref({"iters": 20, "hc_eps": 1e-6, "eps": C.eps}, [f(x), f(fn), sc, base], None)
+    for y, e in zip(outs, refs):
+        assert np.linalg.norm(f(y) - e) / np.linalg.norm(e) < 1e-4
+
+
+def test_engram_gather_int_row0():
+    rng = np.random.default_rng(3)
+    R, r0 = 1 << 20, 300_000_001
+    table = rng.standard_normal((R, C.engram_dim)).astype(ml_dtypes.float8_e4m3)
+    ids = rng.integers(r0 - 1000, r0 + R + 1000, (8, C.n_hash_cols)).astype(np.int32)
+    ids[0, :4] = [r0, r0 + R - 1, r0 - 1, r0 + R]
+    y = f(nki.simulate(ds_engram_gather)(ids, table, r0))
+    ref, = get("ds_engram_gather").ref({"row_first": r0}, [ids, table], None)
+    assert np.array_equal(y, ref)
+
+
+@pytest.mark.parametrize("n", [1, 32])
+def test_embed_hc(n):
+    rng = np.random.default_rng(n)
+    tab = rng.standard_normal((C.vocab, C.dim)).astype(BF)
+    tok = rng.integers(0, C.vocab, n).astype(np.int32)
+    tok[0] = C.vocab - 1
+    y = f(nki.simulate(S.ds_embed_hc)(tok, tab, hc=C.hc))
+    ref, = get("ds_embed_hc").ref({"hc": C.hc}, [tok, tab], None)
+    assert np.array_equal(y, ref)
+
+
+@pytest.mark.parametrize("n", [1, 32, 200])
+def test_swiglu(n):
+    rng = np.random.default_rng(n)
+    gu = (rng.standard_normal((n, 72)) * 6).astype(BF)
+    y = f(nki.simulate(S.ds_swiglu)(gu, limit=10.0))
+    ref, = get("ds_swiglu").ref({"limit": 10.0}, [f(gu)], None)
+    assert np.linalg.norm(y - ref) / np.linalg.norm(ref) < 4e-3
+
+
+@nki.jit
+def _argmax_k(x):
+    out = S.nl.ndarray((x.shape[0],), dtype=S.nl.int32, buffer=S.nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    S._argmax_into(x, out, "t")
+    return out
+
+
+@nki.jit
+def _add_k(a, b):
+    out = S.nl.ndarray(a.shape, dtype=S.nl.bfloat16, buffer=S.nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    S._add_into(a, b, out, "t")
+    return out
+
+
+@pytest.mark.parametrize("n", [1, 32])
+def test_argmax_add(n):
+    rng = np.random.default_rng(n)
+    lg = rng.standard_normal((n, C.vocab)).astype(BF)
+    lg[0, 129279] = 50.0
+    if n > 1:
+        lg[1, 7] = lg[1, 9000] = 60.0  # tie: the first index wins
+    y = np.asarray(nki.simulate(_argmax_k)(lg))
+    assert np.array_equal(y, np.argmax(f(lg), -1))
+    a, b = rng.standard_normal((n, 5120)).astype(BF), rng.standard_normal((n, 5120)).astype(BF)
+    z = f(nki.simulate(_add_k)(a, b))
+    assert np.abs(z - (f(a) + f(b)).astype(BF).astype(np.float32)).max() == 0

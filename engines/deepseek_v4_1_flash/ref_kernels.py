@@ -505,7 +505,7 @@ _reg("ds_swiglu",
 
 # ------------------------------------------------------------------ engram
 def _engram_gather_ref(a, ins, outs):
-    ids, table = ins
+    ids, table = ins[0], ins[1]  # ins[2] (engram_row0, a per-rank input) carries row_first on device
     r0 = a["row_first"]
     R, d = table.shape
     n, c = ids.shape
@@ -517,7 +517,7 @@ def _engram_gather_ref(a, ins, outs):
 
 
 _reg("ds_engram_gather",
-     infer=lambda a, ids, t: [((ids[0][0], ids[0][1] * t[0][1]), "bf16")],
+     infer=lambda a, ids, t, *row0: [((ids[0][0], ids[0][1] * t[0][1]), "bf16")],
      ref=_engram_gather_ref,
      cost=lambda a, ins, outs: rl.OpCost("ds_engram_gather", 0.0, [
          rl.Transfer("rows (this rank's share)", (B[ins[1][1]] + 1 / 32) * ins[1][0][1] *

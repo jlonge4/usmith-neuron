@@ -12,6 +12,8 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
+from engines.deepseek_v4_1_flash.kernels.scope import nm
+
 from engines.deepseek_v4_1_flash.kernels.quant import qdq
 
 P = 128
@@ -22,10 +24,10 @@ def _rope_tail(x, tt: int, d: int, rd: int, cos, sin, inverse: bool, tag: str):
     h = rd // 2
     re = x.ap(pattern=[[d, tt], [2, h]], offset=d - rd)
     im = x.ap(pattern=[[d, tt], [2, h]], offset=d - rd + 1)
-    a = nl.ndarray((tt, h), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_a")
-    b = nl.ndarray((tt, h), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_b")
-    r0 = nl.ndarray((tt, h), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_r0")
-    i0 = nl.ndarray((tt, h), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_i0")
+    a = nl.ndarray((tt, h), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_a"))
+    b = nl.ndarray((tt, h), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_b"))
+    r0 = nl.ndarray((tt, h), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_r0"))
+    i0 = nl.ndarray((tt, h), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_i0"))
     nisa.tensor_copy(dst=r0, src=re)
     nisa.tensor_copy(dst=i0, src=im)
     # re' = re c - im s ; im' = re s + im c   (inverse: s -> -s)
@@ -42,8 +44,8 @@ def _fp8_qdq(x, tt: int, d: int, block: int, tag: str):
 
 
 def _load_cs(cos, sin, r0: int, tt: int, h: int, tag: str):
-    c = nl.ndarray((tt, h), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_c")
-    s = nl.ndarray((tt, h), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_s")
+    c = nl.ndarray((tt, h), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_c"))
+    s = nl.ndarray((tt, h), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_s"))
     nisa.dma_copy(dst=c, src=cos[r0:r0 + tt, 0:h])
     nisa.dma_copy(dst=s, src=sin[r0:r0 + tt, 0:h])
     return c, s
@@ -59,20 +61,20 @@ def ds_kv_new(kv, w, cos, sin, eps: float = 1e-20):
     for r0 in range(0, n, P):
         tt = min(P, n - r0)
         g = f"r{r0}"
-        x = nl.ndarray((tt, d), dtype=nl.float32, buffer=nl.sbuf, name=f"{g}_x")
+        x = nl.ndarray((tt, d), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_x"))
         nisa.dma_copy(dst=x, src=kv[r0:r0 + tt, 0:d])
-        sq = nl.ndarray((tt, d), dtype=nl.float32, buffer=nl.sbuf, name=f"{g}_sq")
-        red = nl.ndarray((tt, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"{g}_red")
+        sq = nl.ndarray((tt, d), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_sq"))
+        red = nl.ndarray((tt, 1), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_red"))
         nisa.activation_reduce(sq, op=nl.square, data=x, reduce_op=nl.add, reduce_res=red)
         nisa.activation(red, op=nl.rsqrt, data=red, scale=1.0 / d, bias=eps)
         nisa.tensor_scalar(x, x, op0=nl.multiply, operand0=red)
-        wt = nl.ndarray((tt, d), dtype=nl.float32, buffer=nl.sbuf, name=f"{g}_w")
+        wt = nl.ndarray((tt, d), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_w"))
         nisa.dma_copy(dst=wt, src=w.ap(pattern=[[0, tt], [1, d]], offset=0))
         nisa.tensor_tensor(x, x, wt, nl.multiply)
         c, s = _load_cs(cos, sin, r0, tt, h, g)
         _rope_tail(x, tt, d, 2 * h, c, s, False, f"{g}_rp")
         _fp8_qdq(x, tt, d, 32, f"{g}_q")
-        y = nl.ndarray((tt, d), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{g}_yb")
+        y = nl.ndarray((tt, d), dtype=nl.bfloat16, buffer=nl.sbuf, name=nm(f"{g}_yb"))
         nisa.tensor_copy(dst=y, src=x)
         nisa.dma_copy(dst=out[r0:r0 + tt, 0:d], src=y)
     return out
@@ -90,10 +92,10 @@ def ds_rope_heads(x, cos, sin, d: int = 512):
         g = f"r{r0}"
         c, s = _load_cs(cos, sin, r0, tt, h, g)
         for hh in range(hq):
-            xs = nl.ndarray((tt, d), dtype=nl.float32, buffer=nl.sbuf, name=f"{g}h{hh}_x")
+            xs = nl.ndarray((tt, d), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}h{hh}_x"))
             nisa.dma_copy(dst=xs, src=x[r0:r0 + tt, hh * d:(hh + 1) * d])
             _rope_tail(xs, tt, d, 2 * h, c, s, False, f"{g}h{hh}_rp")
-            y = nl.ndarray((tt, d), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{g}h{hh}_y")
+            y = nl.ndarray((tt, d), dtype=nl.bfloat16, buffer=nl.sbuf, name=nm(f"{g}h{hh}_y"))
             nisa.tensor_copy(dst=y, src=xs)
             nisa.dma_copy(dst=out.reshape((n, hq * d))[r0:r0 + tt, hh * d:(hh + 1) * d], src=y)
     return out
@@ -110,11 +112,11 @@ def ds_o_post(o, cos, sin):
         g = f"r{r0}"
         c, s = _load_cs(cos, sin, r0, tt, h, g)
         for hh in range(hq):
-            xs = nl.ndarray((tt, d), dtype=nl.float32, buffer=nl.sbuf, name=f"{g}h{hh}_x")
+            xs = nl.ndarray((tt, d), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}h{hh}_x"))
             nisa.dma_copy(dst=xs, src=o.reshape((n, hq * d))[r0:r0 + tt, hh * d:(hh + 1) * d])
             _rope_tail(xs, tt, d, 2 * h, c, s, True, f"{g}h{hh}_rp")
             _fp8_qdq(xs, tt, d, 32, f"{g}h{hh}_q")
-            y = nl.ndarray((tt, d), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{g}h{hh}_y")
+            y = nl.ndarray((tt, d), dtype=nl.bfloat16, buffer=nl.sbuf, name=nm(f"{g}h{hh}_y"))
             nisa.tensor_copy(dst=y, src=xs)
             nisa.dma_copy(dst=out[r0:r0 + tt, hh * d:(hh + 1) * d], src=y)
     return out

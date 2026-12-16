@@ -14,6 +14,8 @@ from __future__ import annotations
 import nki.isa as nisa
 import nki.language as nl
 
+from engines.deepseek_v4_1_flash.kernels.scope import nm
+
 RNE = 12582912.0  # 1.5 * 2^23
 EXP_MASK = -8388608  # 0xFF800000: sign + exponent bits
 
@@ -50,28 +52,28 @@ def qdq(x, tt: int, d: int, block: int, fmt: str, scale: str, tag: str):
     round_fp8(amax / 6))."""
     nb = d // block
     vmax, mbits, min_step = (448.0, 3, 2.0 ** -9) if fmt == "fp8" else (6.0, 1, 0.5)
-    ax = nl.ndarray((tt, d), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_ax")
+    ax = nl.ndarray((tt, d), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_ax"))
     nisa.activation(ax, op=nl.abs, data=x)
-    am = nl.ndarray((tt, nb), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_am")
+    am = nl.ndarray((tt, nb), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_am"))
     nisa.tensor_reduce(dst=am, data=ax.reshape((tt, nb, block)), op=nl.maximum, axis=2)
     if fmt == "fp8":
         lo = 1e-4
     else:
         lo = vmax * (2.0 ** -9 if scale == "e4m3" else 2.0 ** -126)
     nisa.tensor_scalar(am, am, op0=nl.maximum, operand0=lo, op1=nl.multiply, operand1=1.0 / vmax)
-    sc = nl.ndarray((tt, nb), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_sc")
-    tmp = nl.ndarray((tt, nb), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_tmp")
+    sc = nl.ndarray((tt, nb), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_sc"))
+    tmp = nl.ndarray((tt, nb), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_tmp"))
     if scale == "e8m0":
         ceil_pow2(sc, am, tmp)
     else:  # e4m3 scale: round amax / 6 on the e4m3fn grid
-        rt = nl.ndarray((tt, nb), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_rt")
+        rt = nl.ndarray((tt, nb), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_rt"))
         nisa.tensor_copy(dst=sc, src=am)
         round_grid(sc, tmp, rt, 3, 2.0 ** -9)
-    inv = nl.ndarray((tt, nb), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_inv")
+    inv = nl.ndarray((tt, nb), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_inv"))
     nisa.reciprocal(dst=inv, data=sc)
-    y = nl.ndarray((tt, block), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_y")
-    st = nl.ndarray((tt, block), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_st")
-    rst = nl.ndarray((tt, block), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_rst")
+    y = nl.ndarray((tt, block), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_y"))
+    st = nl.ndarray((tt, block), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_st"))
+    rst = nl.ndarray((tt, block), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_rst"))
     for b in range(nb):
         xb = x[0:tt, b * block:(b + 1) * block]
         nisa.tensor_scalar(y, xb, op0=nl.multiply, operand0=inv[0:tt, b:b + 1], op1=nl.minimum, operand1=vmax)
