@@ -157,8 +157,8 @@ def ds_compress_decode(x, wkv, c_norm, pos, slots, nvalid, cos_c, sin_c, ckv, wg
             # entry i is this row's when p % r == i (old state may predate this step's store)
             mi = nl.ndarray((n, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"mi{i}")
             nisa.tensor_scalar(mi, pmf, op0=nl.equal, operand0=float(i))
-            for old, new in ((ko, kv), (so_, sc)):
-                dif = nl.ndarray((n, d), dtype=nl.float32, buffer=nl.sbuf, name=f"df{i}_{len(ks)}{len(ss)}{id(old) % 7}")
+            for w_, (old, new) in enumerate(((ko, kv), (so_, sc))):
+                dif = nl.ndarray((n, d), dtype=nl.float32, buffer=nl.sbuf, name=f"df{i}_{w_}")
                 nisa.tensor_tensor(dif, new, old, nl.subtract)
                 nisa.scalar_tensor_tensor(dst=old, data=dif, op0=nl.multiply, operand0=mi, op1=nl.add, operand1=old)
             ks.append(ko)
