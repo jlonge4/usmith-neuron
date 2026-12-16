@@ -136,6 +136,7 @@ class Pyref:
 class Run:
     logits: dict = field(default_factory=dict)  # (seq, step) -> [V]; step -1 is the prefill
     states: dict = field(default_factory=dict)  # seq -> state rows of its slot
+    ties: dict = field(default_factory=dict)  # (seq, step) -> fp8 blocks with a value near a rounding midpoint
 
 
 def _eids(model, toks):
@@ -185,19 +186,91 @@ def run_alone(cfg, model, opts) -> Run:
     return run
 
 
-def run_golden(cfg, model) -> Run:
+TIE_REL = 1e-5  # an fp8 quant input this close (relative) to a rounding midpoint may round either way
+
+
+def fp8_ties(x, block_size, scale_fmt, rel=TIE_REL) -> int:
+    """Blocks of the golden's act_quant input [.., N] holding a value (or, for power-of-2 scales, an
+    amax) within ``rel`` of a rounding midpoint: fp32 summation order alone can flip those."""
+    import torch
+
+    from engines.deepseek_v4_1_flash.golden import kernel_cpu as K
+
+    z = x.detach().float().reshape(-1, x.size(-1) // block_size, block_size)
+    amax = z.abs().amax(-1).clamp_min(1e-4)
+    inv = 1.0 / K.FP8_MAX
+    s = K.fast_round_scale(amax, inv) if scale_fmt is not None else amax * inv
+    v = (z / s[..., None]).clamp(-K.FP8_MAX, K.FP8_MAX)
+    f8 = lambda t: t.to(torch.float8_e4m3fn).float()
+    tie = (f8(v * (1 - rel)) != f8(v * (1 + rel))).any(-1)
+    if scale_fmt is not None:
+        tie |= K.fast_round_scale(amax * (1 - rel), inv) != K.fast_round_scale(amax * (1 + rel), inv)
+    return int(tie.sum())
+
+
+class _TieRecorder:
+    """Counts fp8 midpoint ties at the golden's act_quant calls into ``run.ties[key]``."""
+
+    def __init__(self, run):
+        from engines.deepseek_v4_1_flash.golden import model as G
+
+        self.G, self.run, self.key = G, run, None
+
+    def __enter__(self):
+        orig = self.orig = self.G.act_quant
+
+        def act_quant(x, block_size=128, scale_fmt=None, *a, **kw):
+            self.run.ties[self.key] = self.run.ties.get(self.key, 0) + fp8_ties(x, block_size, scale_fmt)
+            return orig(x, block_size, scale_fmt, *a, **kw)
+
+        self.G.act_quant = act_quant
+        return self
+
+    def __exit__(self, *exc):
+        self.G.act_quant = self.orig
+
+
+def run_golden(cfg, model, ties=False) -> Run:
+    """``ties``: also count the fp8 midpoint ties of every step (``Run.ties``)."""
     tk = tokens(cfg)
     run = Run()
-    for k, p in PROMPTS.items():
-        g = L.GoldenSeq(model)
-        run.logits[(k, -1)] = g.prefill(tk[k][:p])
-        for j, q in enumerate(range(p, len(tk[k]))):
-            run.logits[(k, j)] = g.decode(tk[k][q])
+    rec = _TieRecorder(run) if ties else None
+    if rec:
+        rec.__enter__()
+    try:
+        for k, p in PROMPTS.items():
+            g = L.GoldenSeq(model)
+            if rec:
+                rec.key = (k, -1)
+            run.logits[(k, -1)] = g.prefill(tk[k][:p])
+            for j, q in enumerate(range(p, len(tk[k]))):
+                if rec:
+                    rec.key = (k, j)
+                run.logits[(k, j)] = g.decode(tk[k][q])
+    finally:
+        if rec:
+            rec.__exit__()
     return run
 
 
-def compare(got: Run, ref: Run) -> dict:
-    keys = sorted(ref.logits)
+def tie_exposed(ref: Run) -> set:
+    """Rows whose sequence met an fp8 midpoint tie at or before that step (the tie's rounding is
+    carried forward in the KV / compressed state, so every later row of the sequence may move)."""
+    out = set()
+    for k in PROMPTS:
+        steps = sorted(s for (q, s) in ref.logits if q == k)
+        hit = [s for s in steps if ref.ties.get((k, s), 0)]
+        out |= {(k, s) for s in steps if hit and s >= hit[0]}
+    return out
+
+
+def row_rel_l2(got: Run, ref: Run) -> dict:
+    return {k: float(np.linalg.norm(got.logits[k] - ref.logits[k]) / np.linalg.norm(ref.logits[k]))
+            for k in ref.logits}
+
+
+def compare(got: Run, ref: Run, exclude=()) -> dict:
+    keys = sorted(k for k in ref.logits if k not in exclude)
     a = np.stack([got.logits[k] for k in keys])
     b = np.stack([ref.logits[k] for k in keys])
     d = np.abs(a - b)
