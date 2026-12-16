@@ -17,3 +17,7 @@ Chip- and SDK-level facts measured on `trn2.3xlarge` (Neuron SDK 2.34, NKI 0.8).
 | 8-rank 8 KB all-reduce: 8-11 us idle, 21-33 us when weight DMAs run concurrently. HBM store+reload of an 8 KB tile costs ~15 us on critical path. | 4-layer TP8 profile, 2026-12-11 |
 | DMA lint cutoffs (`usmith/hw.py: TRN2_LNC1/LNC2`): `min_dma_row_bytes=512`, `min_dma_bulk_bytes=64 KiB`, `max_static_dmas=128`. | row-size probe T032, T014 |
 | trn2.48xlarge LNC2, 64 ranks (16 chips), pool-mode nrt_time_tp: a NEFF launch with no collective 0.21 ms; the first in-kernel collective adds about 0.44 ms; each further chained collective about 22 us (all_reduce [1, 5120] fp32, HBM all_gather [1, 2020] bf16, SBUF all_gather [1, 256] bf16) and about 78 us (all_reduce [32, 5120] fp32). A thread spawned per rank per call adds about 32 us per rank, serially (3.4 ms at 64). | collective probe f0563b8, 2026-12-16 |
+
+- Compiler (neuronx-cc via `nki` on the device host, 2026-12-16): `nisa.tensor_tensor(..., nl.divide)` is
+  rejected on float tiles ("op=divide is only supported on integer tiles ... Multiply by the reciprocal of
+  the divisor instead"), while the NKI CPU simulator computes it. `usmith lint` now flags it (isa_lint).

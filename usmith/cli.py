@@ -15,7 +15,7 @@
   usmith pareto   results.jsonl ... --engine usmith --baselines vllm-neuron sglang-neuron
   usmith orient   [CAMPAIGN]                     compact boot/post-compaction briefing (status + all tactics)
   usmith refs     status|mark CAMPAIGN ...       project-init reference-library inspection gate
-  usmith lint     PATHS...                       static LNC1 HBM-pair and DMA-count/row-size kernel lints
+  usmith lint     PATHS...                       static HBM-pair, DMA-count/row-size and device-only ISA kernel lints
   usmith hook     session-start|pre-edit|...     Claude Code mechanical hook entrypoint
   usmith law      ...                            Level-3 closed-form serving law (dense & MoE)
   usmith sweep    ...                            CPU discrete-event scheduler sweep

@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..hw import TRN2_LNC1, Hardware, get_hardware
-from . import hbm_lint
+from . import hbm_lint, isa_lint
 
 DMA_FUNCS = {"dma_copy", "dma_transpose", "load", "store"}
 RANGE_FUNCS = {"range", "affine_range", "sequential_range", "static_range"}
@@ -406,6 +406,7 @@ def inspect_paths(paths: list[str | Path], *, hw: Hardware | None = None, max_dm
     for f in files:
         if check_hbm:
             errs.extend(hbm_lint.check_file(f))
+        errs.extend(isa_lint.check_file(f))
         if check_dma:
             fdims = {**dims_from_files(f), **(dims or {})}
             rep = analyze(f.read_text(), str(f), hw=hw, max_dmas=max_dmas, min_row_bytes=min_row_bytes,

@@ -262,3 +262,34 @@ def test_lint_dims_files_stop_at_repo_root(tmp_path):
     (repo / ".git").mkdir(parents=True)
     (repo / "k").mkdir()
     assert dma_lint.dims_from_files(repo / "k" / "x.py") == {}
+
+
+def test_isa_lint_flags_float_tensor_tensor_divide():
+    from usmith.graph import isa_lint
+
+    bad = """
+import nki.isa as nisa
+import nki.language as nl
+def k(a, b, c):
+    nisa.tensor_tensor(a, b, c, nl.divide)
+    nisa.tensor_tensor(dst=a, data1=b, data2=c, op=nl.divide)
+"""
+    assert len(isa_lint.violations(bad)) == 2
+    good = """
+import nki.isa as nisa
+import nki.language as nl
+def k(a, b, c, i):
+    nisa.reciprocal(dst=c, data=c)
+    nisa.tensor_tensor(a, b, c, nl.multiply)
+    nisa.tensor_scalar(a, b, op0=nl.divide, operand0=2.0)
+    nisa.tensor_tensor(i, i, i, nl.divide)  # isa-lint: allowed (int32 tiles)
+"""
+    assert isa_lint.violations(good) == []
+
+
+def test_isa_lint_runs_in_usmith_lint(tmp_path):
+    f = tmp_path / "k.py"
+    f.write_text("import nki.isa as nisa\nimport nki.language as nl\n"
+                 "def k(a, b, c):\n    nisa.tensor_tensor(a, b, c, op=nl.divide)\n")
+    errs, _ = dma_lint.inspect_paths([f])
+    assert any("op=divide" in e for e in errs)
