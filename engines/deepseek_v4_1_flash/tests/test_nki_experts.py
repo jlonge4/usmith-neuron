@@ -1,5 +1,7 @@
 """Routed experts TP decode (kernels/experts.py) in nki.simulate at LNC2 TP64 per-rank shapes:
-384 experts x 36 intermediate columns, H 5120, top-6, fp8 weights (values inside trn2 e4m3's +-240)."""
+384 experts x 36 intermediate columns, H 5120, top-6, fp8 weights (values inside trn2 e4m3's +-240).
+ds_experts_decode is the h-major kernel (s2 after the down matmul) at B 1 / 8 / 32, with and without the
+per-output-channel scales; ds_experts_decode_v1 (s2 dequantized in SBUF, the T008 builds) at B 1 / 8."""
 import numpy as np
 import pytest
 
@@ -8,7 +10,7 @@ import ml_dtypes
 
 from engines.deepseek_v4_1_flash import ref_kernels  # noqa: F401  (registers the ds_* refs)
 from engines.deepseek_v4_1_flash.config import DSV41_FLASH as C
-from engines.deepseek_v4_1_flash.kernels.experts import ds_experts_decode
+from engines.deepseek_v4_1_flash.kernels.experts import ds_experts_decode, ds_experts_decode_v1
 from usmith.kernels.registry import get
 
 TP = 64
@@ -31,6 +33,7 @@ def weights():
 
 @pytest.mark.parametrize("bsz", [1, 8, 32])
 def test_experts_decode(bsz, weights):
+    """Without scales (s13 = s2 = None): the h-major kernel sums the experts unscaled."""
     rng = np.random.default_rng(bsz)
     w13, w2 = weights
     x = (rng.standard_normal((bsz, D)) * 0.02).astype(BF)
@@ -46,8 +49,10 @@ def test_experts_decode(bsz, weights):
     assert rel < 1e-2 and mx < 2e-2, (rel, mx)
 
 
-@pytest.mark.parametrize("bsz", [1, 8])
-def test_experts_decode_channel_scales(bsz, weights):
+@pytest.mark.parametrize("bsz,kern", [(1, ds_experts_decode), (8, ds_experts_decode), (32, ds_experts_decode),
+                                      (1, ds_experts_decode_v1), (8, ds_experts_decode_v1)],
+                         ids=["hm-1", "hm-8", "hm-32", "v1-1", "v1-8"])
+def test_experts_decode_channel_scales(bsz, kern, weights):
     """fp8 experts with per-output-channel scales (the checkpoint's FP4 experts requantized at load)."""
     rng = np.random.default_rng(50 + bsz)
     w13, w2 = weights
@@ -56,7 +61,7 @@ def test_experts_decode_channel_scales(bsz, weights):
     x = rng.standard_normal((bsz, D)).astype(BF)
     idx = np.stack([rng.choice(E, K, replace=False) for _ in range(bsz)]).astype(np.int32)
     wt = (rng.random((bsz, K)) * 0.5).astype(np.float32)
-    y = np.asarray(nki.simulate(ds_experts_decode)(x, idx, wt, w13, w2, limit=C.swiglu_limit, s13=s13, s2=s2),
+    y = np.asarray(nki.simulate(kern)(x, idx, wt, w13, w2, limit=C.swiglu_limit, s13=s13, s2=s2),
                    np.float32)
     ref, = get("ds_experts").ref({"e_first": 0, "limit": C.swiglu_limit, "top_k": K},
                                  [x.astype(np.float32), idx, wt, w13.astype(np.float32), w2.astype(np.float32),
