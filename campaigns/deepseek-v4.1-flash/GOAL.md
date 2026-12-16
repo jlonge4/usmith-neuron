@@ -12,8 +12,8 @@ physical cores, 1.5 TB HBM. The work is text only. This CPU phase is done when:
    (decode rows plus one prefill chunk), carrying the per-sequence state of every attention
    kind: sliding window, compressed KV, indexer and candidate blocks. Batched output equals
    each request run alone, and padded chunk rows are inert.
-4. The logits of a 2-4 layer model with random weights match transformers'
-   `DeepseekV41ForCausalLM` text model. The layer selection covers every layer kind:
+4. The logits of a 2-4 layer model with random weights match the model repo's reference forward
+   (`inference/model.py` at revision 314113f8, its tilelang kernels replaced by CPU torch equivalents). The layer selection covers every layer kind:
    - compress ratios 0, 1 and 2;
    - a KV-source layer and a layer that reuses its KV;
    - an indexer-source layer;
