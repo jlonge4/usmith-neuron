@@ -49,3 +49,5 @@
 - T013 (423acec): greedy sample sharded by rank (argmax on the 2020-column shard, all_gather of the
   64 (max, index) pairs, first best rank). Simulated at B 1 / 8 / 32 against np.argmax; predicted 1.75 ms
   for decode_1_L0 (pool, from 2.01 ms).
+- logit match: rows an fp8 midpoint tie can explain are excluded and logged (85a63d3); case A was one tie.
+- T012 measured: decode_1_Lall pool 55.2 to 43.07 ms. T014 (36d8c69): hc_mix blocked matmul and vector Sinkhorn.
