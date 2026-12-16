@@ -9,7 +9,7 @@ import pytest
 nki = pytest.importorskip("nki", reason="needs NKI (the Neuron SDK, or the NKI CPU simulator)")
 import ml_dtypes
 
-from engines.deepseek_v4_1_flash.kernels.collectives import ds_all_gather, ds_all_reduce, ds_reduce_scatter
+from engines.deepseek_v4_1_flash.kernels.collectives import ds_all_gather, ds_all_gather_sb, ds_all_reduce, ds_reduce_scatter
 
 BF = ml_dtypes.bfloat16
 TP = 64
@@ -38,9 +38,10 @@ def test_all_reduce(n, F, dt):
 
 @pytest.mark.parametrize("n", [1, 8, 32])
 @pytest.mark.parametrize("F", [2020, 400, 6])
-def test_all_gather(n, F):
+@pytest.mark.parametrize("k", [ds_all_gather, ds_all_gather_sb], ids=["hbm", "sbuf"])
+def test_all_gather(n, F, k):
     xs = _xs(np.random.default_rng(n + F), (n, F), BF)
-    outs = _run(ds_all_gather, xs)
+    outs = _run(k, xs)
     exp = np.concatenate([f(x) for x in xs], 1)
     for r in (0, 33, TP - 1):
         assert np.array_equal(f(outs[r]), exp), r

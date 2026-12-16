@@ -17,7 +17,8 @@
 
 The decode check feeds one sequence (slot 1) a fixed token stream, one token per step, so both sides see the
 same tokens (teacher forcing) and the states (window ring, compressed KV, index keys, pooling state) carry
-over 256 steps. ``compare`` reports per step the logits' relative L2 distance and whether the argmax agrees.
+over 256 steps. ``compare`` reports per step the logits' relative L2 distance, whether the argmax agrees,
+and the gap (reference logit at its argmax minus at the device's argmax, over the reference logit norm; near 0 = a tie).
 """
 from __future__ import annotations
 
@@ -176,11 +177,15 @@ def compare(a):
         ref = envs[0]["logits"].reshape(-1)
         dev = np.fromfile(Path(a.device_out) / f"step{k}" / "logits.bin", _np_dtype(lt.dtype)).astype(F32).reshape(-1)
         rel = float(np.linalg.norm(dev - ref) / max(np.linalg.norm(ref), 1e-30))
-        rows.append({"step": k, "rel_l2": rel, "argmax_ref": int(ref.argmax()), "argmax_dev": int(dev.argmax())})
+        ia, ib = int(ref.argmax()), int(dev.argmax())
+        # how close the reference's top choice is to the device's: a flip with a gap near 0 is a tie
+        gap = float((ref[ia] - ref[ib]) / max(np.linalg.norm(ref), 1e-30))
+        rows.append({"step": k, "rel_l2": rel, "argmax_ref": ia, "argmax_dev": ib, "gap": gap})
         print(json.dumps(rows[-1]), flush=True)
     agree = np.mean([r["argmax_ref"] == r["argmax_dev"] for r in rows])
     summ = {"steps": steps, "rel_l2_median": float(np.median([r["rel_l2"] for r in rows])),
-            "rel_l2_max": float(max(r["rel_l2"] for r in rows)), "argmax_agree": float(agree)}
+            "rel_l2_max": float(max(r["rel_l2"] for r in rows)), "argmax_agree": float(agree),
+            "flip_gap_max": max([r["gap"] for r in rows if r["argmax_ref"] != r["argmax_dev"]], default=0.0)}
     print(json.dumps(summ))
     Path(a.device_out, "compare.json").write_text(json.dumps({"summary": summ, "steps": rows}, indent=1))
 

@@ -1,7 +1,8 @@
 """DeepSeek-V4.1 collectives in NKI over one TP group (LNC2 TP64, T001), on SBUF tiles (rows on partitions).
 
 ds_all_reduce:      x [n, F] -> sum over ranks      (attention / expert partials, engram row shares)
-ds_all_gather:      x [n, F] -> [n, world * F]      (vocab-parallel logits, engram wkv columns)
+ds_all_gather:      x [n, F] -> [n, world * F]      (vocab-parallel logits, engram wkv columns; one HBM gather)
+ds_all_gather_sb:   the same in SBUF column blocks (the T008 device builds; 8 collectives for the logits)
 ds_reduce_scatter:  x [world * k, F] -> [k, F]      (rank r keeps rows r * k .. (r + 1) * k of the sum; SBUF
                     reduce-scatter supports only the partition dim. The step graph does not use it today.)
 """
@@ -35,11 +36,28 @@ def ds_all_reduce(x, world: int = 64):
     return out
 
 
-GB = 32768  # bytes per partition of one gathered block
+GB = 32768  # bytes per partition of one gathered SBUF block
 
 
 @nki.jit
 def ds_all_gather(x, world: int = 64):
+    """One HBM all-gather (rank-major rows [world * n, F]), then one HBM DMA into [n, world * F] (for n = 1 the
+    gather lands in place). An SBUF gather holds world * F per partition, so a [n, 2020] bf16 logits gather
+    would need 8 collectives of 256 columns (``ds_all_gather_sb``)."""
+    n, F = x.shape
+    out = nl.ndarray((n, world * F), dtype=x.dtype, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    if n == 1:
+        ncc.all_gather(srcs=[x], dsts=[out.reshape((world, F))], replica_group=_group(world), collective_dim=0)
+        return out
+    g = nl.ndarray((world * n, F), dtype=x.dtype, buffer=nl.hbm, name=nm("ag_rows"))  # hbm-lint: allowed (collective destination)
+    ncc.all_gather(srcs=[x], dsts=[g], replica_group=_group(world), collective_dim=0)
+    nisa.dma_copy(dst=out.ap(pattern=[[world * F, n], [F, world], [1, F]], offset=0),
+                  src=g.ap(pattern=[[F, n], [n * F, world], [1, F]], offset=0))
+    return out
+
+
+@nki.jit
+def ds_all_gather_sb(x, world: int = 64):
     """Gathered in column blocks of cb so the SBUF destination [rows, world * cb] stays <= 32 KiB per
     partition (the vocab logits gather is 252 KiB per row), then stored rank-major into [n, world * F]."""
     n, F = x.shape
