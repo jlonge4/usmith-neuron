@@ -59,7 +59,7 @@ The reruns were stopped when the CPU box was retired. Next, on the device host (
 - decode_1_L0 compare, 256 steps: rel L2 median 0.0079, max 0.099, argmax 240/256, no drift.
 
 Gaps, decode_1_L0_1 profile (`profile/`, `profile_map.py`): device 2.93 ms vs 230.9 us entitled (12.7x).
-1. hc_pre / hc_post on one vector lane: 1162 us busy, about 0.5 ms per layer (T012: D on partitions).
+1. hc_pre / hc_post on one vector lane: 1162 us busy (T012 D-major: decode_1_Lall 55.2 -> 43.07 ms, pool).
 2. hc_mix: 1312 us busy (Sinkhorn on one lane, 320 matmuls of 24 columns, a 17 us activation per call).
 3. Argmax over the gathered 129280 logits on one lane: 307 us per step (T013: sharded, about 35 us).
 4. Attention linears: about 255 us busy per layer against a 45 us region floor; fp8 quant 135 us.
@@ -77,7 +77,7 @@ Gaps, decode_1_L0_1 profile (`profile/`, `profile_map.py`): device 2.93 ms vs 23
 
 ## Next
 
-1. Time T012 (hc_apply D-major) and T013 (sharded argmax, 423acec) on decode_1_L0_1 / decode_1_Lall, pool mode.
+1. Time T013 (sharded argmax, 423acec); profile the 40-layer B1 NEFF (T012 got -12 of -20 ms).
 2. hc_mix (gap 2); then serve bring-up: serve_manifest, usmith-serve, `usmith bench`.
 
 ## Questions for the human
