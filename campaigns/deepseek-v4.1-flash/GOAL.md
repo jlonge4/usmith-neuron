@@ -1,6 +1,6 @@
 # GOAL: DeepSeek-V4.1-Flash CPU onboarding (NKI simulator + CPU compile)
 
-Campaign `campaigns/deepseek-v4.1-flash/`. The target is a trn2.48xlarge: 16 chips, 64
+Campaign `campaigns/deepseek-v4.1-flash/`. The target is a trn2.48xlarge: 16 chips, 128
 physical cores, 1.5 TB HBM. The work is text only. This CPU phase is done when:
 
 1. Every kernel the engine uses matches its CPU golden in `nki.simulate` at real per-rank
@@ -33,8 +33,8 @@ Step 0 picks the layout from the entitlement floors (`usmith entitle`, `--hardwa
 overrides) before any kernel is written. It records both floors and the choice in TACTICS T001.
 The candidates are:
 
-- LNC2 at TP32;
-- LNC1 at TP64;
+- LNC2 at TP64;
+- LNC1 at TP128;
 - TP or EP for the routed experts, crossed with each of the two above.
 
 Rank the candidates by the decode floor at B=1 and B=32, then by the prefill C=2048 floor. Once
