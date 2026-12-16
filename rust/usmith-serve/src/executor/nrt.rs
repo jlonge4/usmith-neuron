@@ -39,6 +39,10 @@
 //!   `nrt_load_collectives` (device id r of tp) when tp > 1. libnrt then needs
 //!   `NEURON_RT_ROOT_COMM_ID` (single node: `127.0.0.1:62182`, loopback only). Every rank executes
 //!   each step concurrently; rank 0's `next_tokens` is the result.
+//! * Load: the resident tensors and each call's NEFF load on one scoped thread per rank (results kept in
+//!   rank order; every rank finishes call c before any loads call c + 1). `nrt_load_collectives` does not
+//!   wait for its peers: the rollout / timing tools load rank by rank on one thread. `USMITH_SERIAL_LOAD=1`
+//!   restores that serial load. A progress line goes to stderr after the weights and after each program.
 //!
 //! v0 runtime choices that are optimization directions, not settled design:
 //! persistent per-rank threads (`pool::RankPool`; `USMITH_NRTA=1` queues every rank with `nrta_execute_schedule`
@@ -206,6 +210,11 @@ impl DevTensor {
     }
 }
 
+// SAFETY: a DevTensor is a libnrt tensor handle; libnrt's tensor API is thread safe, and the parallel
+// loaders give each rank thread its own rank's tensors (shared resident maps are only read).
+unsafe impl Send for DevTensor {}
+unsafe impl Sync for DevTensor {}
+
 impl Drop for DevTensor {
     fn drop(&mut self) {
         unsafe { nrt_tensor_free(&mut self.ptr) }
@@ -228,6 +237,9 @@ impl TensorSet {
         )
     }
 }
+
+// SAFETY: a tensor set handle is only used by the thread that owns its LoadedNeff at the time.
+unsafe impl Send for TensorSet {}
 
 impl Drop for TensorSet {
     fn drop(&mut self) {
@@ -252,6 +264,30 @@ pub struct LoadedNeff {
     pub owned: HashMap<String, DevTensor>,
     in_set: TensorSet,
     out_set: TensorSet,
+}
+
+// SAFETY: a loaded model is moved from the rank thread that loaded it to the engine; it is executed
+// from one thread at a time (pool / scoped rank threads, see `SendPtr`).
+unsafe impl Send for LoadedNeff {}
+
+/// Run `f(r, items[r])` for every rank, one scoped thread per rank (`USMITH_SERIAL_LOAD=1`: in order on
+/// this thread), and return the results in rank order; the first rank's error wins.
+fn per_rank<I: Send, T: Send>(items: Vec<I>, f: impl Fn(usize, I) -> Result<T> + Sync) -> Result<Vec<T>> {
+    if std::env::var_os("USMITH_SERIAL_LOAD").is_some_and(|v| v == "1") {
+        return items.into_iter().enumerate().map(|(r, it)| f(r, it)).collect();
+    }
+    let f = &f;
+    std::thread::scope(|s| {
+        let hs: Vec<_> = items
+            .into_iter()
+            .enumerate()
+            .map(|(r, it)| s.spawn(move || f(r, it)))
+            .collect();
+        hs.into_iter()
+            .enumerate()
+            .map(|(r, h)| h.join().unwrap_or_else(|_| bail!("rank {r} load thread panicked")))
+            .collect()
+    })
 }
 
 impl LoadedNeff {
@@ -540,10 +576,16 @@ fn load_program(
                 tp
             );
         }
-        let mut ranks = Vec::with_capacity(tp);
-        for (r, res) in resident.iter().enumerate() {
+        let neff = &neffs[&call.neff];
+        let items: Vec<_> = resident
+            .iter()
+            .zip(p.inputs.iter_mut())
+            .zip(p.acts.iter_mut())
+            .map(|((res, inp), act)| (res, inp, act))
+            .collect();
+        let ranks = per_rank(items, |r, (res, inputs, acts)| -> Result<LoadedNeff> {
             let vnc = start_core + r as i32;
-            let mut ln = LoadedNeff::open(&neffs[&call.neff], vnc, r, call_tp).with_context(what)?;
+            let mut ln = LoadedNeff::open(neff, vnc, r, call_tp).with_context(what)?;
             let target = |t: &TensorInfo| {
                 let base = t.name.strip_suffix(MUST_ALIAS_SUFFIX).unwrap_or(&t.name);
                 staged::resolve(call, base, |n| res.contains_key(n), paged)
@@ -552,12 +594,12 @@ fn load_program(
             for t in ln.tensors.iter().filter(|t| t.is_input) {
                 match target(t) {
                     Target::Input(n) => {
-                        if !p.inputs[r].contains_key(&n) {
-                            p.inputs[r].insert(n.clone(), DevTensor::alloc(vnc, t.size, &n)?);
+                        if !inputs.contains_key(&n) {
+                            inputs.insert(n.clone(), DevTensor::alloc(vnc, t.size, &n)?);
                         }
                     }
                     Target::Activation(n) => {
-                        if !p.acts[r].contains_key(&n) {
+                        if !acts.contains_key(&n) {
                             bail!(
                                 "{}: NEFF input {} reads {n}, which no earlier call writes",
                                 what(),
@@ -576,22 +618,22 @@ fn load_program(
                         if reads.contains(&n) {
                             bail!("{}: {n} is both read and written by one call (not aliased)", what());
                         }
-                        if !p.acts[r].contains_key(&n) {
-                            p.acts[r].insert(n.clone(), DevTensor::alloc(vnc, t.size, &n)?);
+                        if !acts.contains_key(&n) {
+                            acts.insert(n.clone(), DevTensor::alloc(vnc, t.size, &n)?);
                         }
                     }
                     Target::Resident(_) => {}
                 }
             }
-            let (inputs, acts) = (&p.inputs[r], &p.acts[r]);
+            let (inputs, acts) = (&*inputs, &*acts);
             ln.bind(vnc, |t, _| match target(t) {
                 Target::Resident(n) => res.get(&n),
                 Target::Input(n) => inputs.get(&n),
                 Target::Activation(n) => acts.get(&n),
             })
             .with_context(what)?;
-            ranks.push(ln);
-        }
+            Ok(ln)
+        })?;
         p.calls.push(ranks);
     }
     if !p.acts[0].contains_key(NEXT_TOKENS) {
@@ -633,8 +675,8 @@ impl NrtExecutor {
         }
         init()?;
 
-        let mut resident = Vec::with_capacity(m.tp);
-        for r in 0..m.tp {
+        let t0 = std::time::Instant::now();
+        let resident = per_rank((0..m.tp).collect(), |r, _| -> Result<HashMap<String, DevTensor>> {
             let vnc = start_core + r as i32;
             let mut ts = HashMap::new();
             for spec in &m.resident {
@@ -654,8 +696,14 @@ impl NrtExecutor {
                 }
                 ts.insert(spec.name.clone(), t);
             }
-            resident.push(ts);
-        }
+            Ok(ts)
+        })?;
+        let gb = m.resident.iter().map(|s| s.bytes).sum::<usize>() as f64 * m.tp as f64 / 1e9;
+        eprintln!(
+            "usmith-serve: resident tensors on {} ranks in {:.1}s ({gb:.1} GB)",
+            m.tp,
+            t0.elapsed().as_secs_f64()
+        );
 
         let mut names: HashMap<usize, String> = HashMap::new();
         for (k, v) in &index {
@@ -665,7 +713,14 @@ impl NrtExecutor {
         }
         let mut programs = Vec::with_capacity(plans.len());
         for (i, plan) in plans.iter().enumerate() {
+            let t0 = std::time::Instant::now();
             programs.push(load_program(&names[&i], plan, &neffs, &resident, start_core)?);
+            eprintln!(
+                "usmith-serve: loaded {} on {} ranks in {:.1}s",
+                names[&i],
+                m.tp,
+                t0.elapsed().as_secs_f64()
+            );
         }
         let reads_ple = programs.iter().any(|p| p.inputs[0].contains_key(PLE_ROWS));
         match (&m.ple, reads_ple) {
