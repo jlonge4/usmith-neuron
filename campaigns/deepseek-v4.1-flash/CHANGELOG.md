@@ -2,6 +2,11 @@
 
 ## 2026-12-16
 
+- First served run on device (usmith-serve, TP64 LNC2, tar 1 decode NEFFs, prefill via decode:1):
+  coherent greedy output; c1 18.1 tok/s per user, TTFT 56.7 s at 1024 in. Parallel rank load:
+  1215 GB resident in 81 s. The a759614 prefill:1024 NEFF fails on device (sb2sb all_gather).
+  Files: `bench/`.
+
 - Human edits to GOAL.md and campaign.yaml for the full trn2.48xlarge core count (128 physical
   cores; candidates LNC2 TP64 and LNC1 TP128), committed alone (319f23b).
 - Golden change, human-approved on 2026-12-16: "just make deepseekv4.1 match torch". transformers
