@@ -120,7 +120,8 @@ class RoofConfig(StrictModel):
     hbm_bw: float | None = Field(default=None, gt=0)
     te_peak: dict[str, float] | None = None
     link_bw: float | None = Field(default=None, gt=0)
-    collective_latency: dict[str, float] | None = None
+    collective_latency: dict[str, float] | None = None  # "op" or "op@world"
+    collective_group: int | None = Field(default=None, gt=0)  # world the plain "op" keys were measured at
     note: str = ""
 
     @field_validator("te_peak", "collective_latency")

@@ -48,11 +48,25 @@ class Hardware:
     # per-collective fixed latency (s) at small message sizes, keyed by op.
     # Small decode collectives are latency-bound, not bandwidth-bound.
     collective_latency: dict = field(default_factory=dict)
+    # Group size the plain-keyed latencies were measured at (None: not recorded, applied to any world).
+    # A latency keyed "op@W" applies to world W only. A plain key measured at another group size is not
+    # applied (the floor falls back to link bandwidth and entitle warns): latency grows with the ring.
+    collective_group: int | None = None
     # Static DMA lint cutoffs for this chip/LNC (methodology/hw/<chip>.md):
     # short contiguous rows below min_dma_row_bytes hurt HBM efficiency on bulk transfers >= min_dma_bulk_bytes.
     min_dma_row_bytes: int = 512
     min_dma_bulk_bytes: int = 64 * 1024
     max_static_dmas: int = 128
+
+    def collective_alpha(self, key: str | None, world: int | None) -> Roof | None:
+        """The fixed latency of collective ``key`` over ``world`` ranks, or None when none applies."""
+        if key is None:
+            return None
+        if world is not None and f"{key}@{world}" in self.collective_latency:
+            return self.collective_latency[f"{key}@{world}"]
+        if key in self.collective_latency and (world is None or self.collective_group in (None, world)):
+            return self.collective_latency[key]
+        return None
 
     def peak(self, dtype: str) -> float:
         try:
@@ -102,7 +116,7 @@ class Hardware:
             lat = dict(hw.collective_latency)
             for op, v in cfg.collective_latency.items():
                 lat[op] = Roof(v, "measured", note)
-            hw = replace(hw, collective_latency=lat)
+            hw = replace(hw, collective_latency=lat, collective_group=cfg.collective_group)
         return hw
 
     def describe(self) -> str:
@@ -158,6 +172,7 @@ TRN2_LNC2 = Hardware(
         "all_gather": Roof(3.3e-6, "measured", "nccom-test all_gather g=4 on_chip, 256 B"),
         "reduce_scatter": Roof(8.5e-6, "measured", "nccom-test reduce_scatter g=4 on_chip, 256 B"),
     },
+    collective_group=4,
     min_dma_row_bytes=512,
     min_dma_bulk_bytes=64 * 1024,
     max_static_dmas=128,
@@ -178,6 +193,7 @@ TRN3_LNC1 = Hardware(
         "all_reduce": Roof(3.7e-6, "measured", "nccom-test all_reduce g=8 on_chip, 256 B"),
         "all_gather": Roof(3.7e-6, "spec", "assumed = all_reduce; no record"),
     },
+    collective_group=8,
     min_dma_row_bytes=512,
     min_dma_bulk_bytes=64 * 1024,
     max_static_dmas=128,

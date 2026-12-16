@@ -347,7 +347,7 @@ def _coll_cost(kind):
         # ring: all-reduce moves 2(n-1)/n of the buffer per rank, all-gather (n-1)/n of the output
         factor = 2 * (tp - 1) / tp if kind == "all_reduce" else (tp - 1)
         return rl.OpCost(kind, 0.0, [rl.Transfer("link bytes", nbytes * factor)], dt, engine="cc",
-                         latency_key=kind)
+                         latency_key=kind, world=tp)
     return cost
 
 
