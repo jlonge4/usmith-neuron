@@ -1,0 +1,59 @@
+T002 fit: per-chip HBM from the tensors each rank's decode B=32 program declares (weights + per-sequence state, 34 slots
+at 8,192-token context) x ranks per chip (LNC2: 4, LNC1: 8). Chip HBM 96 GiB. Activations, NEFF and runtime are not in
+these numbers (see TACTICS T002). fp4 adds e8m0 scales (1 B per 32 values).
+
+hw          tp moe  opts                         format      | experts engram  other  state | chip GiB headroom
+trn2-lnc2   64 tp   -                            bf16        |    63.3   11.4    9.0    1.2 |     84.8     11.2
+trn2-lnc2   64 tp   -                            fp8         |    31.6   11.4    9.0    1.2 |     53.2     42.8
+trn2-lnc2   64 tp   -                            fp4-in-hbm  |    16.8   11.4    9.0    1.2 |     38.4     57.6
+trn2-lnc2   64 tp   shard=ALL                    bf16        |    63.3   11.4    5.5    1.2 |     81.4     14.6
+trn2-lnc2   64 tp   shard=ALL                    fp8         |    31.6   11.4    5.5    1.2 |     49.8     46.2
+trn2-lnc2   64 tp   shard=ALL                    fp4-in-hbm  |    16.8   11.4    5.5    1.2 |     34.9     61.1
+trn2-lnc2   64 tp   attn_dp=8                    bf16        |    63.3   11.4   10.7    1.2 |     86.6      9.4
+trn2-lnc2   64 tp   attn_dp=8                    fp8         |    31.6   11.4   10.7    1.2 |     55.0     41.0
+trn2-lnc2   64 tp   attn_dp=8                    fp4-in-hbm  |    16.8   11.4   10.7    1.2 |     40.2     55.8
+trn2-lnc2   64 ep   -                            bf16        |    63.3   11.4    9.0    1.2 |     84.8     11.2
+trn2-lnc2   64 ep   -                            fp8         |    31.6   11.4    9.0    1.2 |     53.2     42.8
+trn2-lnc2   64 ep   -                            fp4-in-hbm  |    16.8   11.4    9.0    1.2 |     38.4     57.6
+trn2-lnc2   64 ep   shard=ALL                    bf16        |    63.3   11.4    5.5    1.2 |     81.4     14.6
+trn2-lnc2   64 ep   shard=ALL                    fp8         |    31.6   11.4    5.5    1.2 |     49.8     46.2
+trn2-lnc2   64 ep   shard=ALL                    fp4-in-hbm  |    16.8   11.4    5.5    1.2 |     34.9     61.1
+trn2-lnc2   64 ep   attn_dp=8                    bf16        |    63.3   11.4   10.7    1.2 |     86.6      9.4
+trn2-lnc2   64 ep   attn_dp=8                    fp8         |    31.6   11.4   10.7    1.2 |     55.0     41.0
+trn2-lnc2   64 ep   attn_dp=8                    fp4-in-hbm  |    16.8   11.4   10.7    1.2 |     40.2     55.8
+trn2-lnc2   64 ep16 -                            bf16        |    63.3   11.4    9.0    1.2 |     84.8     11.2
+trn2-lnc2   64 ep16 -                            fp8         |    31.6   11.4    9.0    1.2 |     53.2     42.8
+trn2-lnc2   64 ep16 -                            fp4-in-hbm  |    16.8   11.4    9.0    1.2 |     38.4     57.6
+trn2-lnc2   64 ep16 shard=ALL                    bf16        |    63.3   11.4    5.5    1.2 |     81.4     14.6
+trn2-lnc2   64 ep16 shard=ALL                    fp8         |    31.6   11.4    5.5    1.2 |     49.8     46.2
+trn2-lnc2   64 ep16 shard=ALL                    fp4-in-hbm  |    16.8   11.4    5.5    1.2 |     34.9     61.1
+trn2-lnc2   64 ep16 attn_dp=8                    bf16        |    63.3   11.4   10.7    1.2 |     86.6      9.4
+trn2-lnc2   64 ep16 attn_dp=8                    fp8         |    31.6   11.4   10.7    1.2 |     55.0     41.0
+trn2-lnc2   64 ep16 attn_dp=8                    fp4-in-hbm  |    16.8   11.4   10.7    1.2 |     40.2     55.8
+trn2-lnc1  128 tp   -                            bf16        |    63.3   11.4   17.7    2.3 |     94.8      1.2
+trn2-lnc1  128 tp   -                            fp8         |    31.6   11.4   17.7    2.3 |     63.1     32.9
+trn2-lnc1  128 tp   -                            fp4-in-hbm  |    16.8   11.4   17.7    2.3 |     48.3     47.7
+trn2-lnc1  128 tp   shard=ALL                    bf16        |    63.3   11.4   10.8    2.3 |     87.9      8.1
+trn2-lnc1  128 tp   shard=ALL                    fp8         |    31.6   11.4   10.8    2.3 |     56.3     39.7
+trn2-lnc1  128 tp   shard=ALL                    fp4-in-hbm  |    16.8   11.4   10.8    2.3 |     41.4     54.6
+trn2-lnc1  128 tp   attn_dp=8                    bf16        |    63.3   11.4   19.3    2.3 |     96.3     -0.3
+trn2-lnc1  128 tp   attn_dp=8                    fp8         |    31.6   11.4   19.3    2.3 |     64.7     31.3
+trn2-lnc1  128 tp   attn_dp=8                    fp4-in-hbm  |    16.8   11.4   19.3    2.3 |     49.8     46.2
+trn2-lnc1  128 ep   -                            bf16        |    63.3   11.4   17.7    2.3 |     94.8      1.2
+trn2-lnc1  128 ep   -                            fp8         |    31.6   11.4   17.7    2.3 |     63.1     32.9
+trn2-lnc1  128 ep   -                            fp4-in-hbm  |    16.8   11.4   17.7    2.3 |     48.3     47.7
+trn2-lnc1  128 ep   shard=ALL                    bf16        |    63.3   11.4   10.8    2.3 |     87.9      8.1
+trn2-lnc1  128 ep   shard=ALL                    fp8         |    31.6   11.4   10.8    2.3 |     56.3     39.7
+trn2-lnc1  128 ep   shard=ALL                    fp4-in-hbm  |    16.8   11.4   10.8    2.3 |     41.4     54.6
+trn2-lnc1  128 ep   attn_dp=8                    bf16        |    63.3   11.4   19.3    2.3 |     96.3     -0.3
+trn2-lnc1  128 ep   attn_dp=8                    fp8         |    31.6   11.4   19.3    2.3 |     64.7     31.3
+trn2-lnc1  128 ep   attn_dp=8                    fp4-in-hbm  |    16.8   11.4   19.3    2.3 |     49.8     46.2
+trn2-lnc1  128 ep16 -                            bf16        |    63.3   11.4   17.7    2.3 |     94.8      1.2
+trn2-lnc1  128 ep16 -                            fp8         |    31.6   11.4   17.7    2.3 |     63.1     32.9
+trn2-lnc1  128 ep16 -                            fp4-in-hbm  |    16.8   11.4   17.7    2.3 |     48.3     47.7
+trn2-lnc1  128 ep16 shard=ALL                    bf16        |    63.3   11.4   10.8    2.3 |     87.9      8.1
+trn2-lnc1  128 ep16 shard=ALL                    fp8         |    31.6   11.4   10.8    2.3 |     56.3     39.7
+trn2-lnc1  128 ep16 shard=ALL                    fp4-in-hbm  |    16.8   11.4   10.8    2.3 |     41.4     54.6
+trn2-lnc1  128 ep16 attn_dp=8                    bf16        |    63.3   11.4   19.3    2.3 |     96.3     -0.3
+trn2-lnc1  128 ep16 attn_dp=8                    fp8         |    31.6   11.4   19.3    2.3 |     64.7     31.3
+trn2-lnc1  128 ep16 attn_dp=8                    fp4-in-hbm  |    16.8   11.4   19.3    2.3 |     49.8     46.2
