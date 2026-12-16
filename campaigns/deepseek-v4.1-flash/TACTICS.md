@@ -48,3 +48,11 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - predicted: 2.576 ms vs floor 2.576 ms (1.00x the floor); basis: 2 x [24, 20480] hc_fn per layer, 40 layers: 157 MB per step fp32, 79 MB bf16, replicated on every rank
 - lesson: Kept, pending the 2-4 layer logit match (GOAL item 4). ref_math check on random inputs: bf16 hc_fn changes pre/post/comb by at most 3.8e-3/5.8e-3/2.6e-3 (fn std 0.02) and 9.0e-3/2.1e-2/8.6e-3 (std 0.1), the same size as the reference's own bf16 residual-stream cast (2.8e-3/6.4e-3/2.6e-3 and 1.0e-2/2.4e-2/9.8e-3). The golden keeps hc_fn fp32; if the logit match shows the bf16 error above the tolerance, revert to fp32 (+0.11 ms at B=1).
 - evidence: `campaigns/deepseek-v4.1-flash/entitle/trn2-lnc2_tp64_tp_hcbf16_decode1.txt`, `campaigns/deepseek-v4.1-flash/entitle/trn2-lnc2_tp64_tp_decode1.txt`
+
+## T007 [between] fp32 wire for the attention and MoE all-reduces (ar_wire=fp32): add the 64 bf16 partials in fp32 -- **kept**
+- when: 2026-12-16T18:49:00+00:00
+- decode B=1 floor_ideal (ms), bf16 wire -> fp32 wire: 2.5765 -> 2.5814 (+0.2%)
+- entitlement: usmith entitle trn2-lnc2 TP64 experts TP, USMITH_DSV41_OPTS=hc_dtype=bf16[,ar_wire=fp32]; decode kv_len 1536
+- predicted: 2.5814 ms vs floor 2.5765 ms (1.00x the floor); basis: 2 all-reduces per layer, 80 per step, each moves 2x the bytes in fp32: B1 +4.9 us (+0.19%), B32 9.099 vs 8.942 ms (+1.75%), C2048 49.18 vs 39.14 ms (+25.7%)
+- lesson: Kept for decode only; prefill keeps the bf16 wire unless the prefill logit gate fails. In the 64-rank step sim (layer 0, B=8) the bf16 all-reduce is the largest local error, 9.3e-3 / 9.8e-3 (moe_ar / attn_ar), and fp32 wire cuts it to 1.7e-3 (bf16 output rounding). Teacher-forced end-to-end logits drop from 2.19e-2 to 8.2e-3. Cost is the wire bytes only: under 2% of the decode floor, but prefill is collective-bound at C2048, where it adds 10 ms. The 40-layer decode NEFFs with ar_wire=fp32 compile at B1/8/32 (8.4 / 14.6 / 34.7 MB).
+- evidence: `campaigns/deepseek-v4.1-flash/entitle/trn2-lnc2_tp64_tp_hcbf16_arfp32_decode1.txt`, `campaigns/deepseek-v4.1-flash/entitle/trn2-lnc2_tp64_tp_hcbf16_arfp32_decode32.txt`, `campaigns/deepseek-v4.1-flash/entitle/trn2-lnc2_tp64_tp_hcbf16_arfp32_prefill2048.txt`, `campaigns/deepseek-v4.1-flash/entitle/trn2-lnc2_tp64_tp_hcbf16_decode1.txt`

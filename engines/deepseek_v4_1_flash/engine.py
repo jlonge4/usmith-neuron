@@ -24,6 +24,7 @@ NKI_KERNELS: dict[str, str] = {k: f"{_OPS}:op_{v}" for k, v in {
     "ds_rope_heads": "rope_heads", "ds_kv_new": "kv_new", "ds_o_post": "o_post", "ds_sparse_attn": "sparse_attn",
     "ds_ring_write": "ring_write", "all_reduce": "all_reduce", "all_gather": "all_gather", "ds_router": "router",
     "ds_experts": "experts", "ds_swiglu": "swiglu", "add": "add", "argmax": "argmax", "ds_slice_ids": "slice_ids",
+    "ds_take_row": "take_row",
     "ds_engram_gather": "engram_gather", "ds_engram_gate": "engram_gate", "ds_compress": "compress",
     "ds_index_score": "index_score", "ds_index_select": "index_select",
 }.items()}  # destination-passing step ops (kernels/step_ops.py) for usmith.graph.lower_nki

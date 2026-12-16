@@ -29,7 +29,7 @@ from .ref_math import layer_rope
 #     wo_b (all-reduce of z inside the o-group, then the rank's rows of wo_b)
 #   attn_dp: attention data parallel over this many groups (attention TP = tp / attn_dp)
 #   hc_dtype: fp32 (reference) or bf16
-DEFAULT_OPTS = {"shard": frozenset(), "attn_dp": 1, "hc_dtype": "fp32", "cache_dtype": None}
+DEFAULT_OPTS = {"shard": frozenset(), "attn_dp": 1, "hc_dtype": "fp32", "cache_dtype": None, "ar_wire": None}
 
 
 def opts_from(s: str | None) -> dict:
@@ -45,6 +45,8 @@ def opts_from(s: str | None) -> dict:
             o["attn_dp"] = int(v)
         elif k == "hc_dtype":
             o["hc_dtype"] = v
+        elif k == "ar_wire":  # fp32: the attention / MoE partial all-reduces add in fp32 (bf16 tensors)
+            o["ar_wire"] = v
         elif k == "cache_dtype":  # bf16: the CPU-phase NKI kernels store the window / compressed caches as bf16
             o["cache_dtype"] = v
         else:
@@ -54,6 +56,10 @@ def opts_from(s: str | None) -> dict:
 
 EXPERT_DTYPE = {None: "fp8", "fp8": "fp8", "bf16": "bf16", "fp16": "fp16", "fp32": "fp32", "fp4-in-hbm": "fp4"}
 EXPERT_SCALE = {"fp8": 0.0, "fp4": 1 / 32}  # fp8 is requantized per output channel at load; fp4 keeps 32-blocks
+
+
+def _wire(opts) -> dict:
+    return {"wire_dtype": opts["ar_wire"]} if opts and opts.get("ar_wire") else {}
 
 
 def max_ctx(lay) -> int:
@@ -241,7 +247,8 @@ def _layer(p: Program, cfg: DSV41Config, lay, i: int, h: str, pre: str, n: int, 
             if at > 1:
                 (sc,) = p.call("all_reduce", [sc], name=N("i_ar"), world=at)
             sel_in = [sc, aio["pos"]]
-            sa_ = {"ratio": r, "topk": cfg.index_topk}
+            # a chunk selects into a mask [n, Lc] (1 = attend), which chunk sparse attention reads densely
+            sa_ = {"ratio": r, "topk": cfg.index_topk, **({"chunk": True} if chunk else {})}
             if cfg.uses_candidates(i):
                 sel_in.append(shared["cand"])
                 sa_["uses_cand"] = True
@@ -264,7 +271,7 @@ def _layer(p: Program, cfg: DSV41Config, lay, i: int, h: str, pre: str, n: int, 
         (z,) = p.call("ds_cols", [z], name=N("wo_b_rows"), parts=rpg, part=rank % rpg)
     (y,) = p.call("linear", [z, f"{L}.wo_b"], name=N("wo_b"), label="wo_b")
     if at > 1:
-        (y,) = p.call("all_reduce", [y], name=N("attn_ar"), world=at)
+        (y,) = p.call("all_reduce", [y], name=N("attn_ar"), world=at, **_wire(o))
     if split:
         (y,) = p.call("all_gather_rows", [y], name=N("dp_gather"), world=dp)
     (h,) = p.call("ds_hc_post", [y, h, a_post, a_comb], name=N("hc_post_attn"))
@@ -290,7 +297,7 @@ def _layer(p: Program, cfg: DSV41Config, lay, i: int, h: str, pre: str, n: int, 
     (ys,) = p.call("linear", [u, f"{L}.s_w2"], name=N("s_w2"), label="shared_w2")
     (m,) = p.call("add", [ye, ys], name=N("moe_sum"))
     if tp > 1:
-        (m,) = p.call("all_reduce", [m], name=N("moe_ar"), world=tp)
+        (m,) = p.call("all_reduce", [m], name=N("moe_ar"), world=tp, **_wire(o))
     (h,) = p.call("ds_hc_post", [m, h, f_post, f_comb], name=N("hc_post_ffn"))
     return h, f_pre
 

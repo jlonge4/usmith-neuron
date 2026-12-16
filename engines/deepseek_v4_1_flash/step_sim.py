@@ -97,12 +97,24 @@ def rank_data(progs, seed: int, inputs: dict, state_scale: float = 0.5):
     return per
 
 
-def lockstep(progs, data):
-    """The programs of all ranks, node by node, on fp32 copies; returns per-rank env."""
-    envs = [{k: (np.asarray(v, F32) if v.dtype != np.int32 else v) for k, v in d.items()} for d in data]
-    envs = [{k: v.copy() if v.base is not None or True else v for k, v in e.items()} for e in envs]
+QUANTIZERS = ("ds_kv_new", "ds_o_post", "ds_compress", "ds_router", "ds_index_select")
+
+
+def lockstep(progs, data, forced=None):
+    """The programs of all ranks, node by node, on fp32 copies; returns per-rank env.
+
+    forced = (kernel names, kernel envs from ``exposed_envs``): the outputs of those nodes are taken from
+    the kernel (teacher forcing), so a quantizer step flip or a near-tie routing / top-k pick in the
+    kernel does not propagate; everything else is the reference on the reference's own values."""
+    envs = [{k: (np.asarray(v, F32) if v.dtype != np.int32 else v).copy() for k, v in d.items()} for d in data]
+    fk, kenv = forced if forced else ((), None)
     for j, n0 in enumerate(progs[0].nodes):
         nodes = [p.nodes[j] for p in progs]
+        if n0.kernel in fk:
+            for e, ke, n in zip(envs, kenv, nodes):
+                for w in n.writes:
+                    e[w] = np.array(ke["out:" + w])
+            continue
         if n0.kernel in COLLECTIVES:
             xs = [e[n.reads[0]] for e, n in zip(envs, nodes)]
             y = np.sum(xs, 0) if n0.kernel == "all_reduce" else np.concatenate(xs, -1)
@@ -179,6 +191,17 @@ def exposed_envs(progs, data, outs):
     return envs
 
 
+def local_ref(progs, envs, j, r):
+    """The reference outputs of node j on rank r, run on the kernel's own inputs (kernel envs)."""
+    p0, n = progs[0], progs[r].nodes[j]
+    val = lambda e, name: e.get("out:" + name, e.get(name))
+    if n.kernel in COLLECTIVES:
+        xs = [val(envs[q], progs[q].nodes[j].reads[0]) for q in range(len(progs))]
+        return [np.sum(xs, 0) if n.kernel == "all_reduce" else np.concatenate(xs, -1)]
+    ins = [val(envs[r], x) if p0.tensors[x].kind != "state" else envs[r][x] for x in n.reads]
+    return registry.get(n.kernel).ref(n.attrs, ins, [None] * len(n.writes))
+
+
 def local_errors(progs, envs, ranks=(0,)):
     """Per node: the ref run on the kernel's own inputs vs the kernel's output (relative L2, worst over the
     given ranks and outputs). Isolates each node's error from the error it inherits."""
@@ -199,12 +222,7 @@ def local_errors(progs, envs, ranks=(0,)):
         worst = 0.0
         for r in ranks:
             n = progs[r].nodes[j]
-            if n0.kernel in COLLECTIVES:
-                xs = [val(envs[q], progs[q].nodes[j].reads[0]) for q in range(len(progs))]
-                ys = [np.sum(xs, 0) if n0.kernel == "all_reduce" else np.concatenate(xs, -1)]
-            else:
-                ins = [val(envs[r], x) if p0.tensors[x].kind != "state" else envs[r][x] for x in n.reads]
-                ys = registry.get(n0.kernel).ref(n.attrs, ins, [None] * len(n.writes))
+            ys = local_ref(progs, envs, j, r)
             for w, y in zip(n.writes, ys):
                 got = val(envs[r], w)
                 y = np.asarray(y, F32)
@@ -212,3 +230,15 @@ def local_errors(progs, envs, ranks=(0,)):
                 worst = max(worst, float(np.linalg.norm(np.asarray(got, F32) - y)) / den)
         res.append((n0.name, n0.kernel, worst))
     return res
+
+
+def fp8_step_flips(kernel_vals, ref_vals):
+    """(fraction of elements that differ, fraction of those within one fp8 e4m3 step of the larger value)."""
+    a, b = np.asarray(kernel_vals, F32).ravel(), np.asarray(ref_vals, F32).ravel()
+    d = a != b
+    if not d.any():
+        return 0.0, 1.0
+    m = np.maximum(np.abs(a[d]), np.abs(b[d]))
+    step = 2.0 ** (np.floor(np.log2(np.maximum(m, 1e-30))) - 3)  # e4m3: 3 mantissa bits
+    one = np.abs(a[d] - b[d]) <= step * 1.0001
+    return float(d.mean()), float(one.mean())

@@ -91,6 +91,9 @@ def main(argv=None):
             result = f"ImportError: {str(e)[:120]}"
         except Exception as e:  # noqa: BLE001  a real compile failure must be visible
             result = f"{type(e).__name__}: {str(e)[:2000]}"
+            import traceback
+            rec["where"] = [f"{Path(f.filename).name}:{f.lineno} {f.name}" for f in traceback.extract_tb(e.__traceback__)
+                            if "/engines/" in f.filename or f.filename.endswith("step.py")][-6:]
         neff = out / "kernel.neff"
         rec.update(result=result, compile_s=round(time.time() - t1, 1),
                    neff_bytes=neff.stat().st_size if neff.exists() else None,

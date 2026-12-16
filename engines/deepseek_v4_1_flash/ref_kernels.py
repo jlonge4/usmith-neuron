@@ -301,7 +301,7 @@ _reg("ds_index_score",
 
 def _index_select_infer(a, score, pos, *cand):
     (n, Lc), _ = score
-    out = [((n, a["topk"]), "int32")]
+    out = [((n, Lc) if a.get("chunk") else (n, a["topk"]), "int32")]
     if a.get("cand_source"):
         out.append(((n, Lc), "int32"))
     return out
@@ -324,6 +324,11 @@ def _index_select_ref(a, ins, outs):
         if cand_in is not None:
             valid = valid & (cand_in[r] != 0)
         idx[r] = M.topk_positions(sc, valid, k)
+    if a.get("chunk"):  # the selection as a mask over the compressed positions
+        sel = np.zeros((n, Lc), np.int32)
+        for r in range(n):
+            sel[r, idx[r][idx[r] >= 0]] = 1
+        idx = sel
     return [idx, cand_out] if a.get("cand_source") else [idx]
 
 
@@ -359,9 +364,11 @@ def _attn_ref(a, ins, outs):
     n, hq, d = q.shape
     out = np.zeros((n, hq, d), F32)
     for r in range(n):
+        if a.get("chunk") and r >= int(nvalid[0]):
+            continue  # a chunk's padded rows: 0 (nothing reads them)
         keys = _window_keys(ring, kv_new, pos, slots, nvalid, r, W)
         if ckv is not None:
-            sel = idx[r][idx[r] >= 0]
+            sel = np.nonzero(idx[r])[0] if a.get("chunk") else idx[r][idx[r] >= 0]  # chunk: a selection mask
             keys = np.concatenate([keys, np.asarray(ckv[int(slots[r]), sel], F32)], 0)
         out[r] = M.sparse_attn_rows(q[r], keys, np.ones(keys.shape[0], bool), sink, scale)
     return [out]

@@ -35,31 +35,42 @@ def _log2(v: int) -> int:
     return v.bit_length() - 1
 
 
-def _row_offsets(pos, slots, nvalid, n: int, per_slot: int, div: int, mod: int, tag: str, row: bool = False):
+def _row_offsets(pos, slots, nvalid, n: int, per_slot: int, div: int, mod: int, tag: str, row: bool = False,
+                 r0: int = 0, tt: int = 0, keep_last: int = 0):
     """int32 store offsets (slot << log2 per_slot) | f(p) for rows < nvalid, | 2^30 (out of range) for padding;
     f(p) = p >> log2 div (div > 0) or p & (mod - 1). Integer shifts and ors only, so the offsets stay exact
-    past 2^24 (fp32 arithmetic would round them). [n, 1] (one per partition) or, with row, [1, n]."""
-    sh = (1, n) if row else (n, 1)
+    past 2^24 (fp32 arithmetic would round them). [n, 1] (one per partition) or, with row, [1, n].
+    r0 / tt: rows r0 .. r0 + tt of n (one partition each). keep_last: rows before nvalid - keep_last are
+    skipped too (a prefill chunk's ring write keeps only the rows the ring holds afterwards)."""
+    tt = tt or n
+    assert not row or (r0 == 0 and tt == n)
+    sh = (1, n) if row else (tt, 1)
     pi = nl.ndarray(sh, dtype=nl.int32, buffer=nl.sbuf, name=nm(f"{tag}_pi"))
-    nisa.dma_copy(dst=pi, src=pos.reshape(sh))
+    nisa.dma_copy(dst=pi, src=pos.reshape(sh) if row else pos.reshape((n, 1))[r0:r0 + tt, 0:1])
     if mod:
         nisa.tensor_scalar(pi, pi, op0=nl.bitwise_and, operand0=mod - 1)
     elif div > 1:
         nisa.tensor_scalar(pi, pi, op0=nl.right_shift, operand0=_log2(div))
     si = nl.ndarray(sh, dtype=nl.int32, buffer=nl.sbuf, name=nm(f"{tag}_si"))
-    nisa.dma_copy(dst=si, src=slots.reshape(sh))
+    nisa.dma_copy(dst=si, src=slots.reshape(sh) if row else slots.reshape((n, 1))[r0:r0 + tt, 0:1])
     nisa.tensor_scalar(si, si, op0=nl.left_shift, operand0=_log2(per_slot))
     nisa.tensor_tensor(pi, pi, si, nl.bitwise_or)
     # padding: row index >= nvalid (small values: exact in fp32) -> set bit 30
     ri = nl.ndarray(sh, dtype=nl.int32, buffer=nl.sbuf, name=nm(f"{tag}_ri"))
-    nisa.iota(ri, [[1, n]] if row else [[0, 1]], offset=0, channel_multiplier=0 if row else 1)
+    nisa.iota(ri, [[1, n]] if row else [[0, 1]], offset=r0, channel_multiplier=0 if row else 1)
     rf = nl.ndarray(sh, dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_rf"))
     nisa.tensor_copy(dst=rf, src=ri)
     nv = nl.ndarray(sh, dtype=nl.int32, buffer=nl.sbuf, name=nm(f"{tag}_nv"))
-    nisa.dma_copy(dst=nv, src=nvalid.ap(pattern=[[0, 1], [0, n]] if row else [[0, n], [1, 1]], offset=0))
+    nisa.dma_copy(dst=nv, src=nvalid.ap(pattern=[[0, 1], [0, n]] if row else [[0, tt], [1, 1]], offset=0))
     nvf = nl.ndarray(sh, dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_nvf"))
     nisa.tensor_copy(dst=nvf, src=nv)
+    if keep_last:  # skip = (r >= nv) + (r < nv - keep_last)  (at most one is 1)
+        lo = nl.ndarray(sh, dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_lo"))
+        nisa.tensor_scalar(lo, nvf, op0=nl.subtract, operand0=float(keep_last))
+        nisa.tensor_tensor(lo, rf, lo, nl.less)
     nisa.tensor_tensor(rf, rf, nvf, nl.greater_equal)
+    if keep_last:
+        nisa.tensor_tensor(rf, rf, lo, nl.add)
     pd = nl.ndarray(sh, dtype=nl.int32, buffer=nl.sbuf, name=nm(f"{tag}_pd"))
     nisa.tensor_copy(dst=pd, src=rf)
     nisa.tensor_scalar(pd, pd, op0=nl.left_shift, operand0=30)
@@ -73,14 +84,19 @@ def _store(dst_flat, tile, offs, n: int, d: int):
 
 
 @nki.jit
-def ds_ring_write_decode(kv, pos, slots, nvalid, ring):
-    """ring[slot, pos % W] = kv row, for rows < nvalid (decode: one row per slot). Returns ring."""
+def ds_ring_write_decode(kv, pos, slots, nvalid, ring, chunk: bool = False):
+    """ring[slot, pos % W] = kv row, for rows < nvalid. Decode: one row per slot, n <= 128.
+    chunk (a prefill chunk: one slot, consecutive positions): rows go in 128-row tiles and only the last W
+    valid rows are stored, so no ring entry is written twice. Returns ring."""
     n, d = kv.shape
     S, W, _ = ring.shape
-    t = nl.ndarray((n, d), dtype=ring.dtype, buffer=nl.sbuf, name=nm("kv"))
-    nisa.dma_copy(dst=t, src=kv)
-    offs = _row_offsets(pos, slots, nvalid, n, W, 0, W, "rw")
-    _store(ring.reshape((S * W, d)), t, offs, n, d)
+    assert chunk or n <= P
+    for r0 in range(0, n, P):
+        tt = min(P, n - r0)
+        t = nl.ndarray((tt, d), dtype=ring.dtype, buffer=nl.sbuf, name=nm(f"kv{r0}"))
+        nisa.dma_copy(dst=t, src=kv[r0:r0 + tt, 0:d])
+        offs = _row_offsets(pos, slots, nvalid, n, W, 0, W, f"rw{r0}", r0=r0, tt=tt, keep_last=W if chunk else 0)
+        _store(ring.reshape((S * W, d)), t, offs, tt, d)
     return ring
 
 
@@ -222,4 +238,154 @@ def ds_compress_decode(x, wkv, c_norm, pos, slots, nvalid, cos_c, sin_c, ckv, wg
     _store(ckv.reshape((S * Lc, d)), lo, jo, n, d)
     if ratio > 1:
         outs += [c_kv, c_score]
+    return tuple(outs)
+
+
+def _iota_col(tt: int, offset: int, tag: str):
+    """fp32 [tt, 1] = offset + partition index."""
+    ii = nl.ndarray((tt, 1), dtype=nl.int32, buffer=nl.sbuf, name=nm(f"{tag}_ii"))
+    nisa.iota(ii, [[0, 1]], offset=offset, channel_multiplier=1)
+    fi = nl.ndarray((tt, 1), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_fi"))
+    nisa.tensor_copy(dst=fi, src=ii)
+    return fi
+
+
+def _gather_rows(src2d, offs, tt: int, d: int, tag: str):
+    t = nl.ndarray((tt, d), dtype=nl.float32, buffer=nl.sbuf, name=nm(tag))
+    nisa.dma_copy(dst=t, src=src2d.ap(pattern=[[d, tt], [1, d]], offset=0, vector_offset=offs, indirect_dim=0),
+                  dge_mode=nisa.dge_mode.swdge)
+    return t
+
+
+@nki.jit
+def ds_compress_chunk(x, wkv, c_norm, pos, slots, nvalid, cos_c, sin_c, ckv, wgate=None, c_kv=None, c_score=None,
+                      wk=None, knorm=None, idxk=None, ratio: int = 2, eps: float = 1e-20):
+    """The compressor over a prefill chunk (one slot, consecutive positions p0 .., back-padded), rows in
+    128-row tiles; same arguments and results as ds_compress_decode.
+
+    ratio > 1: the projections go to an HBM row buffer ext [r + n, d] whose first r rows are the old pool
+    state rolled into position order (ext[k] = state[s, (p0 + k) % r], the positions p0 - r + k), so row
+    t's group entry i (position p - p % r + i) is ext[r + t - p % r + i]; entries after p are clamped to
+    the row itself (they only feed open groups, which store nothing). Only rows that complete a group
+    store a latent (at j = p // r), and the pool state keeps the last r valid rows, so no cache entry is
+    written twice."""
+    n, D = x.shape
+    d = wkv.shape[1]
+    S, Lc, _ = ckv.shape
+    J = D // P
+    h = cos_c.shape[1]
+    owns = idxk is not None
+    assert ratio == 1 or ratio & (ratio - 1) == 0
+    if ratio > 1:
+        ext = [nl.ndarray((ratio + n, d), dtype=nl.float32, buffer=nl.hbm, name=nm(f"ext{w_}")) for w_ in range(2)]
+        # old state rows, rolled: offsets slot * r + (p0 + k) & (r - 1) on partitions k < r
+        go = nl.ndarray((ratio, 1), dtype=nl.int32, buffer=nl.sbuf, name=nm("go"))
+        nisa.dma_copy(dst=go, src=pos.ap(pattern=[[0, ratio], [1, 1]], offset=0))
+        gk = nl.ndarray((ratio, 1), dtype=nl.int32, buffer=nl.sbuf, name=nm("gk"))
+        nisa.iota(gk, [[0, 1]], offset=0, channel_multiplier=1)
+        nisa.tensor_tensor(go, go, gk, nl.add)
+        nisa.tensor_scalar(go, go, op0=nl.bitwise_and, operand0=ratio - 1)
+        gs = nl.ndarray((ratio, 1), dtype=nl.int32, buffer=nl.sbuf, name=nm("gs"))
+        nisa.dma_copy(dst=gs, src=slots.ap(pattern=[[0, ratio], [1, 1]], offset=0))
+        nisa.tensor_scalar(gs, gs, op0=nl.left_shift, operand0=_log2(ratio))
+        nisa.tensor_tensor(go, go, gs, nl.bitwise_or)
+        for w_, st in enumerate((c_kv, c_score)):
+            old = _gather_rows(st.reshape((S * ratio, d)), go, ratio, d, f"old{w_}")
+            nisa.dma_copy(dst=ext[w_][0:ratio, 0:d], src=old)
+    outs = [ckv] + ([idxk] if owns else []) + ([c_kv, c_score] if ratio > 1 else [])
+    for r0 in range(0, n, P):
+        tt = min(P, n - r0)
+        g = f"t{r0}"
+        xT = nl.ndarray((P, tt * J), dtype=x.dtype, buffer=nl.sbuf, name=nm(f"{g}_xT"))
+        nisa.dma_copy(dst=xT, src=x.ap(pattern=[[J, P], [D, tt], [1, J]], offset=r0 * D))  # dma-lint: allowed
+        if wkv.dtype != x.dtype:
+            xc = nl.ndarray((P, tt * J), dtype=wkv.dtype, buffer=nl.sbuf, name=nm(f"{g}_xTc"))
+            nisa.tensor_copy(dst=xc, src=xT)
+            xT = xc
+        kv = _proj(xT, J, tt, wkv, d, f"{g}_kv")
+        pm = nl.ndarray((tt, 1), dtype=nl.int32, buffer=nl.sbuf, name=nm(f"{g}_pm"))
+        nisa.dma_copy(dst=pm, src=pos.reshape((n, 1))[r0:r0 + tt, 0:1])
+        nisa.tensor_scalar(pm, pm, op0=nl.bitwise_and, operand0=ratio - 1)
+        pmf = nl.ndarray((tt, 1), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_pmf"))
+        nisa.tensor_copy(dst=pmf, src=pm)
+        if ratio == 1:
+            lat = kv
+        else:
+            sc = _proj(xT, J, tt, wgate, d, f"{g}_sg")
+            for w_, v in enumerate((kv, sc)):
+                nisa.dma_copy(dst=ext[w_][ratio + r0:ratio + r0 + tt, 0:d], src=v)
+            # pool state: the last r valid rows (entry p % r)
+            so = _row_offsets(pos, slots, nvalid, n, ratio, 0, ratio, f"{g}_ps", r0=r0, tt=tt, keep_last=ratio)
+            _store(c_kv.reshape((S * ratio, d)), kv, so, tt, d)
+            _store(c_score.reshape((S * ratio, d)), sc, so, tt, d)
+            base = _iota_col(tt, ratio + r0, f"{g}_b")  # ext row of this row
+            ks, ss = [], []
+            for i in range(ratio):
+                gf = nl.ndarray((tt, 1), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_gf{i}"))
+                nisa.tensor_scalar(gf, pmf, op0=nl.subtract, operand0=float(i), op1=nl.maximum, operand1=0.0)
+                nisa.tensor_tensor(gf, base, gf, nl.subtract)  # r + t - max(p % r - i, 0)
+                gi = nl.ndarray((tt, 1), dtype=nl.int32, buffer=nl.sbuf, name=nm(f"{g}_gi{i}"))
+                nisa.tensor_copy(dst=gi, src=gf)
+                ks.append(_gather_rows(ext[0], gi, tt, d, f"{g}_ko{i}"))
+                ss.append(_gather_rows(ext[1], gi, tt, d, f"{g}_so{i}"))
+            mx = nl.ndarray((tt, d), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_mx"))
+            nisa.tensor_tensor(mx, ss[0], ss[1], nl.maximum)
+            for i in range(2, ratio):
+                nisa.tensor_tensor(mx, mx, ss[i], nl.maximum)
+            den = nl.ndarray((tt, d), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_den"))
+            lat = nl.ndarray((tt, d), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_lat"))
+            for i in range(ratio):
+                nisa.tensor_tensor(ss[i], ss[i], mx, nl.subtract)
+                nisa.activation(ss[i], op=nl.exp, data=ss[i])
+                if i == 0:
+                    nisa.tensor_copy(dst=den, src=ss[0])
+                    nisa.tensor_tensor(lat, ks[0], ss[0], nl.multiply)
+                else:
+                    nisa.tensor_tensor(den, den, ss[i], nl.add)
+                    nisa.tensor_tensor(ks[i], ks[i], ss[i], nl.multiply)
+                    nisa.tensor_tensor(lat, lat, ks[i], nl.add)
+            nisa.reciprocal(dst=den, data=den)
+            nisa.tensor_tensor(lat, lat, den, nl.multiply)
+        _rms_rows(lat, c_norm, tt, d, eps, f"{g}_cn")
+        c = nl.ndarray((tt, h), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_c"))
+        s_ = nl.ndarray((tt, h), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_s"))
+        nisa.dma_copy(dst=c, src=cos_c[r0:r0 + tt, 0:h])
+        nisa.dma_copy(dst=s_, src=sin_c[r0:r0 + tt, 0:h])
+        jo = _row_offsets(pos, slots, nvalid, n, Lc, ratio, 0, f"{g}_jo", r0=r0, tt=tt)
+        if ratio > 1:  # open groups store nothing: | 2^30 where p % r != r - 1
+            op_ = nl.ndarray((tt, 1), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_op"))
+            nisa.tensor_scalar(op_, pmf, op0=nl.not_equal, operand0=float(ratio - 1))
+            oi = nl.ndarray((tt, 1), dtype=nl.int32, buffer=nl.sbuf, name=nm(f"{g}_oi"))
+            nisa.tensor_copy(dst=oi, src=op_)
+            nisa.tensor_scalar(oi, oi, op0=nl.left_shift, operand0=30)
+            nisa.tensor_tensor(jo, jo, oi, nl.bitwise_or)
+        if owns:
+            di = wk.shape[1]
+            latb = nl.ndarray((tt, d), dtype=nl.bfloat16, buffer=nl.sbuf, name=nm(f"{g}_latb"))
+            nisa.tensor_copy(dst=latb, src=lat)
+            JD = d // P
+            lT = nl.ndarray((P, JD * tt), dtype=nl.bfloat16, buffer=nl.sbuf, name=nm(f"{g}_lT"))
+            for t in range(JD):
+                tp = nl.ndarray((P, tt), dtype=nl.bfloat16, buffer=nl.psum, name=nm(f"{g}_tp{t}"))
+                nisa.nc_transpose(dst=tp, data=latb[0:tt, t * P:(t + 1) * P])
+                nisa.tensor_copy(dst=lT[0:P, t * tt:(t + 1) * tt], src=tp)
+            wkb = nl.ndarray((P, JD, di), dtype=wk.dtype, buffer=nl.sbuf, name=nm(f"{g}_wk"))
+            nisa.dma_copy(dst=wkb, src=wk.ap(pattern=[[di, P], [P * di, JD], [1, di]], offset=0))
+            kps = nl.ndarray((tt, di), dtype=nl.float32, buffer=nl.psum, name=nm(f"{g}_kps"))
+            for t in range(JD):
+                nisa.nc_matmul(dst=kps, stationary=lT[0:P, t * tt:(t + 1) * tt], moving=wkb[0:P, t, 0:di],
+                               accumulate=t > 0)
+            kk = nl.ndarray((tt, di), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_kk"))
+            nisa.tensor_copy(dst=kk, src=kps)
+            _rms_rows(kk, knorm, tt, di, eps, f"{g}_kn")
+            _rope_tail(kk, tt, di, 2 * h, c, s_, False, f"{g}_kr")
+            qdq(kk, tt, di, 32, "fp4", "e8m0", f"{g}_kq")
+            kkb = nl.ndarray((tt, di), dtype=idxk.dtype, buffer=nl.sbuf, name=nm(f"{g}_kkb"))
+            nisa.tensor_copy(dst=kkb, src=kk)
+            _store(idxk.reshape((S * Lc, di)), kkb, jo, tt, di)
+        _rope_tail(lat, tt, d, 2 * h, c, s_, False, f"{g}_lr")
+        qdq(lat, tt, d, 16, "fp4", "e4m3", f"{g}_lq")
+        lo = nl.ndarray((tt, d), dtype=ckv.dtype, buffer=nl.sbuf, name=nm(f"{g}_lo"))
+        nisa.tensor_copy(dst=lo, src=lat)
+        _store(ckv.reshape((S * Lc, d)), lo, jo, tt, d)
     return tuple(outs)

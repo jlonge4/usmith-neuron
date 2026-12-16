@@ -283,7 +283,11 @@ def test_sparse_attn_prefill_and_decode(ga, ratio):
     q = _np(ga.randn(SEQ, h, d))
     idx = np.stack([topk_for(p, rng) for p in range(SEQ)])
     pos, sl, nv = _rows(SEQ)
-    ins = [q, kv_hist[:SEQ], np.zeros((S, W, d), F32)] + ([ckv, idx] if ratio else []) + [sink, pos, sl, nv]
+    sel = np.zeros((SEQ, ckv.shape[1]), np.int32) if ratio else None  # a chunk reads the selection as a mask
+    if ratio:
+        for r in range(SEQ):
+            sel[r, idx[r][idx[r] >= 0]] = 1
+    ins = [q, kv_hist[:SEQ], np.zeros((S, W, d), F32)] + ([ckv, sel] if ratio else []) + [sink, pos, sl, nv]
     (o,) = run("ds_sparse_attn", {**a, "chunk": True}, ins)
     kvg = torch.from_numpy(kv_hist[:SEQ])[None]
     tk = G.get_window_topk_idxs(W, 1, SEQ, 0)

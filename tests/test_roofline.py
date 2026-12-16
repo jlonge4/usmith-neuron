@@ -236,3 +236,13 @@ def test_collective_latency_applies_only_at_its_group_size(tmp_path):
     hw = get_hardware("trn2-lnc2", p)
     assert hw.collective_alpha("all_reduce", 8).value == pytest.approx(2e-5)
     assert hw.collective_alpha("all_reduce", 64) is None
+
+
+def test_collective_wire_dtype_prices_the_wire_bytes():
+    from usmith.kernels import reference  # noqa: F401  registers the factory kernels
+    from usmith.kernels.registry import get
+    ar = get("all_reduce").cost
+    bf = ar({"world": 64}, [((32, 5120), "bf16")], None)
+    f32 = ar({"world": 64, "wire_dtype": "fp32"}, [((32, 5120), "bf16")], None)
+    b = lambda c: sum(t.bytes_each * t.count for t in c.transfers)
+    assert b(f32) == pytest.approx(2 * b(bf))

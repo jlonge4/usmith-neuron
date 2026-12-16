@@ -19,9 +19,9 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
-from engines.deepseek_v4_1_flash.kernels import attn_rows, collectives, engram, experts, hc_apply, hc_mix, linear
+from engines.deepseek_v4_1_flash.kernels import attn_rows, collectives, engram, experts, experts_prefill, hc_apply, hc_mix, linear
 from engines.deepseek_v4_1_flash.kernels import indexer, norm_router, sparse_attn
-from engines.deepseek_v4_1_flash.kernels.compressor import ds_compress_decode, ds_ring_write_decode
+from engines.deepseek_v4_1_flash.kernels.compressor import ds_compress_chunk, ds_compress_decode, ds_ring_write_decode
 from engines.deepseek_v4_1_flash.kernels.scope import nm, scope
 
 P = 128
@@ -208,13 +208,15 @@ def op_embed_hc(tokens, embed, out, tag, hc=4):
 
 def op_onehot_pre(h, out, tag):
     n, hc = out.shape
+    tt = min(P, n)
     with scope(tag):
-        ci = nl.ndarray((n, hc), dtype=nl.int32, buffer=nl.sbuf, name=nm("ci"))
+        ci = nl.ndarray((tt, hc), dtype=nl.int32, buffer=nl.sbuf, name=nm("ci"))
         nisa.iota(ci, [[1, hc]], offset=0, channel_multiplier=0)
-        cf = nl.ndarray((n, hc), dtype=nl.float32, buffer=nl.sbuf, name=nm("cf"))
+        cf = nl.ndarray((tt, hc), dtype=nl.float32, buffer=nl.sbuf, name=nm("cf"))
         nisa.tensor_copy(dst=cf, src=ci)
         nisa.tensor_scalar(cf, cf, op0=nl.equal, operand0=0.0)
-        nisa.dma_copy(dst=out, src=cf)
+        for r0 in range(0, n, P):
+            nisa.dma_copy(dst=out[r0:r0 + min(P, n - r0), 0:hc], src=cf[0:min(P, n - r0), 0:hc])
 
 
 def op_hc_mix(x, fn, scale, base, pre, post, comb, tag, iters=20, hc_eps=1e-6, eps=1e-20):
@@ -270,23 +272,29 @@ def op_o_post(o, positions, out, tag, d=512, rd=64, freqs=()):
 
 
 def op_sparse_attn(*args, tag, ratio=0, topk=512, d=512, chunk=False):
-    assert not chunk, "chunk (prefill) sparse attention is not written yet"
     if ratio:
         q, kv_new, win, ckv, idx, sink, pos, slots, nvalid, out = args
     else:
         (q, kv_new, win, sink, pos, slots, nvalid, out), ckv, idx = args, None, None
     with scope(tag):
-        _copy(out, sparse_attn.ds_sparse_attn_decode(q, kv_new, win, sink, pos, slots, ckv=ckv, idx=idx), tag)
+        if chunk:  # idx is the selection mask [n, Lc]
+            y = sparse_attn.ds_sparse_attn_chunk(q, kv_new, win, sink, pos, slots, nvalid, ckv=ckv, sel=idx)
+        else:
+            y = sparse_attn.ds_sparse_attn_decode(q, kv_new, win, sink, pos, slots, ckv=ckv, idx=idx)
+        _copy(out, y, tag)
 
 
 def op_ring_write(kv, pos, slots, nvalid, ring_r, ring_w, tag, chunk=False):
-    assert not chunk, "chunk (prefill) ring write is not written yet"
     with scope(tag):
-        ds_ring_write_decode(kv, pos, slots, nvalid, ring_w)
+        ds_ring_write_decode(kv, pos, slots, nvalid, ring_w, chunk=chunk)
 
 
-def op_all_reduce(x, out, tag, world=64):
+def op_all_reduce(x, out, tag, world=64, wire_dtype=None):
     with scope(tag):
+        if wire_dtype == "fp32" and x.dtype != nl.float32:  # add the partials in fp32
+            xf = nl.ndarray(x.shape, dtype=nl.float32, buffer=nl.hbm, name=nm(f"{tag}_xf"))
+            _copy(xf, x, f"{tag}_in")
+            x = xf
         _copy(out, collectives.ds_all_reduce(x, world=world), tag)
 
 
@@ -305,7 +313,11 @@ def op_router(x, gate, bias, idx, wt, tag, top_k=6, route_scale=1.5):
 def op_experts(x, idx, wt, w13, w2, out, tag, e_first=0, limit=10.0, top_k=6, ep_groups=1, scale_per_value=0.0):
     assert e_first == 0 and ep_groups == 1 and not scale_per_value, "experts TP layout only (T001)"
     with scope(tag):
-        _copy(out, experts.ds_experts_decode(x, idx, wt, w13, w2, limit=limit), tag)
+        if x.shape[0] > 32 and x.shape[0] % 128 == 0:  # a prefill chunk: 128-token blocks per expert
+            y = experts_prefill.ds_experts_prefill(x, idx, wt, w13, w2, limit=limit)
+        else:
+            y = experts.ds_experts_decode(x, idx, wt, w13, w2, limit=limit)
+        _copy(out, y, tag)
 
 
 def op_swiglu(gu, out, tag, limit=10.0):
@@ -323,12 +335,31 @@ def op_argmax(x, out, tag):
         _argmax_into(x, out, tag)
 
 
+def op_take_row(x, nvalid, out, tag):
+    """out [1, ...] <- x[nvalid - 1] (the last real row of a back-padded chunk)."""
+    x2, o2 = _2d(x), _2d(out)
+    F = x2.shape[1]
+    with scope(tag):
+        r = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf, name=nm(f"{tag}_r"))
+        nisa.dma_copy(dst=r, src=nvalid.reshape((1, 1)))
+        nisa.tensor_scalar(r, r, op0=nl.subtract, operand0=1, op1=nl.maximum, operand1=0)
+        t = nl.ndarray((1, F), dtype=x.dtype, buffer=nl.sbuf, name=nm(f"{tag}_t"))
+        nisa.dma_copy(dst=t, src=x2.ap(pattern=[[F, 1], [1, F]], offset=0, scalar_offset=r[0:1, 0:1]))
+        if out.dtype != x.dtype:
+            b = nl.ndarray((1, F), dtype=out.dtype, buffer=nl.sbuf, name=nm(f"{tag}_b"))
+            nisa.tensor_copy(dst=b, src=t)
+            t = b
+        nisa.dma_copy(dst=o2, src=t)
+
+
 def op_slice_ids(eids, out, tag, k=0):
     n, L, c = eids.shape
     with scope(tag):
-        t = nl.ndarray((n, c), dtype=nl.int32, buffer=nl.sbuf, name=nm("ids"))
-        nisa.dma_copy(dst=t, src=eids.ap(pattern=[[L * c, n], [1, c]], offset=k * c))
-        nisa.dma_copy(dst=out, src=t)
+        for r0 in range(0, n, P):
+            tt = min(P, n - r0)
+            t = nl.ndarray((tt, c), dtype=nl.int32, buffer=nl.sbuf, name=nm(f"ids{r0}"))
+            nisa.dma_copy(dst=t, src=eids.ap(pattern=[[L * c, tt], [1, c]], offset=(r0 * L + k) * c))
+            nisa.dma_copy(dst=out[r0:r0 + tt, 0:c], src=t)
 
 
 def op_engram_gather(ids, table, row0, out, tag, row_first=0, world=1, k=0):
@@ -344,7 +375,7 @@ def op_engram_gate(h, kv, qk, out, tag, eps=1e-20):
 def op_compress(*args, tag, ratio=2, owns_k=False, eps=1e-20, rd=64, freqs=(), chunk=False, proj_in=False):
     """reads: x, wkv, [wgate], c_norm, [wk, knorm], pos, slots, nvalid, then the states (ckv, [idxk],
     [c_kv, c_score]) as reads and again as writes (updated in place)."""
-    assert not chunk and not proj_in, "chunk compressor / column-split projections are not written yet"
+    assert not proj_in, "column-split compressor projections are not written yet"
     it = iter(args)
     x, wkv = next(it), next(it)
     wgate = next(it) if ratio > 1 else None
@@ -356,28 +387,28 @@ def op_compress(*args, tag, ratio=2, owns_k=False, eps=1e-20, rd=64, freqs=(), c
     c_kv, c_score = (next(it), next(it)) if ratio > 1 else (None, None)
     cos, sin = _cs(pos, freqs, tag, shift=1 - ratio)
     with scope(tag):
-        ds_compress_decode(x, wkv, c_norm, pos, slots, nvalid, cos, sin, ckv, wgate=wgate, c_kv=c_kv,
-                           c_score=c_score, wk=wk, knorm=knorm, idxk=idxk, ratio=ratio, eps=eps)
+        (ds_compress_chunk if chunk else ds_compress_decode)(
+            x, wkv, c_norm, pos, slots, nvalid, cos, sin, ckv, wgate=wgate, c_kv=c_kv, c_score=c_score, wk=wk,
+            knorm=knorm, idxk=idxk, ratio=ratio, eps=eps)
 
 
 def op_index_score(x, qr, wq, wproj, idxk, pos, slots, out, tag, ih=1, d=128, ratio=2, n_heads=32, rd=64,
                    freqs=(), chunk=False):
-    assert not chunk, "chunk indexer is not written yet"
     cos, sin = _cs(pos, freqs, tag)
+    k = indexer.ds_index_score_chunk if chunk else indexer.ds_index_score_decode
     with scope(tag):
-        _copy(out, indexer.ds_index_score_decode(x, qr, wq, wproj, idxk, cos, sin, pos, slots, ratio=ratio,
-                                                 n_heads=n_heads), tag)
+        _copy(out, k(x, qr, wq, wproj, idxk, cos, sin, pos, slots, ratio=ratio, n_heads=n_heads), tag)
 
 
 def op_index_select(*args, tag, ratio=2, topk=512, cand_source=False, cand_blocks=2048, cand_bs=8, uses_cand=False,
                     chunk=False):
-    assert not chunk, "chunk top-k is not written yet"
     nw = 2 if cand_source else 1
     reads, writes = args[:-nw], args[-nw:]
     score, pos = reads[0], reads[1]
     cand = reads[2] if len(reads) > 2 else None
     with scope(tag):
-        r = indexer.ds_index_select_decode(score, pos, cand, ratio=ratio, topk=topk, cand_source=cand_source)
+        r = indexer.ds_index_select_decode(score, pos, cand, ratio=ratio, topk=topk, cand_source=cand_source,
+                                           mask_out=chunk)
         r = r if isinstance(r, tuple) else (r,)
         for i, (w, v) in enumerate(zip(writes, r)):
             _copy(w, v, f"{tag}_{i}")

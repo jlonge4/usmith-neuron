@@ -342,7 +342,9 @@ register("take_last", infer=_take_last_infer, ref=_take_last_ref,
 def _coll_cost(kind):
     def cost(a, ins, outs):
         shape, dt = ins[0]
-        nbytes = rl.DTYPE_BYTES[dt] * int(np.prod(shape))
+        # wire_dtype: the collective runs in another dtype than its tensor (e.g. an fp32 all-reduce of
+        # bf16 partials, so the 2(n-1) additions accumulate in fp32)
+        nbytes = rl.DTYPE_BYTES[a.get("wire_dtype", dt)] * int(np.prod(shape))
         tp = a.get("world", 1)
         # ring: all-reduce moves 2(n-1)/n of the buffer per rank, all-gather (n-1)/n of the output
         factor = 2 * (tp - 1) / tp if kind == "all_reduce" else (tp - 1)

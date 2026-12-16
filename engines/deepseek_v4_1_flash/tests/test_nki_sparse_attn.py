@@ -8,7 +8,7 @@ import ml_dtypes
 
 from engines.deepseek_v4_1_flash import ref_kernels  # noqa: F401  (registers the ds_* refs)
 from engines.deepseek_v4_1_flash.config import DSV41_FLASH as C
-from engines.deepseek_v4_1_flash.kernels.sparse_attn import ds_sparse_attn_decode
+from engines.deepseek_v4_1_flash.kernels.sparse_attn import ds_sparse_attn_chunk, ds_sparse_attn_decode
 from usmith.kernels.registry import get
 
 BF = ml_dtypes.bfloat16
@@ -49,3 +49,37 @@ def test_sparse_attn_decode(ratio, n, short):
     ref, = get("ds_sparse_attn").ref({"ratio": ratio, "topk": K, "d": D}, reads, None)
     rel = np.linalg.norm(y - ref) / np.linalg.norm(ref)
     assert rel < 2e-3, rel
+
+
+@pytest.mark.parametrize("ratio", [0, 2])
+@pytest.mark.parametrize("n,nvalid,p0", [(256, 250, 1001), (384, 384, 60), (128, 40, 0)])
+def test_sparse_attn_chunk(ratio, n, nvalid, p0):
+    """A prefill chunk: one slot, positions p0 .. p0 + n - 1, back-padded; compressed layers read a
+    selection mask [n, Lc]."""
+    rng = np.random.default_rng(n + ratio + p0)
+    pos = (p0 + np.arange(n)).astype(np.int32)
+    slots = np.full(n, 9, np.int32)
+    q = (rng.standard_normal((n, 1, D)) * 0.5).astype(BF)
+    kv = (rng.standard_normal((n, D)) * 0.5).astype(BF)
+    ring = (rng.standard_normal((S, W, D)) * 0.5).astype(BF)
+    sink = np.array([0.3], np.float32)
+    nv = np.array([nvalid], np.int32)
+    kw = {}
+    reads_c = []
+    if ratio:
+        ckv = (rng.standard_normal((S, CMAX, D)) * 0.5).astype(BF)
+        sel = np.zeros((n, CMAX), np.int32)
+        for r in range(n):
+            L = (int(pos[r]) + 1) // ratio
+            m = min(K, L)
+            if m:
+                sel[r, rng.choice(L, m, replace=False)] = 1
+        kw = dict(ckv=ckv, sel=sel)
+        reads_c = [np.asarray(ckv, np.float32), sel]
+    y = np.asarray(nki.simulate(ds_sparse_attn_chunk)(q, kv, ring, sink, pos, slots, nv, **kw), np.float32)
+    f = lambda a: np.asarray(a, np.float32)
+    reads = [f(q), f(kv), f(ring)] + reads_c + [sink, pos, slots, nv]
+    ref, = get("ds_sparse_attn").ref({"ratio": ratio, "topk": K, "d": D, "chunk": True}, reads, None)
+    rel = np.linalg.norm(y - ref) / np.linalg.norm(ref)
+    assert rel < 2e-3, rel
+    assert (y[nvalid:] == 0).all()
