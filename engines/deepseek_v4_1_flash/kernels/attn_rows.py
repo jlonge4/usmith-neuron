@@ -3,10 +3,8 @@
 as adjacent (even, odd) pairs (apply_rotary_emb). cos / sin [n, 32] come from the host (positions x
 the layer's rotary frequencies), as in the qwen3.6 engine.
 
-fp8 qdq (act_quant ue8m0, 32-blocks) is emulated in fp32 so it rounds exactly like the reference's
-float8_e4m3fn (max 448), which trn2's e4m3 (max 240) cannot hold:
-  s = 2^ceil(log2(max(amax, 1e-4) / 448))   (exponent bits: (bits + 0x7FFFFF) & 0xFF800000)
-  y = clip(x / s, +-448); step = max(2^floor(log2|y|) / 8, 2^-9); y = rne(y / step) * step; out = y * s
+fp8 qdq (act_quant ue8m0, 32-blocks) is emulated in fp32 (kernels/quant.py) so it rounds like the
+reference's float8_e4m3fn (max 448), which trn2's e4m3 (max 240) cannot hold.
 """
 from __future__ import annotations
 
@@ -14,9 +12,9 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
+from engines.deepseek_v4_1_flash.kernels.quant import qdq
+
 P = 128
-FP8_MAX = 448.0
-RNE = 12582912.0  # 1.5 * 2^23: (t + RNE) - RNE rounds t to the nearest integer, ties to even
 
 
 def _rope_tail(x, tt: int, d: int, rd: int, cos, sin, inverse: bool, tag: str):
@@ -40,38 +38,7 @@ def _rope_tail(x, tt: int, d: int, rd: int, cos, sin, inverse: bool, tag: str):
 
 
 def _fp8_qdq(x, tt: int, d: int, block: int, tag: str):
-    """x SBUF fp32 [tt, d] -> quantize-dequantize in place per `block` columns (see module docstring)."""
-    nb = d // block
-    ax = nl.ndarray((tt, d), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_ax")
-    nisa.activation(ax, op=nl.abs, data=x)
-    am = nl.ndarray((tt, nb), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_am")
-    nisa.tensor_reduce(dst=am, data=ax.reshape((tt, nb, block)), op=nl.maximum, axis=2)
-    nisa.tensor_scalar(am, am, op0=nl.maximum, operand0=1e-4, op1=nl.multiply, operand1=1.0 / FP8_MAX)
-    # 2^ceil(log2 v) = f * (1 + (v > f)) with f = 2^floor(log2 v) = bits(v) & 0xFF800000
-    sc = nl.ndarray((tt, nb), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_sc")
-    nisa.tensor_scalar(sc.view(nl.int32), am.view(nl.int32), op0=nl.bitwise_and, operand0=-8388608)
-    gt = nl.ndarray((tt, nb), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_gt")
-    nisa.tensor_tensor(gt, am, sc, nl.greater)
-    nisa.tensor_scalar(gt, gt, op0=nl.add, operand0=1.0)
-    nisa.tensor_tensor(sc, sc, gt, nl.multiply)
-    inv = nl.ndarray((tt, nb), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_inv")
-    nisa.reciprocal(dst=inv, data=sc)
-    y = nl.ndarray((tt, block), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_y")
-    st = nl.ndarray((tt, block), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_st")
-    for b in range(nb):
-        xb = x[0:tt, b * block:(b + 1) * block]
-        nisa.tensor_scalar(y, xb, op0=nl.multiply, operand0=inv[0:tt, b:b + 1], op1=nl.minimum, operand1=FP8_MAX)
-        nisa.tensor_scalar(y, y, op0=nl.maximum, operand0=-FP8_MAX)
-        nisa.activation(st, op=nl.abs, data=y)
-        nisa.tensor_scalar(st.view(nl.int32), st.view(nl.int32), op0=nl.bitwise_and, operand0=-8388608)
-        nisa.tensor_scalar(st, st, op0=nl.multiply, operand0=0.125, op1=nl.maximum, operand1=2.0 ** -9)
-        rst = nl.ndarray((tt, block), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_rst")
-        nisa.reciprocal(dst=rst, data=st)  # st is a power of two: exact
-        nisa.tensor_tensor(y, y, rst, nl.multiply)
-        nisa.tensor_scalar(y, y, op0=nl.add, operand0=RNE)
-        nisa.tensor_scalar(y, y, op0=nl.subtract, operand0=RNE)
-        nisa.tensor_tensor(y, y, st, nl.multiply)
-        nisa.tensor_scalar(xb, y, op0=nl.multiply, operand0=sc[0:tt, b:b + 1])
+    qdq(x, tt, d, block, "fp8", "e8m0", tag)
 
 
 def _load_cs(cos, sin, r0: int, tt: int, h: int, tag: str):
