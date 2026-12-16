@@ -26,25 +26,34 @@ def _linear_rows(x, w, out, n: int, K: int, N: int, Pk: int, J: int):
     """n <= 128 rows (decode): x^T loaded once; up to GB output blocks share each stationary x^T column
     (contraction step j outer, blocks inner), weights in [Pk, JC, gw] chunks; one cast and one output DMA."""
     isz = 1 if w.dtype != nl.bfloat16 and w.dtype != nl.float16 else 2
+    # LNC2 launched as a 2-program grid: each physical core computes half the columns, then a core barrier
+    # on the shared output (a 1-program launch runs the whole op on both cores)
+    split = nl.num_programs(0) == 2 and N % 2 == 0 and N >= 2 * 64
+    Nh = N // 2 if split else N
+    c0 = nl.program_id(0) * Nh if split else 0
     xT = nl.ndarray((Pk, n * J), dtype=x.dtype, buffer=nl.sbuf, name=nm("xT"))
     nisa.dma_copy(dst=xT, src=x.ap(pattern=[[J, Pk], [K, n], [1, J]], offset=0))  # dma-lint: allowed
-    y = nl.ndarray((n, N), dtype=nl.bfloat16, buffer=nl.sbuf, name=nm("y"))
-    for g0 in range(0, N, GB * NB):
-        gw = min(GB * NB, N - g0)
+    y = nl.ndarray((n, Nh), dtype=nl.bfloat16, buffer=nl.sbuf, name=nm("y"))
+    for g0 in range(0, Nh, GB * NB):
+        gw = min(GB * NB, Nh - g0)
         blocks = [(b0, min(NB, gw - b0)) for b0 in range(0, gw, NB)]
         ps = [nl.ndarray((n, cb), dtype=nl.float32, buffer=nl.psum, name=nm(f"g{g0}b{b0}_ps")) for b0, cb in blocks]
         JC = max(1, min(J, WMAX // (gw * isz)))
         for j0 in range(0, J, JC):
             jn = min(JC, J - j0)
             wt = nl.ndarray((Pk, jn, gw), dtype=w.dtype, buffer=nl.sbuf, name=nm(f"g{g0}j{j0}_w"))
-            nisa.dma_copy(dst=wt, src=w.ap(pattern=[[J * N, Pk], [N, jn], [1, gw]], offset=j0 * N + g0))  # dma-lint: allowed
+            nisa.dma_copy(dst=wt, src=w.ap(pattern=[[J * N, Pk], [N, jn], [1, gw]], offset=j0 * N + c0 + g0))  # dma-lint: allowed
             for j in range(j0, j0 + jn):
                 st = xT.ap(pattern=[[n * J, Pk], [J, n]], offset=j)
                 for (b0, cb), pb in zip(blocks, ps):
                     nisa.nc_matmul(dst=pb, stationary=st, moving=wt[0:Pk, j - j0, b0:b0 + cb], accumulate=j > 0)
         for (b0, cb), pb in zip(blocks, ps):
             nisa.tensor_copy(dst=y[0:n, g0 + b0:g0 + b0 + cb], src=pb)
-    nisa.dma_copy(dst=out[0:n, 0:N], src=y)
+    if split:
+        nisa.dma_copy(dst=out.ap(pattern=[[N, n], [1, Nh]], offset=c0), src=y)
+        nisa.core_barrier(data=out, cores=(0, 1))
+    else:
+        nisa.dma_copy(dst=out[0:n, 0:N], src=y)
 
 
 @nki.jit

@@ -36,6 +36,20 @@ def test_linear(name, n):
     assert rel < 5e-3, rel
 
 
+@pytest.mark.parametrize("name", [k for k, v in SHAPES.items() if v])
+@pytest.mark.parametrize("n", [1, 32])
+def test_linear_two_core_grid(name, n):
+    """Launched as a 2-program grid (one per LNC2 physical core) the decode linear splits its columns
+    by nl.program_id and meets at a core barrier: bit-identical to the 1-program launch."""
+    K, N, wd = SHAPES[name]
+    rng = np.random.default_rng(7 + n + K + N)
+    x = (rng.standard_normal((n, K))).astype(BF)
+    w = np.clip(rng.standard_normal((K, N)) * (1.0 if wd is F8 else 0.02), -8, 8).astype(wd)
+    y1 = np.asarray(nki.simulate(ds_linear)(x, w), np.float32)
+    y2 = np.asarray(nki.simulate(ds_linear[2])(x, w), np.float32)
+    np.testing.assert_array_equal(y2, y1)
+
+
 @pytest.mark.parametrize("n", [1, 3, 8, 32, 200])  # 1-8: D on partitions; 32, 200: rows on partitions
 def test_hc_pre_post(n):
     rng = np.random.default_rng(n)

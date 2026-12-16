@@ -79,6 +79,8 @@ def main(argv=None):
     ap.add_argument("--rank", type=int, default=0)
     ap.add_argument("--out", required=True)
     ap.add_argument("--no-compile", action="store_true")
+    ap.add_argument("--grid", type=int, default=1, help="SPMD programs: 2 launches one per LNC2 physical core "
+                    "(ops that split by nl.program_id, e.g. the decode linear, then halve their work)")
     ap.add_argument("--segment", type=int, help="build only this segment of the program (segments.py)")
     ap.add_argument("--rule", default="index", help="segment cut rule (segments.cuts)")
     a = ap.parse_args(argv)
@@ -97,7 +99,7 @@ def main(argv=None):
         seg = {"segment": a.segment, "rule": a.rule, "seg_layers": p.meta["layers"], "canon": segments.canon_hash(p)}
     fn = f"step_{a.phase}_{str(a.bucket).replace('x', '_')}" + (f"_s{a.segment}" if a.segment is not None else "")
     (out / "step.py").write_text(lower(p, NKI_KERNELS, func_name=fn))
-    rec = {"phase": a.phase, "bucket": a.bucket, "layers": a.layers, "opts": a.opts, "rank": a.rank,
+    rec = {"phase": a.phase, "bucket": a.bucket, "layers": a.layers, "opts": a.opts, "rank": a.rank, "grid": a.grid,
            "nodes": len(p.nodes), "lower_s": round(time.time() - t0, 2), **seg}
     if not a.no_compile:
         os.environ.setdefault("NEURON_LOGICAL_NC_CONFIG", "2")
@@ -113,7 +115,8 @@ def main(argv=None):
         _compile_only()
         t1, result = time.time(), "compiled"
         try:
-            nki.execute(getattr(mod, fn), **args)
+            kern = getattr(mod, fn)
+            nki.execute(kern[a.grid] if a.grid > 1 else kern, **args)
         except ImportError as e:
             result = f"ImportError: {str(e)[:120]}"
         except Exception as e:  # noqa: BLE001  a real compile failure must be visible
