@@ -12,7 +12,7 @@ Golden: the model repo's `inference/model.py` at 314113f8 with CPU torch kernels
 
 | item | state | evidence |
 |---|---|---|
-| 1 kernels in `nki.simulate`, collectives in `multi_rank_simulate` | done; B8 step-sim reruns pending | `tests/test_nki_*.py` (216 engine tests pass), `tests/test_step_sim.py` |
+| 1 kernels in `nki.simulate`, collectives in `multi_rank_simulate` | done; B8 step-sim reruns open | `tests/test_nki_*.py` (216 engine tests pass), `tests/test_step_sim.py` |
 | 2 NEFFs compile (1, 2, 40 layers; decode, prefill, mixed) | done | `compile/neffs_2026-12-16.jsonl` (65 of 65 builds ok) |
 | 3 engine end to end on CPU: mixed steps, batched = alone, pads inert | done | `rust/usmith-serve/tests/dsv41_pyref.rs` (pyref worker), `tests/test_logit_match.py` |
 | 4 2-4 layer logit match vs inference/model.py | done | `tests/test_logit_match.py` (fp32 golden ~1e-6 rel) |
@@ -23,7 +23,8 @@ B8 8.2e-3 with the fp32 wire. Every node is at bf16 output rounding or exact on 
 The B8 runs of layers 2+3 and 14+15 failed two harness checks, both fixed in 30e6eda:
 - top-k positions were compared in order (the kernel emits score order, the reference ascending);
 - ckv entries of open compression groups were compared (the kernel writes them, nothing reads them).
-Reruns are going on the CPU box.
+The reruns were stopped when the CPU box was retired. Next, on the device host (2 TB RAM):
+`pytest -q engines/deepseek_v4_1_flash/tests/test_step_sim.py -k "8"` (about 1 TB and 40 min per case).
 
 ## Open points
 

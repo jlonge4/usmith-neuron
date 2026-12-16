@@ -28,10 +28,15 @@ NP = {"bf16": "bfloat16", "fp32": np.float32, "int32": np.int32, "fp8": "float8_
 
 
 def build_program(phase: str, bucket, layers, opts: str, rank: int = 0):
-    from usmith.campaign import load
-
     from engines.deepseek_v4_1_flash.config import DSV41_FLASH
-    from engines.deepseek_v4_1_flash.model import build_decode, build_mixed, build_prefill, opts_from, state_slots
+    from engines.deepseek_v4_1_flash.model import (
+        build_decode,
+        build_mixed,
+        build_prefill,
+        opts_from,
+        state_slots,
+    )
+    from usmith.campaign import load
     c = load(CAMPAIGN)
     cfg = DSV41_FLASH if layers is None else dataclasses.replace(DSV41_FLASH, layer_ids=tuple(layers))
     o = opts_from(opts)
@@ -51,6 +56,19 @@ def _array(t):
     return np.zeros(t.shape, dt)
 
 
+def _compile_only():
+    """``nki.execute`` compiles the NEFF, then runs it on a NeuronCore. A step NEFF is a 64-rank collective
+    program, so on a device host that run would wait for its peers: stop after the NEFF is written."""
+    import nki  # noqa: F401  (loads nki._standalone.execute)
+    from nki.compiler import driver as d
+    ex = sys.modules["nki._standalone.execute"]  # the module: the package re-exports the function by that name
+
+    def compile_neff(bir, compile_opts, inputs, executor=None):
+        d._compile_bir_to_neff(bir, compile_opts, d._tensor_inputs(inputs))
+
+    ex.run_from_bir = compile_neff
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--phase", default="decode", choices=["decode", "prefill", "mixed"])
@@ -61,9 +79,8 @@ def main(argv=None):
     ap.add_argument("--out", required=True)
     ap.add_argument("--no-compile", action="store_true")
     a = ap.parse_args(argv)
-    from usmith.graph.lower_nki import ident, lower
-
     from engines.deepseek_v4_1_flash.engine import NKI_KERNELS
+    from usmith.graph.lower_nki import ident, lower
     layers = None if a.layers == "all" else [int(x) for x in a.layers.split(",")]
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -84,7 +101,8 @@ def main(argv=None):
         params = [t for t in p.tensors.values() if t.kind in ("input", "weight", "state")]
         args = {ident(t.name): _array(t) for t in params}
         import nki
-        t1, result = time.time(), "executed"
+        _compile_only()
+        t1, result = time.time(), "compiled"
         try:
             nki.execute(getattr(mod, fn), **args)
         except ImportError as e:
