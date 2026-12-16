@@ -16,6 +16,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 Category = Literal["kernel", "between", "deployment", "serving"]
 Outcome = Literal["kept", "dropped", "reverted", "inconclusive"]
 DType = Literal["bf16", "fp16", "fp32", "fp8"]
+# How weights are held in HBM: a plain dtype, or 4-bit blocks dequantized inside the kernel.
+WeightFormat = Literal["bf16", "fp16", "fp32", "fp8", "fp4-in-hbm"]
 
 PREDICTION_REQUIRED_CATEGORIES = ("kernel", "between", "deployment", "serving")
 
@@ -36,7 +38,10 @@ class LayoutConfig(StrictModel):
     max_pages_per_seq: int = Field(gt=0)
     dtype: DType = "bf16"
     kv_dtype: DType = "bf16"
-    moe_layout: Literal["tp", "ep"] | None = None
+    # "tp": every expert split over all ranks; "ep": whole experts per rank; "epN": hybrid, experts in N
+    # groups (EP over the groups), each group's experts split by TP over its tp/N ranks.
+    moe_layout: str | None = Field(default=None, pattern=r"^(tp|ep|ep[1-9][0-9]*)$")
+    weight_dtype: WeightFormat | None = None  # None: weights in ``dtype``
 
 
 class BucketsConfig(StrictModel):

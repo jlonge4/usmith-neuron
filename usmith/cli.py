@@ -28,6 +28,13 @@ import sys
 from pathlib import Path
 
 
+def _moe_layout(v: str) -> str:
+    import re
+    if not re.fullmatch(r"tp|ep|ep[1-9][0-9]*", v):
+        raise argparse.ArgumentTypeError(f"moe layout must be tp, ep or epN, got {v!r}")
+    return v
+
+
 def _campaign(path, hardware=None, tp=None, moe_layout=None):
     from .campaign import load
     return load(path, hardware, tp, moe_layout)
@@ -198,7 +205,7 @@ def main(argv=None):
     e.add_argument("--target-ms", type=float, help="goal step time: report whether it is at or above the floor")
     e.add_argument("--hardware", help="usmith.hw name, overriding campaign.yaml (e.g. trn2-lnc1)")
     e.add_argument("--tp", type=int, help="TP degree, overriding the campaign layout")
-    e.add_argument("--moe-layout", choices=["tp", "ep"], help="MoE layout, overriding the campaign layout")
+    e.add_argument("--moe-layout", type=_moe_layout, help="MoE layout (tp | ep | epN hybrid), overriding the campaign layout")
     e.add_argument("--vision-config", help="vision: HF config.json (or its vision_config) of the image encoder")
     e.add_argument("--images", type=int, default=1, help="vision: images encoded in one step")
     e.add_argument("--vision-tp", type=int,
@@ -220,7 +227,7 @@ def main(argv=None):
     at.add_argument("--measured-us", type=float, help="default: the profile's span")
     at.add_argument("--hardware")
     at.add_argument("--tp", type=int)
-    at.add_argument("--moe-layout", choices=["tp", "ep"], help="MoE layout, overriding the campaign layout")
+    at.add_argument("--moe-layout", type=_moe_layout, help="MoE layout (tp | ep | epN hybrid), overriding the campaign layout")
     at.set_defaults(fn=cmd_attribute)
     lo = sub.add_parser("lower")
     lo.add_argument("campaign")

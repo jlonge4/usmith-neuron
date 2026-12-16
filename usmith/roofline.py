@@ -17,7 +17,9 @@ from dataclasses import dataclass, field
 
 from .hw import Hardware
 
-DTYPE_BYTES = {"bf16": 2, "fp16": 2, "fp32": 4, "fp8": 1, "int8": 1, "int32": 4}
+# fp4: two values per byte (block scales are separate tensors, e.g. one e8m0 byte per 32 values).
+DTYPE_BYTES = {"bf16": 2, "fp16": 2, "fp32": 4, "fp8": 1, "fp4": 0.5, "e8m0": 1, "int8": 1, "int32": 4,
+               "int64": 8}
 
 
 @dataclass(frozen=True)

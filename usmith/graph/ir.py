@@ -49,7 +49,7 @@ class Tensor:
         n = 1
         for s in self.shape:
             n *= int(s)
-        return n * DTYPE_BYTES[self.dtype]
+        return int(-(-n * DTYPE_BYTES[self.dtype] // 1))  # fp4 packs two per byte: round up
 
 
 @dataclass

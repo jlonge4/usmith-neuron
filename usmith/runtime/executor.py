@@ -14,8 +14,9 @@ from ..graph.ir import Program
 from ..graph.verify import verify
 from ..kernels import registry
 
-_NP = {"bf16": np.float32, "fp16": np.float32, "fp32": np.float32, "fp8": np.float32, "int8": np.int8,
-       "int32": np.int32}
+_NP = {"bf16": np.float32, "fp16": np.float32, "fp32": np.float32, "fp8": np.float32, "fp4": np.float32,
+       "e8m0": np.float32, "int8": np.int8,
+       "int32": np.int32, "int64": np.int64}
 
 
 class StepExecutor:
