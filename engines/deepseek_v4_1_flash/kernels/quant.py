@@ -71,12 +71,14 @@ def qdq(x, tt: int, d: int, block: int, fmt: str, scale: str, tag: str):
         round_grid(sc, tmp, rt, 3, 2.0 ** -9)
     inv = nl.ndarray((tt, nb), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_inv"))
     nisa.reciprocal(dst=inv, data=sc)
-    y = nl.ndarray((tt, block), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_y"))
-    st = nl.ndarray((tt, block), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_st"))
-    rst = nl.ndarray((tt, block), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_rst"))
-    for b in range(nb):
-        xb = x[0:tt, b * block:(b + 1) * block]
-        nisa.tensor_scalar(y, xb, op0=nl.multiply, operand0=inv[0:tt, b:b + 1], op1=nl.minimum, operand1=vmax)
-        nisa.tensor_scalar(y, y, op0=nl.maximum, operand0=-vmax)
-        round_grid(y, st, rst, mbits, min_step)
-        nisa.tensor_scalar(xb, y, op0=nl.multiply, operand0=sc[0:tt, b:b + 1])
+    # whole tile at once: per-block scales broadcast along each block (step-0 AP), so ~19 ops in total
+    # instead of ~11 per block (16 blocks of [tt, 32] per kv row were one-lane, fixed-cost bound)
+    x3 = x.ap(pattern=[[d, tt], [block, nb], [1, block]], offset=0)
+    y = nl.ndarray((tt, d), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_y"))
+    y3 = y.ap(pattern=[[d, tt], [block, nb], [1, block]], offset=0)
+    nisa.tensor_tensor(y3, x3, inv.ap(pattern=[[nb, tt], [1, nb], [0, block]], offset=0), nl.multiply)
+    nisa.tensor_scalar(y, y, op0=nl.minimum, operand0=vmax, op1=nl.maximum, operand1=-vmax)
+    st = nl.ndarray((tt, d), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_st"))
+    rst = nl.ndarray((tt, d), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_rst"))
+    round_grid(y, st, rst, mbits, min_step)
+    nisa.tensor_tensor(x3, y3, sc.ap(pattern=[[nb, tt], [1, nb], [0, block]], offset=0), nl.multiply)
