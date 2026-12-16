@@ -331,8 +331,12 @@ impl LoadedNeff {
         )
     }
 
-    /// Queue this NEFF (nrt_async.h). `ret` must stay valid until the returned sequence completes.
-    fn schedule(&self, ret: *mut NrtStatus) -> Result<u64> {
+    /// Queue this NEFF (nrt_async.h). The runtime writes the final status into `ret` when the returned
+    /// sequence completes.
+    ///
+    /// # Safety
+    /// `ret` must stay valid until the returned sequence completes.
+    pub unsafe fn schedule(&self, ret: *mut NrtStatus) -> Result<u64> {
         let mut seq = 0u64;
         ck(
             unsafe { nrta_execute_schedule(self.model, self.in_set.0, self.out_set.0, 0, ret, &mut seq) },
@@ -1107,12 +1111,24 @@ fn load_vision(sec: &VisionSection, root: &Path, tp: usize, start_core: i32, ec:
 }
 
 /// Queue one call on every rank, then spin until all complete; each rank's completion status is checked.
-fn schedule_and_wait(ranks: &[LoadedNeff]) -> Result<()> {
+/// Whether queued sequence `seq` (`LoadedNeff::schedule`) has completed.
+pub fn is_completed(seq: u64) -> Result<bool> {
+    let mut done = false;
+    let st = unsafe { nrta_is_completed(seq, &mut done) };
+    if !done && st == 2 {
+        bail!("nrta_is_completed: sequence {seq} is not valid");
+    }
+    Ok(done)
+}
+
+/// Queue every rank with `nrta_execute_schedule` from this thread, then wait for all of them.
+pub fn schedule_and_wait(ranks: &[LoadedNeff]) -> Result<()> {
     const PENDING: NrtStatus = -1;
     let mut rets = vec![PENDING; ranks.len()];
     let mut seqs = Vec::with_capacity(ranks.len());
     for (r, ln) in ranks.iter().enumerate() {
-        match ln.schedule(&mut rets[r]) {
+        // SAFETY: rets outlives wait_all below, which waits for every queued sequence
+        match unsafe { ln.schedule(&mut rets[r]) } {
             Ok(s) => seqs.push(s),
             Err(e) => {
                 let _ = wait_all(&seqs);
