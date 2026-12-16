@@ -41,16 +41,17 @@ GB = 32768  # bytes per partition of one gathered SBUF block
 
 @nki.jit
 def ds_all_gather(x, world: int = 64):
-    """One HBM all-gather (rank-major rows [world * n, F]), then one HBM DMA into [n, world * F] (for n = 1 the
-    gather lands in place). An SBUF gather holds world * F per partition, so a [n, 2020] bf16 logits gather
-    would need 8 collectives of 256 columns (``ds_all_gather_sb``)."""
+    """One HBM all-gather (rank-major rows [world * n, F]), then one HBM DMA into [n, world * F]. An SBUF gather
+    holds world * F per partition, so a [n, 2020] bf16 logits gather would need 8 collectives of 256 columns
+    (``ds_all_gather_sb``). The collective's source and destination are both private HBM (the LNC2 simulator
+    requires matching buffers, and a step passes its temps in private HBM while a test passes shared
+    inputs), so x is first copied into a private tile."""
     n, F = x.shape
     out = nl.ndarray((n, world * F), dtype=x.dtype, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
-    if n == 1:
-        ncc.all_gather(srcs=[x], dsts=[out.reshape((world, F))], replica_group=_group(world), collective_dim=0)
-        return out
+    xs = nl.ndarray((n, F), dtype=x.dtype, buffer=nl.hbm, name=nm("ag_src"))  # hbm-lint: allowed (collective source)
+    nisa.dma_copy(dst=xs, src=x)
     g = nl.ndarray((world * n, F), dtype=x.dtype, buffer=nl.hbm, name=nm("ag_rows"))  # hbm-lint: allowed (collective destination)
-    ncc.all_gather(srcs=[x], dsts=[g], replica_group=_group(world), collective_dim=0)
+    ncc.all_gather(srcs=[xs], dsts=[g], replica_group=_group(world), collective_dim=0)
     nisa.dma_copy(dst=out.ap(pattern=[[world * F, n], [F, world], [1, F]], offset=0),
                   src=g.ap(pattern=[[F, n], [n * F, world], [1, F]], offset=0))
     return out
