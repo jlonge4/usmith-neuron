@@ -40,6 +40,11 @@ def _copy(dst, src, tag: str):
     """dst <- src (same element count, rows = first dim), through SBUF, cast to dst's dtype."""
     d2, s2 = _2d(dst), _2d(src)
     n, F = d2.shape
+    if src.dtype == dst.dtype:  # one HBM -> HBM DMA per 128 rows (no SBUF round trip: half the DMAs)
+        for r0 in range(0, n, P):
+            tt = min(P, n - r0)
+            nisa.dma_copy(dst=d2[r0:r0 + tt, 0:F], src=s2[r0:r0 + tt, 0:F])
+        return
     for r0 in range(0, n, P):
         tt = min(P, n - r0)
         for c0 in range(0, F, FB):

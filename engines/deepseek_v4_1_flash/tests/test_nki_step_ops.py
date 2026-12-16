@@ -146,3 +146,25 @@ def test_argmax_sharded(n):
     want = np.argmax(f(lg), -1)
     assert np.array_equal(tok, want)
     assert np.array_equal(get("ds_argmax_pairs").ref({"F": F}, [pairs], None)[0], want)
+
+
+@pytest.mark.parametrize("n", [1, 8, 200])
+@pytest.mark.parametrize("dt", ["bf16", "fp32"])
+def test_op_copy_into_program_tensor(n, dt):
+    """op_* write their kernel's output into the program's tensor: a direct HBM DMA when the dtypes match,
+    an SBUF cast otherwise (op_rmsnorm returns x's dtype, bf16)."""
+    import nki.language as nl
+    odt = nl.bfloat16 if dt == "bf16" else nl.float32
+
+    @nki.jit
+    def k(x, w):
+        out = nl.ndarray(x.shape, dtype=odt, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+        S.op_rmsnorm(x, w, out, "rn", eps=C.eps)
+        return out
+
+    rng = np.random.default_rng(n)
+    x = (rng.standard_normal((n, C.dim)) * 2).astype(BF)
+    w = (1 + 0.1 * rng.standard_normal(C.dim)).astype(np.float32)
+    y = f(nki.simulate(k)(x, w))
+    ref = M.rms(f(x), w, C.eps)
+    np.testing.assert_allclose(y, ref, rtol=1e-2, atol=1e-2)

@@ -113,3 +113,10 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - predicted: 19.6 ms vs floor 3.463 ms (5.66x the floor); basis: Profile of decode_1_L0_1: quant.py ops run ~64 times per layer on [1, 32] (RECIPROCAL 0.34, TS 0.23, ACT 0.23 us ...), about 76 us wall per layer, fixed-cost bound. New: ~19 ops per qdq call on [tt, d] (d <= 512, one lane at B1: ~0.4 us each), ~5 calls per layer, about 15 us. Saves ~60 us x 40 layers = ~2.4 ms from the T014 prediction (22.0).
 - lesson: Same per-element ops as before (exact). Simulate: test_nki_quant, attn_rows, compressor, indexer 57 passed. Prefill tiles also take the whole-tile path (fewer, larger instructions). Not compiled on device yet.
 - evidence: `engines/deepseek_v4_1_flash/kernels/quant.py`
+
+## T016 [kernel] T016 step-op output copy: when the kernel output and the program tensor share a dtype, one HBM-to-HBM DMA per 128 rows instead of HBM-to-SBUF plus SBUF-to-HBM per 8192-column block -- **inconclusive**
+- when: 2026-12-16T23:37:07+00:00
+- decode_1_Lall pool-mode median per step (nrt_time_tp, ms): 19.6 -> None
+- predicted: 18.2 ms vs floor 3.463 ms (5.26x the floor); basis: Profile of decode_1_L0_1 (tar 1): step_ops.py _copy is 208 source DMAs (0.53 us) and 152 destination DMAs, with 188 us of Sync semaphore waits, over 2 layers and both cores: about 38 copies per layer, 6 of them casts. Same-dtype copies drop one serial DMA plus its semaphore hop (about 1.1 us): about 32 x 1.1 = 35 us per layer, 40 layers = 1.4 ms from the T015 prediction (19.6). The Q term the floor omits is these per-op copies, which a fused step (kernels writing straight into the program tensor) would remove entirely.
+- lesson: Exact (byte copy). Simulate: test_op_copy_into_program_tensor (n 1 / 8 / 200, direct and cast paths) passes; step_ops and hc_mix 29 passed. Not compiled on device yet.
+- evidence: `engines/deepseek_v4_1_flash/kernels/step_ops.py`
