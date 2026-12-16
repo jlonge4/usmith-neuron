@@ -15,7 +15,10 @@ export.py writes the per-rank weights and a weights-only ``manifest.json``. This
 * ``slot_rows.engram``: the n-gram hash tables (``engram_hash.json``, ``engram_tables.py``) the server hashes
   every row's token history with; ``layout``, buckets, vocab, eos, tokenizer, ``prefill_back_pad``.
 
-    python -m engines.deepseek_v4_1_flash.serve_manifest --export EXP --neffs NEFFS --ckpt CKPT
+    python -m engines.deepseek_v4_1_flash.serve_manifest --export EXP --neffs NEFFS --ckpt CKPT [--prefill-via-decode]
+
+``--prefill-via-decode``: drop the prefill and mixed programs and run every prompt token by token through
+decode:1 (``prefill:1`` = ``same_as`` decode:1; one decode step per prompt token).
 """
 from __future__ import annotations
 
@@ -96,7 +99,22 @@ def programs_for(campaign_buckets, neffs: Path, out: Path, build):
     return nf, progs, built, missing
 
 
-def serve_manifest(export_dir, neffs_dir, ckpt, out_name="serve_manifest.json", engram=True) -> dict:
+def via_decode(nf: dict, progs: dict, missing: list) -> None:
+    """``--prefill-via-decode``: prompts run token by token through decode:1 (``prefill:1`` is ``same_as``
+    decode:1, so nothing is loaded twice); the prefill and mixed programs are dropped (and not read)."""
+    if "decode:1" not in progs:
+        raise SystemExit("--prefill-via-decode needs the decode:1 program")
+    for k in [k for k in progs if k.startswith(("prefill:", "mixed:"))]:
+        del progs[k]
+        missing.append(f"{k} (dropped: --prefill-via-decode)")
+    used = {c["neff"] for pr in progs.values() for c in pr.get("calls", [])}
+    for k in [k for k in nf if k not in used]:
+        del nf[k]
+    progs["prefill:1"] = {"same_as": "decode:1"}
+
+
+def serve_manifest(export_dir, neffs_dir, ckpt, out_name="serve_manifest.json", engram=True,
+                   prefill_via_decode=False) -> dict:
     from engines.deepseek_v4_1_flash.build_step import CAMPAIGN, build_program
     from engines.deepseek_v4_1_flash.config import DSV41_FLASH as cfg
     from engines.deepseek_v4_1_flash.model import state_slots
@@ -123,8 +141,11 @@ def serve_manifest(export_dir, neffs_dir, ckpt, out_name="serve_manifest.json", 
                                              build)
     if not progs:
         raise SystemExit(f"no *_Lall/kernel.neff under {neffs_dir}")
+    if prefill_via_decode:
+        via_decode(nf, progs, missing)
+        built = {k: v for k, v in built.items() if k in progs}
     for k, pr in progs.items():
-        bo = pr.get("build_opts")
+        bo = pr.get("build_opts")  # (None for a same_as alias)
         if bo is not None and _opts_key(bo) != _opts_key(opts):
             raise SystemExit(f"{k}: NEFF built with {bo}, export has {opts}")
 
@@ -181,8 +202,10 @@ def main(argv=None):
     ap.add_argument("--neffs", required=True, help="directory with <phase>_<bucket>_Lall/kernel.neff")
     ap.add_argument("--ckpt", required=True, help="checkpoint dir: config.json, tokenizer.json, inference/config.json")
     ap.add_argument("--out-name", default="serve_manifest.json")
+    ap.add_argument("--prefill-via-decode", action="store_true",
+                    help="no prefill / mixed programs: prompts run token by token through decode:1")
     a = ap.parse_args(argv)
-    sm = serve_manifest(a.export, a.neffs, a.ckpt, a.out_name)
+    sm = serve_manifest(a.export, a.neffs, a.ckpt, a.out_name, prefill_via_decode=a.prefill_via_decode)
     print(json.dumps({"manifest": str(Path(a.export) / a.out_name), "programs": sorted(sm["programs"]),
                       "missing": sm["missing_programs"], "resident": len(sm["resident"]),
                       "state_slots": sm["state_slots"]}))

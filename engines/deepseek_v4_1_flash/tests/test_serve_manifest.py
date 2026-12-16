@@ -134,3 +134,31 @@ def test_segmented_programs_bind_like_the_rust_loader(tmp_path):
     import pytest
     with pytest.raises(SystemExit):
         serve_manifest(exp, neffs, ck, engram=False)
+
+
+def test_prefill_via_decode(tmp_path):
+    """--prefill-via-decode: prefill:1 is decode:1 (same_as), no prefill / mixed program or NEFF, and the
+    decode:1 NEFF takes every input the Rust slot_rows prefill path writes for a 1-row chunk."""
+    layers = [0, 1]
+    exp = _fake_export(tmp_path, layers)
+    neffs = tmp_path / "neffs"
+    for d in ("decode_1_Lall", "decode_8_Lall", "prefill_1024_Lall", "mixed_32x1024_Lall"):
+        (neffs / d).mkdir(parents=True)
+        (neffs / d / "kernel.neff").write_bytes(b"")
+        (neffs / d / "build.json").write_text(json.dumps({"opts": DEV_OPTS}))
+    ck = tmp_path / "ck"
+    ck.mkdir()
+    (ck / "config.json").write_text(json.dumps({"eos_token_id": 1}))
+    sm = serve_manifest(exp, neffs, ck, engram=False, prefill_via_decode=True)
+    assert sorted(sm["programs"]) == ["decode:1", "decode:8", "prefill:1"]
+    assert sm["programs"]["prefill:1"] == {"same_as": "decode:1"}
+    assert sm["prefill_buckets"] == [1] and sm["mixed_chunk"] is None and sm["prefill_back_pad"]
+    assert sorted(sm["neffs"]) == ["decode_1", "decode_8"]
+    assert any(m.startswith("prefill:1024") for m in sm["missing_programs"])
+    assert any(m.startswith("mixed:32") for m in sm["missing_programs"])
+    # the prefill step's inputs (slot_rows, phase Prefill, 1 row) are the decode program's input names
+    pre = {ident(n) for n, t in build_program("prefill", 1024, layers, DEV_OPTS).tensors.items() if t.kind == "input"}
+    dec = {ident(n) for n, t in build_program("decode", 1, layers, DEV_OPTS).tensors.items() if t.kind == "input"}
+    assert pre == dec
+    seq = [r for r in sm["resident"] if r["kind"] == "seq_state"]
+    assert seq and all(r["shape"][0] == sm["state_slots"] for r in seq)
