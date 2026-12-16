@@ -1,84 +1,82 @@
 # STATUS: deepseek-v4.1-flash
 
-Current state only (<= 100 lines). History: `CHANGELOG.md`; reasons: `TACTICS.md` (T001-T006).
+Current state only (<= 100 lines). History: `CHANGELOG.md`; reasons: `TACTICS.md` (T001-T008).
 
 ## Phase
 
-CPU onboarding (GOAL.md items 1-5) for deepseek-ai/DeepSeek-V4.1-Flash on trn2.48xlarge.
-Branch `deepseek-v4.1-flash`. Step 0 (layout, weight format, engram placement) is done.
-Project-init reference gate: done (`init_refs.json`, findings in `REFERENCES.md`).
+CPU onboarding (GOAL.md items 1-5) is done except the open points below. Device bring-up started
+2026-12-16 on a trn2.48xlarge (LNC2, 64 ranks = logical cores 0-63). Branch `deepseek-v4.1-flash`.
+Golden: the model repo's `inference/model.py` at 314113f8 with CPU torch kernels (human-approved).
 
-**Host (CPU box):** x86_64, 384 vCPU, about 2.9 TiB RAM, no Neuron device. Venv `~/usmith/venv`:
-neuronx-cc 2.29, nki 0.8.0, torch 2.16 (CPU), transformers 5.6.0. Checkout `~/usmith/repo`.
+## GOAL items
 
-## Golden (human-approved 2026-12-16)
+| item | state | evidence |
+|---|---|---|
+| 1 kernels in `nki.simulate`, collectives in `multi_rank_simulate` | done; B8 step-sim reruns pending | `tests/test_nki_*.py` (216 engine tests pass), `tests/test_step_sim.py` |
+| 2 NEFFs compile (1, 2, 40 layers; decode, prefill, mixed) | done | `compile/neffs_2026-12-16.jsonl` (65 of 65 builds ok) |
+| 3 engine end to end on CPU: mixed steps, batched = alone, pads inert | done at program level; see open points | `tests/test_logit_match.py`, `rust/usmith-serve/tests/engram.rs` |
+| 4 2-4 layer logit match vs inference/model.py | done | `tests/test_logit_match.py` (fp32 golden ~1e-6 rel) |
+| 5 device handoff checklist | done | last section |
 
-transformers has no DeepSeek-V4.1 model (5.6.0 through main ship `deepseek_v4`, a different
-architecture). The human approved the change on 2026-12-16 in these words:
-"just make deepseekv4.1 match torch". The golden is the model repo's `inference/model.py` at
-revision 314113f8, with the tilelang kernels replaced by CPU torch functions written from their
-source. GOAL.md item 4 carries the new wording (commit 4251430).
+Step sim (64 ranks, teacher forced at the quantizers and discrete picks): layer 0 B1 2.2e-2,
+B8 8.2e-3 with the fp32 wire. Every node is at bf16 output rounding or exact on its own inputs.
+The B8 runs of layers 2+3 and 14+15 failed two harness checks, both fixed in 30e6eda:
+- top-k positions were compared in order (the kernel emits score order, the reference ascending);
+- ckv entries of open compression groups were compared (the kernel writes them, nothing reads them).
+Reruns are going on the CPU box.
 
-## Layout decision (T001, pre-approved campaign.yaml edit applied 2026-12-16)
+## Open points
 
-`hardware: trn2-lnc2`, `layout.tp: 64`, `layout.moe_layout: tp` (was `ep`, provisional).
-Ranking (floor_ideal ms / with collectives at measured nccom time for their message size):
+- GOAL 3 asks for the served engine through the `pyref` executor. Covered so far:
+  - the pyref programs at world=1: mixed steps, batched = alone, padded rows inert (`test_logit_match.py`);
+  - the Rust engine's own scheduling through `SlotRows` with slot reuse (`tests/engram.rs`).
+  Not covered yet: a DeepSeek pyref worker for the Rust engine.
+- Mixed programs keep the attention input weights replicated (a chunk-only shard is unpriced).
 
-| candidate | decode B=1 | decode B=32 | prefill C=2048 |
-|---|---|---|---|
-| LNC2 TP64, experts TP (winner) | 2.576 / 3.41 | 8.94 / 10.85 | 39.14 (30.03 with wq_a+wo_b shard) |
-| LNC2 TP64, experts EP | 4.37 / 5.20 | 8.94 / 10.85 | 39.14 |
-| LNC1 TP128, experts TP | 2.81 / 4.62 (proxy) | 9.16 / 12.15 | 52.3 / 77.8 |
-| LNC1 TP128, experts EP | 6.41 / 8.22 | 11.05 / 14.04 | 52.3 |
+## Layout and formats
 
-LNC1 has no measured collective at 64 or 128 ranks: its floors price collectives at the spec
-link only. Full table: `entitle/t001_sweep.txt`.
+- T001: LNC2 TP64, experts TP. T004 and T005 dropped. T006: hc_fn in bf16.
+- T007: fp32 all-reduce wire for decode only. It costs +0.19% at B1 and cuts the forced logit error from 2.2e-2 to 8.2e-3.
+- T008, the first-device format: dense linears and engram in bf16, experts e4m3 with per-channel fp32 scales.
 
-Per-program options (`USMITH_DSV41_OPTS`): decode keeps the attention input weights replicated
-(T004: sharding them adds 40-340 collectives at 64 ranks and loses). Prefill column-shards
-wq_a and wo_b over the replicated weights (no extra HBM). Mixed stays replicated for now: the
-current graph applies the shard to the decode rows too and loses 1.2 ms. Attention DP8 dropped (T005).
-hc_fn in bf16 (T006), pending the logit match.
+| program | fp8 floor_ideal / with nccom | T008 floor_ideal |
+|---|---|---|
+| decode B1 | 2.571 / 3.41 ms | 3.463 ms |
+| decode B32 | 8.77 / 10.85 ms | 9.98 ms |
+| prefill C2048 | 39.14 ms | 39.1 ms |
 
-## Weight format (T002) and memory
+- Next weight direction after the first device numbers: fp8 dense linears with in-kernel 32x32 block dequant.
+- Memory: the T008 export is 17.9 GB per rank (1004 tensors). The fp8 plan is 53.2 GiB per chip (T002).
 
-Experts fp8 (trn2 e4m3, per output channel), requantized from the checkpoint's FP4 at load.
-Per chip of 96 GiB at the winner: fp8 53.2 GiB (experts 31.6, engram 11.4, other 9.0, state 1.2)
-plus about 2 GiB of activations if buffers are reused per layer. bf16 is 84.8 GiB before
-activations (no headroom). FP4-in-HBM is 38.4 GiB, but its vector-engine dequant is unpriced.
-`layout.weight_dtype: fp8` already matches T002; its comment still says "provisional" (not a
-pre-approved field, so left alone).
+## Device (trn2.48xlarge, first results 2026-12-16)
 
-Engram (T003): tables in HBM, rows sharded over all 64 ranks; hashing on the host.
+- Export: `engines/deepseek_v4_1_flash/export.py` ran on the device host. 1004 tensors, no errors.
+- NEFF tar 1 (decode 1/2/40 layers B1/8/32, prefill_1024_L0, mixed_8x1024_L0): sha256 verified 9/9.
+- decode_1_L0 rollout (256 steps): median 5.88 ms, min 5.44 ms of wall time per step. Entitle of this
+  1-layer program: 121.5 us (`entitle/trn2-lnc2_tp64_tp_dev_t008_decode1_L0.txt`).
+  - At one layer this is fixed per-step cost: 64 thread spawns, 64 synchronous executes, 3 collectives.
+  - nrt_time_tp on L0, L0_1 and Lall gives the per-layer split.
+- No logits were dumped in that run: the NEFF outputs are named `output_<i>`. Fixed in 30e6eda
+  (`outputs.json`), so the compare against the golden is the next run.
 
-## Factory changes on this branch (tests pass: 182 passed, 9 skipped)
+## Serving path (Rust, usmith-serve over libnrt)
 
-`layout.weight_dtype`; hybrid `epN` MoE layout; fp4 / e8m0 / int64 dtypes; collective latency
-keyed by group size (`op@world`); measured LNC2 small-message latency at 8-64 ranks; a campaign
-roofs.json plain op key replaces the built-in per-group table.
-
-## Roofs
-
-`roofs.json`: trn2-lnc2 link 329 GB/s (nccom-test all_reduce, 64 ranks, 1 GiB). Taken from the
-parallelism-planner reference data, not yet measured on this campaign's host. TE and HBM roofs are
-spec values.
-
-## In progress
-
-- GOAL item 4 (golden + 2-4 layer logit match): subagent, branch `dsv41-golden` (local), box
-  directory `~/usmith/wt-golden`.
-- GOAL item 2 (NKI kernels in nki.simulate at LNC2 TP64 shapes): subagent, branch `dsv41-nki`
-  (local), box directory `~/usmith/wt-nki`. Order: RMSNorm, hc_mix (bf16), router, experts TP.
-- Box: unit gate (`pytest -q tests`) running in `~/usmith/repo`.
+- `executor/slot_rows.rs` builds the state-slot step inputs: a state slot per row, `nvalid`, engram
+  ids, and the `_chunk` / `_dec` row sets of mixed steps. The nrt executor uses it when the manifest
+  has `slot_rows`.
+- `engram.rs` is the n-gram hasher. Its tables come from `engram_tables.py`, and it matches the golden
+  on the real tokenizer tables.
+- `serve_manifest.py` turns the export plus the NEFFs into `serve_manifest.json`.
+- Start: `usmith-serve --executor nrt --manifest EXP/serve_manifest.json` (127.0.0.1).
+- Gaps: no DeepSeek chat template (bench uses raw prompts); the engine runs one mixed program (mixed:32).
 
 ## Next
 
-1. Merge the two subagent branches after fresh review. Make hc_dtype=bf16 and the prefill
-   wq_a+wo_b shard the engine defaults once the logit match accepts them.
-2. Price a chunk-only shard for the mixed programs.
-3. Remaining kernels (attention, compressor, indexer, engram, hc_post) in simulate; then
-   multi_rank_simulate for collectives; neuronx-cc compiles (1, 2, 40 layers).
-4. pyref end-to-end (GOAL item 5), then the device handoff checklist.
+1. Device: golden compare of the 1- and 2-layer rollouts; nrt_time_tp per-layer split; 40-layer
+   decode timing against the T008 floors; then prefill and mixed (tar 2).
+2. Serve bring-up: serve_manifest, start usmith-serve, `usmith bench` against it.
+3. Profile the 1-layer NEFF; attribute the gap to the floor (`usmith attribute`).
+4. fp8 dense linears with in-kernel block dequant (after first device numbers).
 
 ## Questions for the human
 
@@ -86,9 +84,14 @@ spec values.
 
 ## Device handoff checklist
 
-- [ ] Measure HBM and TE roofs on trn2.48xlarge (LNC2, all cores loaded); replace spec roofs.
-- [ ] Measure all_reduce / all_gather at 64 ranks inside a step NEFF (in-kernel vs nccom-test).
-- [ ] Confirm LNC2 TP64 experts TP floors against a 1-2 layer device profile.
-- [ ] Export: fp8 per-channel requantization of the FP4 experts; contiguous per-rank expert slices.
-- [ ] Engram row ids from the host hasher (needs the tokenizer's compressed token map).
-- [ ] 40-layer NEFFs for decode 1/8/32, prefill 1024/2048, mixed 8+1024 and 32+1024.
+- [x] Export on the device host: `python -m engines.deepseek_v4_1_flash.export --ckpt CKPT --out EXP --workers 16`.
+- [x] NEFF tar 1 relayed and sha256-checked (decode, prefill_1024_L0, mixed_8x1024_L0).
+- [ ] NEFF tar 2: prefill 1024/2048 and mixed 8x1024/32x1024, 40 layers (from `build/dev/`).
+- [ ] Rollouts: `device_check stage` (`--engram-tables` for layer 1), `nrt_rollout_tp` with
+      `NEURON_RT_VISIBLE_CORES=0-63 NEURON_LOGICAL_NC_CONFIG=2`, `device_check compare`, for
+      L0, L0_1, L2_3, L20_24. Accept: argmax agreement and logits rel L2 at the step-sim level.
+- [ ] `nrt_time_tp` medians: L0, L0_1, Lall at B1; Lall at B8 and B32 (`device_check time`).
+- [ ] Measure HBM and TE roofs and 64-rank collectives inside a step NEFF; replace the spec roofs.
+- [ ] Profile decode_1_L0_1 and the 40-layer B1 NEFF; attribute against entitle.
+- [ ] `serve_manifest.py`, then `usmith-serve --executor nrt`, then `usmith bench` against vllm/sglang baselines.
+- [ ] fp8 dense linears (block dequant in kernel); prefill fp32 wire only if the prefill logit gate fails.

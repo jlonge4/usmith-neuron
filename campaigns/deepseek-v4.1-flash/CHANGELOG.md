@@ -17,3 +17,21 @@
   bf16 (pending the logit match). campaign.yaml: moe_layout ep -> tp (pre-approved edit);
   hardware and tp unchanged (already the winner).
 - roofs.json: trn2-lnc2 link 329 GB/s from nccom-test at 64 ranks.
+- Kernels: every engine kernel in `nki.simulate` at TP64 per-rank shapes (attention rows, sparse
+  attention, compressor, indexer, engram, experts decode and prefill, hc mix/pre/post, norms,
+  router, quantizers), and the prefill chunk kernels (index select mask, ring write, compress,
+  index score, sparse attention) in 128-row tiles. Step sim: 64-rank `multi_rank_simulate`
+  against a lockstep NumPy executor, teacher forced at the quantizers (d45936b).
+- T007: fp32 all-reduce wire, decode only. T008: first-device weight format (bf16 dense linears
+  and engram, e4m3 experts with per-channel scales), priced with entitle.
+- Compiles: 1, 2 and 40-layer NEFFs of decode 1/8/32, prefill 1024/2048 and mixed 8x1024 and
+  32x1024 (CPU options and device options); `compile/neffs_2026-12-16.jsonl`.
+- Device prep (b72eab6): `export.py` (HF fp8/fp4 checkpoint to per-rank TP64 files),
+  `device_check.py` (stage, golden compare, timing), `nrt_rollout_tp` (256-step rollout).
+- Serving (54edcc8): Rust `engram.rs` hasher and `executor/slot_rows.rs` state-slot inputs,
+  `engram_tables.py`, `serve_manifest.py`; engine-driven test with slot reuse.
+- Device, first run: export done on the device host (17.9 GB per rank); decode_1_L0 rollout
+  median 5.88 ms per step; no logits dumped (NEFF outputs are `output_<i>`), fixed with
+  `outputs.json` (30e6eda). LNC2 needs `NEURON_RT_VISIBLE_CORES=0-63` for 64 ranks.
+- Step-sim harness: top-k positions compared as a set; open compression group entries left out
+  of the final-state check (30e6eda).
