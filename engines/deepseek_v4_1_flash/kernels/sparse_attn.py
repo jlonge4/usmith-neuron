@@ -30,7 +30,7 @@ def _col_scores(keys, qb, d: int, tag: str):
 
 
 @nki.jit
-def ds_sparse_attn_decode(q, kv_new, ring, sink, pos, slots, ckv=None, idx=None):
+def ds_sparse_attn_decode(q, kv_new, ring, sink, pos, slots, ckv=None, idx=None):  # dma-lint: budget=384 (about 11 per decode row, n <= 32)
     """q [n, 1, d] bf16, kv_new [n, d] bf16, ring [S, W, d] bf16, sink [1] fp32, pos / slots [n] int32,
     ckv [S, C, d] bf16 and idx [n, K] int32 for compressed layers -> [n, 1, d] fp32."""
     n, hq, d = q.shape
@@ -82,17 +82,20 @@ def ds_sparse_attn_decode(q, kv_new, ring, sink, pos, slots, ckv=None, idx=None)
         sc = _col_scores(kr, qb, d, f"{g}_ring")
         cols.append((sc, ok, kr))
         # ---- selected compressed latents
-        for t in range(K // P):
-            ix = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf, name=f"{g}_ix{t}")
-            nisa.dma_copy(dst=ix, src=idx.ap(pattern=[[1, P], [1, 1]], offset=r * K + t * P))
+        # all K indices of row r in one DMA: tile t, partition p holds key p * KT + t (16 B rows)
+        KT = K // P
+        if KT:  # compressed layer
+            ixa = nl.ndarray((P, KT), dtype=nl.int32, buffer=nl.sbuf, name=f"{g}_ixa")
+            nisa.dma_copy(dst=ixa, src=idx.ap(pattern=[[KT, P], [1, KT]], offset=r * K))  # dma-lint: budget=32 (one per row)
+            sf = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf, name=f"{g}_sf")
+            nisa.dma_copy(dst=sf, src=slots.ap(pattern=[[0, P], [1, 1]], offset=r))
+            sff = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"{g}_sff")
+            nisa.tensor_copy(dst=sff, src=sf)
+        for t in range(KT):
             xf = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"{g}_xf{t}")
-            nisa.tensor_copy(dst=xf, src=ix)
+            nisa.tensor_copy(dst=xf, src=ixa[0:P, t:t + 1])
             okc = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"{g}_okc{t}")
             nisa.tensor_scalar(okc, xf, op0=nl.greater_equal, operand0=0.0)
-            sf = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf, name=f"{g}_sf{t}")
-            nisa.dma_copy(dst=sf, src=slots.ap(pattern=[[0, P], [1, 1]], offset=r))
-            sff = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"{g}_sff{t}")
-            nisa.tensor_copy(dst=sff, src=sf)
             nisa.tensor_scalar(xf, xf, op0=nl.maximum, operand0=0.0)
             nisa.scalar_tensor_tensor(dst=xf, data=sff, op0=nl.multiply, operand0=float(C), op1=nl.add, operand1=xf)
             gi = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf, name=f"{g}_gi{t}")
