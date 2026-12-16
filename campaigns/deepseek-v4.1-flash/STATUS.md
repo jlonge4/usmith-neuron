@@ -14,7 +14,7 @@ Golden: the model repo's `inference/model.py` at 314113f8 with CPU torch kernels
 |---|---|---|
 | 1 kernels in `nki.simulate`, collectives in `multi_rank_simulate` | done; B8 step-sim reruns pending | `tests/test_nki_*.py` (216 engine tests pass), `tests/test_step_sim.py` |
 | 2 NEFFs compile (1, 2, 40 layers; decode, prefill, mixed) | done | `compile/neffs_2026-12-16.jsonl` (65 of 65 builds ok) |
-| 3 engine end to end on CPU: mixed steps, batched = alone, pads inert | done at program level; see open points | `tests/test_logit_match.py`, `rust/usmith-serve/tests/engram.rs` |
+| 3 engine end to end on CPU: mixed steps, batched = alone, pads inert | done | `rust/usmith-serve/tests/dsv41_pyref.rs` (pyref worker), `tests/test_logit_match.py` |
 | 4 2-4 layer logit match vs inference/model.py | done | `tests/test_logit_match.py` (fp32 golden ~1e-6 rel) |
 | 5 device handoff checklist | done | last section |
 
@@ -27,10 +27,9 @@ Reruns are going on the CPU box.
 
 ## Open points
 
-- GOAL 3 asks for the served engine through the `pyref` executor. Covered so far:
-  - the pyref programs at world=1: mixed steps, batched = alone, padded rows inert (`test_logit_match.py`);
-  - the Rust engine's own scheduling through `SlotRows` with slot reuse (`tests/engram.rs`).
-  Not covered yet: a DeepSeek pyref worker for the Rust engine.
+- GOAL 3 runs the Rust engine through the pyref executor on the 4-layer models A and B.
+  - Setup: 5 requests on 3 state slots, two-chunk prefills, 6 mixed steps per run.
+  - Outputs equal each request alone, and garbage in the padded rows changes nothing.
 - Mixed programs keep the attention input weights replicated (a chunk-only shard is unpriced).
 
 ## Layout and formats
