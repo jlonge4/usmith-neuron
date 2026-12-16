@@ -19,12 +19,11 @@ from pathlib import Path
 
 import numpy as np
 
-from usmith.graph.lower_nki import ident, lower
-from usmith.kernels import registry
-
 from engines.deepseek_v4_1_flash import ref_kernels  # noqa: F401  (registers the ds_* refs)
 from engines.deepseek_v4_1_flash.build_step import NP, build_program
 from engines.deepseek_v4_1_flash.engine import NKI_KERNELS
+from usmith.graph.lower_nki import ident, lower
+from usmith.kernels import registry
 
 os.environ.setdefault("NEURON_LOGICAL_NC_CONFIG", "2")
 os.environ.setdefault("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
@@ -58,7 +57,7 @@ def _init(t, rng):
         v = rng.standard_normal(sh)
     else:
         fan_in = sh[-2] if len(sh) >= 2 else 1
-        if name.endswith("hc_attn_fn") or name.endswith("hc_ffn_fn"):
+        if name.endswith(("hc_attn_fn", "hc_ffn_fn")):
             fan_in = sh[-1]
         v = rng.standard_normal(sh) * fan_in ** -0.5
         if t.dtype == "fp8":  # the fp8 grid: keep the values in its normal range
@@ -206,6 +205,15 @@ def local_ref(progs, envs, j, r):
     return registry.get(n.kernel).ref(n.attrs, ins, [None] * len(n.writes))
 
 
+def topk_as_set(a):
+    """Top-k positions per row, ascending with -1 pads last: the decode index select kernel emits them in
+    descending score order, the reference ascending (the same set)."""
+    a = np.asarray(a)
+    big = np.iinfo(np.int32).max
+    s = np.sort(np.where(a < 0, big, a), axis=-1)
+    return np.where(s == big, -1, s)
+
+
 def local_errors(progs, envs, ranks=(0,)):
     """Per node: the ref run on the kernel's own inputs vs the kernel's output (relative L2, worst over the
     given ranks and outputs). Isolates each node's error from the error it inherits."""
@@ -227,8 +235,10 @@ def local_errors(progs, envs, ranks=(0,)):
         for r in ranks:
             n = progs[r].nodes[j]
             ys = local_ref(progs, envs, j, r)
-            for w, y in zip(n.writes, ys):
+            for k, (w, y) in enumerate(zip(n.writes, ys)):
                 got = val(envs[r], w)
+                if n0.kernel == "ds_index_select" and k == 0 and not n0.attrs.get("chunk"):
+                    got, y = topk_as_set(got), topk_as_set(y)
                 y = np.asarray(y, F32)
                 den = max(float(np.linalg.norm(y)), 1e-30)
                 worst = max(worst, float(np.linalg.norm(np.asarray(got, F32) - y)) / den)

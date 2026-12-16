@@ -8,12 +8,15 @@ top-k positions, argmax) exact. The written caches are checked against the locks
 The end-to-end logit error is printed, not bounded: with random weights the fp8 quantizers inside the
 layer (kv rows, attention output) amplify bf16 rounding differences into full fp8 steps.
 """
+import re
+
 import numpy as np
 import pytest
 
 nki = pytest.importorskip("nki", reason="needs NKI (the Neuron SDK, or the NKI CPU simulator)")
 
 from engines.deepseek_v4_1_flash import step_sim
+from engines.deepseek_v4_1_flash.config import DSV41_FLASH as C
 
 OPTS = "cache_dtype=bf16,hc_dtype=bf16"
 TOL = {"all_reduce": 2e-2}
@@ -33,6 +36,22 @@ def _chunk_inputs(n, nvalid, p0, slot=3, seed=6):
             "nvalid": np.array([nvalid]), "engram_ids": rng.integers(0, 384006168, (n, 2, 24))}
 
 
+def _state_err(name, got, ref, inputs, phase):
+    """Relative L2 of a final state. A decode row of an open compression group (ratio > 1) writes its next
+    compressed entry p // r with a partial value that no row reads (it is past (p + 1) // r) and the next
+    row of the group overwrites; the reference leaves the entry alone, so those entries are not compared."""
+    got, ref = np.asarray(got, np.float32).copy(), np.asarray(ref, np.float32)
+    m = re.fullmatch(r"l(\d+)\.(ckv|idxk)", name)
+    if m and phase == "decode":
+        r = C.ratio(int(m.group(1)))
+        if r > 1:
+            for k in range(int(inputs["nvalid"][0])):
+                p, s = int(inputs["positions"][k]), int(inputs["slots"][k])
+                if (p + 1) % r:
+                    got[s, p // r] = ref[s, p // r]
+    return float(np.linalg.norm(got - ref) / np.linalg.norm(ref))
+
+
 def check_step(layers, n, out_dir, ranks=(0, 63), opts=OPTS, phase="decode", inputs=None):
     inputs = inputs if inputs is not None else _inputs(n, 5)
     outs, envs, progs, data = step_sim.run(phase, n, layers, opts, inputs, out_dir, expose=True)
@@ -47,8 +66,7 @@ def check_step(layers, n, out_dir, ranks=(0, 63), opts=OPTS, phase="decode", inp
             bad.append((name, kernel, err))
     for t in progs[0].tensors.values():
         if t.kind == "state" and "out:" + t.name in kenv[0]:
-            e = max(float(np.linalg.norm(kenv[r]["out:" + t.name] - envs[r][t.name]) / np.linalg.norm(envs[r][t.name]))
-                    for r in ranks)
+            e = max(_state_err(t.name, kenv[r]["out:" + t.name], envs[r][t.name], inputs, phase) for r in ranks)
             print(f"state {t.name:22s} {e:.3e}")
             if e > 2e-2:
                 bad.append((t.name, "state", e))

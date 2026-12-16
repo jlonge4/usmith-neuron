@@ -1,14 +1,18 @@
 """First device check of DeepSeek-V4.1-Flash on a trn2.48xlarge (LNC2, 64 ranks), from the export.py output.
 
-    # 1. stage a step NEFF's inputs (weights as links into the export, zero states, per-step inputs)
+    # 1. stage a step NEFF's inputs (weights as links into the export, zero states, per-step inputs, and
+    #    outputs.json naming the NEFF's output_<i>); engram layers (1, 14) need transformers for the golden
+    #    hasher, or --engram-tables EXP/engram_hash.json (engram_tables.py) without it
     python -m engines.deepseek_v4_1_flash.device_check stage --export EXP --layers 0 --steps 256 \\
         --tokenizer CKPT --out STAGE
-    # 2. run it on the device: weights and states loaded once, 256 decode steps of one sequence
+    # 2. run it on the device: weights and states loaded once, 256 decode steps of one sequence; with LNC2
+    #    the 64 ranks are the logical cores 0-63
+    NEURON_RT_ROOT_COMM_ID=127.0.0.1:62182 NEURON_RT_VISIBLE_CORES=0-63 NEURON_LOGICAL_NC_CONFIG=2 \\
     cargo run --release --features neuron --example nrt_rollout_tp -- NEFFS/decode_1_L0/kernel.neff STAGE OUT 64
     # 3. the same steps through the lockstep NumPy executor (the program's reference semantics, matched to
     #    the model repo's inference/model.py by tests/test_logit_match.py) on the same exported weights
     python -m engines.deepseek_v4_1_flash.device_check compare --export EXP --stage STAGE --device-out OUT
-    # 4. timing of the 40-layer NEFFs against the entitlement floors
+    # 4. timing of the 40-layer NEFFs against the entitlement floors (same environment as 2)
     python -m engines.deepseek_v4_1_flash.device_check time --neffs NEFFS --nrt-time BIN
 
 The decode check feeds one sequence (slot 1) a fixed token stream, one token per step, so both sides see the
@@ -103,7 +107,15 @@ def stage(a):
             v.tofile(out / f"rank{r}" / "engram_row0.bin")
     from engines.deepseek_v4_1_flash.config import DSV41_FLASH as cfg
     toks = _token_stream(a.tokenizer, a.steps)
-    eids = _engram_ids(a.tokenizer, toks) if "engram_ids" in p0.tensors else None
+    eids = None
+    if "engram_ids" in p0.tensors:
+        if a.engram_tables:  # the exported tables (serve_manifest / engram_tables.py): no transformers needed
+            from engines.deepseek_v4_1_flash.engram_tables import hash_ids
+            eids = hash_ids(json.loads(Path(a.engram_tables).read_text()), toks).astype(np.int32)
+        else:
+            eids = _engram_ids(a.tokenizer, toks)
+    from usmith.runtime.export import _io
+    (out / "outputs.json").write_text(json.dumps({o["neff_name"]: o["name"] for o in _io(p0, "output")}))
     for k in range(a.steps):
         sd = out / "steps" / str(k)
         sd.mkdir(parents=True, exist_ok=True)
@@ -208,6 +220,8 @@ def main(argv=None):
     s.add_argument("--opts", default=None, help="default: the export's")
     s.add_argument("--steps", type=int, default=256)
     s.add_argument("--tokenizer", default=".", help="the checkpoint directory (tokenizer.json, inference/config.json)")
+    s.add_argument("--engram-tables", default=None,
+                   help="engram_hash.json (engram_tables.py): engram ids without transformers")
     s.add_argument("--out", required=True)
     c = sp.add_parser("compare")
     c.add_argument("--export", required=True)

@@ -3,10 +3,15 @@
 //! Load: every input from `<dir>/rank<r>/<name>.bin`, else `<dir>/<name>.bin` (as `nrt_run_tp`); in-place
 //! (`.must_alias_input`) inputs become resident device tensors, so the states carry over between steps.
 //! Step k: the inputs found in `<dir>/steps/<k>/` (`<name>.bin`, or `rank<r>/<name>.bin`) are rewritten,
-//! every rank executes, and rank 0's outputs named in `NRT_ROLLOUT_DUMP` (comma list, default
-//! `logits,next_tokens`) go to `<out>/step<k>/<name>.bin`. Prints each step's wall time and the median.
+//! every rank executes, and rank 0's outputs go to `<out>/step<k>/<name>.bin`. NKI names a returned
+//! tensor `output_<i>`; `<dir>/outputs.json` (`{"output_0": "logits", ...}`, written by
+//! `device_check stage`) gives the program names the files are written under. `NRT_ROLLOUT_DUMP` (comma
+//! list of NEFF or program names) limits the dump; default every output. Prints each step's wall time and
+//! the median.
 //!
-//!   NEURON_RT_ROOT_COMM_ID=127.0.0.1:62182 NEURON_RT_VISIBLE_CORES=0-127 NEURON_LOGICAL_NC_CONFIG=2 \
+//! With LNC2 the 64 ranks are the logical cores 0-63:
+//!
+//!   NEURON_RT_ROOT_COMM_ID=127.0.0.1:62182 NEURON_RT_VISIBLE_CORES=0-63 NEURON_LOGICAL_NC_CONFIG=2 \
 //!   cargo run --release --features neuron --example nrt_rollout_tp -- NEFF DIR OUT [tp=64] [steps] [start=0]
 
 use std::collections::HashMap;
@@ -105,12 +110,30 @@ fn run(neff: &[u8], dir: &Path, out: &Path, tp: usize, steps: Option<usize>, sta
         ranks.push(ln);
         residents.push(resident);
     }
-    let dump: Vec<String> = std::env::var("NRT_ROLLOUT_DUMP")
-        .unwrap_or_else(|_| "logits,next_tokens".into())
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .map(String::from)
+    let names: HashMap<String, String> = match std::fs::read_to_string(dir.join("outputs.json")) {
+        Ok(s) => serde_json::from_str(&s).context("parsing outputs.json")?,
+        Err(_) => HashMap::new(),
+    };
+    let dump: Option<Vec<String>> = std::env::var("NRT_ROLLOUT_DUMP")
+        .ok()
+        .map(|v| v.split(',').filter(|s| !s.is_empty()).map(String::from).collect());
+    let name_of = |n: &str| names.get(n).cloned().unwrap_or_else(|| n.to_string());
+    let dumped: Vec<_> = ranks[0]
+        .tensors
+        .iter()
+        .filter(|t| !t.is_input && ranks[0].owned.contains_key(&t.name))
+        .filter(|t| {
+            dump.as_ref()
+                .is_none_or(|d| d.iter().any(|x| *x == t.name || *x == name_of(&t.name)))
+        })
+        .map(|t| (t.name.clone(), name_of(&t.name), t.size))
         .collect();
+    if dumped.is_empty() {
+        bail!("no NEFF output matches NRT_ROLLOUT_DUMP {dump:?}");
+    }
+    for (n, as_name, size) in &dumped {
+        println!("dump {n} -> {as_name}.bin ({size} B)");
+    }
     let mut times = Vec::with_capacity(n_steps);
     for k in 0..n_steps {
         let sd = dir.join("steps").join(k.to_string());
@@ -148,16 +171,10 @@ fn run(neff: &[u8], dir: &Path, out: &Path, tp: usize, steps: Option<usize>, sta
         times.push(ms);
         let od = out.join(format!("step{k}"));
         std::fs::create_dir_all(&od)?;
-        let ln = &ranks[0];
-        for t in ln
-            .tensors
-            .iter()
-            .filter(|t| !t.is_input && dump.iter().any(|d| d == &t.name))
-        {
-            let Some(dt) = ln.owned.get(&t.name) else { continue };
-            let mut buf = vec![0u8; t.size];
-            dt.read(&mut buf, 0)?;
-            std::fs::write(od.join(format!("{}.bin", t.name)), &buf)?;
+        for (n, as_name, size) in &dumped {
+            let mut buf = vec![0u8; *size];
+            ranks[0].owned[n].read(&mut buf, 0)?;
+            std::fs::write(od.join(format!("{as_name}.bin")), &buf)?;
         }
         println!("step {k}: {ms:.3} ms");
     }
