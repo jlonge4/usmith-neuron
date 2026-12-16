@@ -110,3 +110,34 @@ def test_index_score_chunk(n, p0):
     rel = np.linalg.norm(y - ref) / np.linalg.norm(ref)
     assert rel < 2e-2, rel
     assert (y[ref == 0] == 0).all()
+
+
+@pytest.mark.parametrize("Lc,ratio", [(4096, 2), (8192, 1)])
+@pytest.mark.parametrize("case", ["randn", "ties", "equal", "negative", "few", "none", "uses"])
+def test_index_select_partition_topk(Lc, ratio, case):
+    """Decode rows (n <= SEL_ROWS) take the partition-parallel top-k: same set as the reference, with
+    ties at the boundary filled in index order (the reference's stable order)."""
+    from engines.deepseek_v4_1_flash.kernels.indexer import SEL_ROWS
+    n = SEL_ROWS
+    rng = np.random.default_rng(Lc + len(case))
+    pos = np.array([Lc * ratio - 1, 5000 * ratio // 2, 3 * Lc * ratio // 4, Lc * ratio - 2][:n], np.int32)
+    score = rng.standard_normal((n, Lc)).astype(np.float32)
+    if case == "ties":
+        score = np.round(score * 4) / 4  # many exact ties at the 512th value
+    elif case == "equal":
+        score[:] = 0.0
+    elif case == "negative":
+        score = -np.abs(score) * 1e-3
+    elif case == "few":
+        pos[:] = np.array([0, 1, 700, 1023])[:n] * ratio + ratio - 1  # 1, 2, 701, 1024 valid
+    elif case == "none":
+        pos[:] = 0 if ratio == 2 else -1  # no valid position
+    cand = (rng.random((n, Lc)) < 0.7).astype(np.int32) if case == "uses" else None
+    a = {"ratio": ratio, "topk": C.index_topk}
+    reads = [score, pos] + ([cand] if cand is not None else [])
+    if cand is not None:
+        a["uses_cand"] = True
+    res = np.asarray(nki.simulate(ds_index_select_decode)(score, pos, cand, ratio=ratio, topk=C.index_topk))
+    ref = get("ds_index_select").ref(a, reads, None)[0]
+    for r in range(n):
+        assert sorted(res[r].tolist()) == sorted(ref[r].tolist()), (r, case)
