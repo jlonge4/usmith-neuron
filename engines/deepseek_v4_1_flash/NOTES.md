@@ -19,3 +19,16 @@
   counted twice in entitle.
 - trn2 fp8 is e4m3 with max 240 (not e4m3fn). FP4 checkpoint experts are requantized to it per
   output channel at load (T002).
+- Golden code: `golden/` vendors `model.py` and `engram.py` (MIT, LICENSE kept, edits marked: the
+  imports only). `golden/kernel_cpu.py` holds the CPU torch versions of the tilelang kernels.
+  `golden/loader.py` builds a small random-weight model and maps its weights into the program
+  tensors. The engram compressed token map needs the tokenizer, so the golden uses
+  `token % compressed_vocab`; the hash itself runs unchanged.
+- Logit match (`tests/test_logit_match.py`): against the fp32 run of the golden the pyref
+  programs agree to about 1e-6 relative. Against the bf16 golden the distance is the golden's own
+  bf16 rounding (rel L2 up to 0.5 in the 4-layer random models), because the discrete picks
+  (indexer top-4, routing top-2 of 8, fp8 / fp4 rounding) amplify it. With every expert routed and
+  top-k over all positions it drops to about 0.06.
+- fp8 / fp4 rounding flips: a quantize input within one fp32 ulp of a rounding boundary flips
+  under any change of summation order. The golden itself moves by up to 2e-2 rel L2 when its hc
+  weights get 1e-6 relative noise, so tests bound the fp32 match by that sensitivity.
