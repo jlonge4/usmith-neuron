@@ -55,12 +55,13 @@ The reruns were stopped when the CPU box was retired. Next, on the device host (
 - Those timings spawn a thread per rank per run (nrt_time_tp spawn mode): about 3.4 ms per step of host
   cost. Pool mode (persistent rank threads, as the server): a 64-rank launch is 0.21 ms, the first
   collective in a NEFF adds about 0.44 ms, each further one about 22 us (n=1) or 78 us (all_reduce n=32).
-- decode_1_L0 compare, 256 steps: rel L2 median 0.0079, max 0.099, argmax 240/256, no drift (gap now logged).
+  Pool medians: decode_1_L0 2.21 ms old, 2.01 ms at cb7d7f2; decode_1_Lall 55.2 ms, decode_8_Lall 85.7 ms old.
+- decode_1_L0 compare, 256 steps: rel L2 median 0.0079, max 0.099, argmax 240/256, no drift.
 
 Gaps, decode_1_L0_1 profile (`profile/`, `profile_map.py`): device 2.93 ms vs 230.9 us entitled (12.7x).
 1. hc_pre / hc_post on one vector lane: 1162 us busy, about 0.5 ms per layer (T012: D on partitions).
 2. hc_mix: 1312 us busy (Sinkhorn on one lane, 320 matmuls of 24 columns, a 17 us activation per call).
-3. Argmax over the gathered 129280 logits on one lane: 307 us per step.
+3. Argmax over the gathered 129280 logits on one lane: 307 us per step (T013: sharded, about 35 us).
 4. Attention linears: about 255 us busy per layer against a 45 us region floor; fp8 quant 135 us.
 5. Collectives about 0.3 ms per 2 layers; experts 0.2 ms.
 ## Serving path (Rust, usmith-serve over libnrt)
@@ -76,10 +77,8 @@ Gaps, decode_1_L0_1 profile (`profile/`, `profile_map.py`): device 2.93 ms vs 23
 
 ## Next
 
-1. Launch-cost probes A-D on the device host; then the fix they point to.
-2. Time T009 (gather, 6624203) and T011 (experts, bf5609e) on decode_1_L0 and decode_32_Lall.
-3. Serve bring-up: serve_manifest, start usmith-serve, `usmith bench` against it.
-4. Profile decode_1_L0_1 (`NEURON_RT_INSPECT_*`), attribute per layer (`usmith attribute`).
+1. Time T012 (hc_apply D-major) and T013 (sharded argmax, 423acec) on decode_1_L0_1 / decode_1_Lall, pool mode.
+2. hc_mix (gap 2); then serve bring-up: serve_manifest, usmith-serve, `usmith bench`.
 
 ## Questions for the human
 
@@ -95,6 +94,6 @@ Gaps, decode_1_L0_1 profile (`profile/`, `profile_map.py`): device 2.93 ms vs 23
       L0, L0_1, L2_3, L20_24. Accept: argmax agreement and logits rel L2 at the step-sim level.
 - [ ] `nrt_time_tp` medians: L0, L0_1, Lall at B1; Lall at B8 and B32 (`device_check time`).
 - [ ] Measure HBM and TE roofs and 64-rank collectives inside a step NEFF; replace the spec roofs.
-- [ ] Profile decode_1_L0_1 and the 40-layer B1 NEFF; attribute against entitle.
+- [ ] Profile decode_1_L0_1 (done, `profile/`) and the 40-layer B1 NEFF; attribute against entitle.
 - [ ] `serve_manifest.py`, then `usmith-serve --executor nrt`, then `usmith bench` against vllm/sglang baselines.
 - [ ] fp8 dense linears (block dequant in kernel); prefill fp32 wire only if the prefill logit gate fails.

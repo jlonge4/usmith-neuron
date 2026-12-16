@@ -35,6 +35,9 @@
   `outputs.json` (30e6eda). LNC2 needs `NEURON_RT_VISIBLE_CORES=0-63` for 64 ranks.
 - Step-sim harness: top-k positions compared as a set; open compression group entries left out
   of the final-state check (30e6eda).
+- T013 (423acec): greedy sample sharded by rank (argmax on the 2020-column shard, all_gather of the
+  64 (max, index) pairs, first best rank). Simulated at B 1 / 8 / 32 against np.argmax; predicted 1.75 ms
+  for decode_1_L0 (pool, from 2.01 ms).
 
 ## 2026-12-16 (evening): head gather, segmented step, launch probes, experts h-major
 
