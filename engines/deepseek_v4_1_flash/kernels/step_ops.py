@@ -200,6 +200,51 @@ def _argmax_into(x, out, tag):
     nisa.dma_copy(dst=out.reshape((n, 1)), src=ri)
 
 
+def _argmax_local_into(x, out, tag):
+    """out[r] = (max of x[r, :], first index of it) as fp32 [n, 2]: this rank's vocabulary shard (T013)."""
+    n, F = x.shape
+    assert n <= P and F <= FB
+    xs = nl.ndarray((n, F), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_x"))
+    nisa.dma_copy(dst=xs, src=x[0:n, 0:F])
+    m8 = nl.ndarray((n, 8), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_m8"))
+    nisa.max8(dst=m8, src=xs)
+    i8 = nl.ndarray((n, 8), dtype=nl.uint32, buffer=nl.sbuf, name=nm(f"{tag}_i8"))
+    nisa.nc_find_index8(dst=i8, data=xs, vals=m8)
+    pr = nl.ndarray((n, 2), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_pr"))
+    nisa.tensor_copy(dst=pr[0:n, 0:1], src=m8[0:n, 0:1])
+    nisa.tensor_copy(dst=pr[0:n, 1:2], src=i8[0:n, 0:1])
+    nisa.dma_copy(dst=out, src=pr)
+
+
+def _argmax_pairs_into(pairs, out, tag, F):
+    """pairs [n, 2W] = W rank-major (max, local index) pairs; out[r] = token of the first rank holding the max
+    (ranks own vocabulary in order, so this is the first index of the global max: np.argmax tie semantics)."""
+    n, W2 = pairs.shape
+    W = W2 // 2
+    V = float(W * F)
+    v = nl.ndarray((n, W), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_v"))
+    nisa.dma_copy(dst=v, src=pairs.ap(pattern=[[W2, n], [2, W]], offset=0))
+    ix = nl.ndarray((n, W), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_ix"))
+    nisa.dma_copy(dst=ix, src=pairs.ap(pattern=[[W2, n], [2, W]], offset=1))
+    bi = nl.ndarray((n, W), dtype=nl.int32, buffer=nl.sbuf, name=nm(f"{tag}_bi"))
+    nisa.iota(bi, [[F, W]], offset=0, channel_multiplier=0)  # r * F: the shard's first token
+    tok = nl.ndarray((n, W), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_tok"))
+    nisa.tensor_copy(dst=tok, src=bi)
+    nisa.tensor_tensor(tok, tok, ix, nl.add)  # < 2^24: exact in fp32
+    mx = nl.ndarray((n, 1), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_mx"))
+    nisa.tensor_reduce(dst=mx, data=v, op=nl.maximum, axis=1)
+    eq = nl.ndarray((n, W), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_eq"))
+    nisa.tensor_scalar(eq, v, op0=nl.equal, operand0=mx)
+    nisa.tensor_scalar(tok, tok, op0=nl.subtract, operand0=V)  # candidate = tok where eq else V; then min
+    nisa.tensor_tensor(tok, tok, eq, nl.multiply)
+    nisa.tensor_scalar(tok, tok, op0=nl.add, operand0=V)
+    r = nl.ndarray((n, 1), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_r"))
+    nisa.tensor_reduce(dst=r, data=tok, op=nl.minimum, axis=1)
+    ri = nl.ndarray((n, 1), dtype=nl.int32, buffer=nl.sbuf, name=nm(f"{tag}_ri"))
+    nisa.tensor_copy(dst=ri, src=r)
+    nisa.dma_copy(dst=out.reshape((n, 1)), src=ri)
+
+
 # ------------------------------------------------------------------ the ops (lower_nki calling convention)
 def op_embed_hc(tokens, embed, out, tag, hc=4):
     with scope(tag):
@@ -337,6 +382,16 @@ def op_add(a, b, out, tag):
 def op_argmax(x, out, tag):
     with scope(tag):
         _argmax_into(x, out, tag)
+
+
+def op_argmax_local(x, out, tag):
+    with scope(tag):
+        _argmax_local_into(x, out, tag)
+
+
+def op_argmax_pairs(pairs, out, tag, F):
+    with scope(tag):
+        _argmax_pairs_into(pairs, out, tag, F)
 
 
 def op_take_row(x, nvalid, out, tag):

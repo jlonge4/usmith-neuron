@@ -559,6 +559,26 @@ _reg("ds_take_row", infer=lambda a, x, nv: [((1, *x[0][1:]), x[1])], ref=_take_r
      doc="the last real row of a back-padded prefill chunk")
 
 
+def _argmax_local_ref(a, ins, outs):
+    x = np.asarray(ins[0], F32)
+    return [np.stack([x.max(-1), np.argmax(x, -1).astype(F32)], -1)]
+
+
+def _argmax_pairs_ref(a, ins, outs):
+    pr = np.asarray(ins[0], F32)
+    v, ix = pr[:, 0::2], pr[:, 1::2]
+    r = np.argmax(v, -1)  # first rank holding the max = first global index (ranks own vocabulary in order)
+    return [(r * int(a["F"]) + ix[np.arange(len(r)), r]).astype(np.int32)]
+
+
+_reg("ds_argmax_local", infer=lambda a, x: [((x[0][0], 2), "fp32")], ref=_argmax_local_ref,
+     cost=lambda a, ins, outs: _ew("ds_argmax_local", int(np.prod(ins[0][0])) * rl.DTYPE_BYTES[ins[0][1]], 8 * ins[0][0][0]),
+     doc="T013: (max, first index) of this rank's vocabulary shard of the logits, fp32 [n, 2]")
+_reg("ds_argmax_pairs", infer=lambda a, x: [((x[0][0],), "int32")], ref=_argmax_pairs_ref,
+     cost=lambda a, ins, outs: _ew("ds_argmax_pairs", 4 * int(np.prod(ins[0][0])), 4 * ins[0][0][0]),
+     doc="T013: the greedy token from the gathered per-rank (max, index) pairs; attr F = columns per rank")
+
+
 def _onehot_ref(a, ins, outs):
     (h,) = ins
     pre = np.zeros(h.shape[:2], F32)

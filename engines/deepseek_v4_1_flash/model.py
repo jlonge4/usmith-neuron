@@ -340,8 +340,13 @@ def _head(p, cfg, lay, h, pre, nvalid=None, tag="", out="logits"):
     if lay.tp > 1:
         (lg,) = p.call("linear", [x, "head"], name=f"head{tag}", label="lm_head")
         p.call("all_gather", [lg], name=f"head_ag{tag}", world=lay.tp, outs=[out], out_kinds=["output"])
-    else:
-        p.call("linear", [x, "head"], name=f"head{tag}", label="lm_head", outs=[out], out_kinds=["output"])
+        # T013: argmax on this rank's vocabulary shard, gather the (max, index) pairs, pick the first best rank
+        (pr,) = p.call("ds_argmax_local", [lg], name=f"argmax_local{tag}")
+        (prs,) = p.call("all_gather", [pr], name=f"argmax_ag{tag}", world=lay.tp)
+        p.call("ds_argmax_pairs", [prs], name=f"sample{tag}", F=p.tensors[lg].shape[-1],
+               outs=["next_tokens" + tag], out_kinds=["output"])
+        return
+    p.call("linear", [x, "head"], name=f"head{tag}", label="lm_head", outs=[out], out_kinds=["output"])
     nt = "next_tokens" + tag
     p.call("argmax", [out], name=f"sample{tag}", outs=[nt], out_kinds=["output"])
 

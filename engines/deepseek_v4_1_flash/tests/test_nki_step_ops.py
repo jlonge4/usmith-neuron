@@ -101,3 +101,48 @@ def test_argmax_add(n):
     a, b = rng.standard_normal((n, 5120)).astype(BF), rng.standard_normal((n, 5120)).astype(BF)
     z = f(nki.simulate(_add_k)(a, b))
     assert np.abs(z - (f(a) + f(b)).astype(BF).astype(np.float32)).max() == 0
+
+
+@nki.jit
+def _argmax_local_k(x):
+    out = S.nl.ndarray((x.shape[0], 2), dtype=S.nl.float32, buffer=S.nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    S._argmax_local_into(x, out, "t")
+    return out
+
+
+def _argmax_pairs_k(F):
+    @nki.jit
+    def k(pairs):
+        out = S.nl.ndarray((pairs.shape[0],), dtype=S.nl.int32, buffer=S.nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+        S._argmax_pairs_into(pairs, out, "t", F)
+        return out
+    return k
+
+
+@pytest.mark.parametrize("n", [1, 8, 32])
+def test_argmax_sharded(n):
+    """T013: per-rank argmax on the TP64 vocabulary shard + the pair pick == np.argmax of the full logits."""
+    W = 64
+    F = C.vocab // W
+    rng = np.random.default_rng(100 + n)
+    lg = rng.standard_normal((n, C.vocab)).astype(BF)
+    lg[0, C.vocab - 1] = 50.0  # the last token of the last rank
+    if n > 1:
+        lg[1, 7] = lg[1, 9000] = 60.0  # tie across ranks: the first index wins
+    if n > 2:
+        lg[2, 3 * F + 5] = lg[2, 3 * F + 11] = 70.0  # tie inside one rank
+        lg[2, 40 * F] = 70.0
+    if n > 3:
+        lg[3, :] = 0  # all equal: token 0
+    loc = get("ds_argmax_local")
+    prs = []
+    for r in range(W):
+        sh = np.ascontiguousarray(lg[:, r * F:(r + 1) * F])
+        y = f(nki.simulate(_argmax_local_k)(sh))
+        assert np.array_equal(y, loc.ref({}, [sh], None)[0]), r
+        prs.append(y)
+    pairs = np.concatenate(prs, -1)  # the all_gather (last dim, rank-major)
+    tok = np.asarray(nki.simulate(_argmax_pairs_k(F))(pairs))
+    want = np.argmax(f(lg), -1)
+    assert np.array_equal(tok, want)
+    assert np.array_equal(get("ds_argmax_pairs").ref({"F": F}, [pairs], None)[0], want)
