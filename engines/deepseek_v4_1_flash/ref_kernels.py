@@ -147,8 +147,8 @@ _reg("ds_kv_new", infer=lambda a, kv, w, pos: [(kv[0], kv[1])], ref=_kv_new_ref,
 
 
 def _ring_write_ref(a, ins, outs):
-    kv, pos, slots, nvalid = ins
-    ring = outs[0] if outs and outs[0] is not None else np.asarray(ins[4], F32)
+    kv, pos, slots, nvalid, ring_in = ins
+    ring = outs[0] if outs and outs[0] is not None else np.asarray(ring_in, F32)
     W = ring.shape[1]
     for r in range(min(int(nvalid[0]), kv.shape[0])):
         ring[int(slots[r]), int(pos[r]) % W] = kv[r]
