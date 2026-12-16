@@ -14,7 +14,7 @@ HC, D = C.hc, C.dim
 MIX = (2 + HC) * HC
 
 
-@pytest.mark.parametrize("n", [1, 8, 32, 128, 160])
+@pytest.mark.parametrize("n", [1, 3, 8, 32, 128, 160])
 def test_hc_mix(n):
     rng = np.random.default_rng(n)
     x = (rng.standard_normal((n, HC, D)) * 3).astype(BF)

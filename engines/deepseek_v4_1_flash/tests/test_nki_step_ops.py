@@ -30,7 +30,7 @@ def test_rope_cs(layer, shift):
 
 
 @pytest.mark.parametrize("dt", [np.float32, BF])
-@pytest.mark.parametrize("n", [1, 32])
+@pytest.mark.parametrize("n", [1, 8, 32, 160])
 def test_hc_mix_program_layout(dt, n):
     rng = np.random.default_rng(n)
     hc, D = C.hc, C.dim

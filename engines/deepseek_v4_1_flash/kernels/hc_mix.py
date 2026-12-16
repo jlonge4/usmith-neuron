@@ -11,7 +11,9 @@ transposed so each partition reads 160 x 24 values = 7680 B contiguous), hc_scal
           normalize (sum over j), then (iters - 1) x (row normalize, column normalize), each with +hc_eps.
 
 The contraction index is k = p * 160 + t (partition p, step t), for x^T and hc_fn^T alike.
-Rows go in 128-row tiles; the Sinkhorn runs on the free dimension of each row.
+Rows go in 128-row tiles; the Sinkhorn runs on the free dimension of each row, one reduce + one divide per
+normalize over all hc x hc values (3D views). Decode tiles (n <= SMALL) take the row statistic on 128
+partitions and the mix matmul in blocks (_mix_blocks): about T * n / 128 + 2 matmuls instead of T = 160 (T014).
 """
 from __future__ import annotations
 
@@ -22,6 +24,61 @@ import nki.language as nl
 from engines.deepseek_v4_1_flash.kernels.scope import nm
 
 P = 128
+SMALL = 32  # row tiles up to this many rows take the 128-partition row statistic
+
+
+def _mix_blocks(xT, fwt, tt, T, MIX, g):
+    """mixes [tt, MIX] (PSUM) = x_flat @ hc_fn^T for a small row tile, in about T * tt / 128 matmuls instead
+    of T: the stationary holds G = 128 // tt steps t' x tt rows (column t' * tt + b), the moving w steps t x
+    MIX (w * MIX <= 512); the wanted t' == t terms are masked out of the [G * tt, w * MIX] product, and a
+    selector matmul sums the partitions of each row b into one accumulator [tt, w_max * MIX]."""
+    G = P // tt
+    W = min(G, 512 // MIX)
+    # x^T reordered t-major: xTt[p, t * tt + b] = xT[p, b * T + t]
+    xTt = nl.ndarray((P, T * tt), dtype=xT.dtype, buffer=nl.sbuf, name=nm(f"{g}_xTt"))
+    nisa.tensor_copy(dst=xTt, src=xT.ap(pattern=[[tt * T, P], [1, T], [T, tt]], offset=0))
+    # sel[q, b] = (q mod tt == b); dt[q, j] = q // tt - j (the stationary step of partition q minus moving step j)
+    qi = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf, name=nm(f"{g}_qi"))
+    nisa.iota(qi, [[0, 1]], offset=0, channel_multiplier=1)
+    q = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_q"))
+    nisa.tensor_copy(dst=q, src=qi)
+    qm = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_qm"))
+    nisa.tensor_scalar(qm, q, op0=nl.mod, operand0=float(tt))
+    bi = nl.ndarray((P, tt), dtype=nl.int32, buffer=nl.sbuf, name=nm(f"{g}_bi"))
+    nisa.iota(bi, [[1, tt]], offset=0, channel_multiplier=0)
+    sel = nl.ndarray((P, tt), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_sel"))
+    nisa.tensor_copy(dst=sel, src=bi)
+    nisa.tensor_scalar(sel, sel, op0=nl.equal, operand0=qm)
+    nisa.tensor_tensor(q, q, qm, nl.subtract)
+    nisa.tensor_scalar(q, q, op0=nl.multiply, operand0=1.0 / tt)  # q // tt, exact (small integers)
+    ji = nl.ndarray((P, W), dtype=nl.int32, buffer=nl.sbuf, name=nm(f"{g}_ji"))
+    nisa.iota(ji, [[1, W]], offset=0, channel_multiplier=0)
+    dt = nl.ndarray((P, W), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_dt"))
+    nisa.tensor_copy(dst=dt, src=ji)
+    nisa.tensor_scalar(dt, dt, op0=nl.multiply, operand0=-1.0, op1=nl.add, operand1=q)
+    acc = nl.ndarray((tt, W * MIX), dtype=nl.float32, buffer=nl.psum, name=nm(f"{g}_acc"))
+    mk = nl.ndarray((P, W), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_mk"))
+    pr = nl.ndarray((P, W * MIX), dtype=nl.float32, buffer=nl.psum, name=nm(f"{g}_pr"))
+    pm = nl.ndarray((P, W * MIX), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_pm"))
+    first = True
+    for t0 in range(0, T, G):
+        ga = min(G, T - t0)
+        K = ga * tt
+        for t1 in range(t0, t0 + ga, W):
+            w = min(W, t0 + ga - t1)
+            nisa.nc_matmul(dst=pr[0:K, 0:w * MIX], stationary=xTt[0:P, t0 * tt:(t0 + ga) * tt],
+                           moving=fwt[0:P, t1 * MIX:(t1 + w) * MIX], accumulate=False)
+            # keep the terms with t' == t: t' - t0 == t1 - t0 + j
+            nisa.tensor_scalar(mk[0:K, 0:w], dt[0:K, 0:w], op0=nl.equal, operand0=float(t1 - t0))
+            nisa.tensor_tensor(pm.ap(pattern=[[W * MIX, K], [MIX, w], [1, MIX]], offset=0),
+                               pr.ap(pattern=[[W * MIX, K], [MIX, w], [1, MIX]], offset=0),
+                               mk.ap(pattern=[[W, K], [1, w], [0, MIX]], offset=0), nl.multiply)
+            nisa.nc_matmul(dst=acc[0:tt, 0:w * MIX], stationary=sel[0:K, 0:tt], moving=pm[0:K, 0:w * MIX],
+                           accumulate=not first)
+            first = False
+    mx = nl.ndarray((tt, MIX), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_mx"))
+    nisa.tensor_reduce(dst=mx, op=nl.add, data=acc.ap(pattern=[[W * MIX, tt], [1, MIX], [MIX, W]], offset=0), axis=2)
+    return mx
 
 
 @nki.jit
@@ -41,6 +98,10 @@ def ds_hc_mix(x, fnT, scale, base, iters: int = 20, hc_eps: float = 1e-6, norm_e
         nisa.dma_copy(dst=fw, src=fnT.ap(pattern=[[T, P], [KD, MIX], [1, T]], offset=0))
     else:  # fw[p, t * MIX + m] = fnT[p * T + t, m]
         nisa.dma_copy(dst=fw, src=fnT.reshape((P, T * MIX)))
+    fwt = fw  # t-major [P, t * MIX + m] for the blocked small-tile matmul
+    if mix_major and n <= SMALL:
+        fwt = nl.ndarray((P, T * MIX), dtype=fnT.dtype, buffer=nl.sbuf, name=nm("fwt"))
+        nisa.tensor_copy(dst=fwt, src=fw.ap(pattern=[[T * MIX, P], [1, T], [T, MIX]], offset=0))
     # m = m * scale_cols + base, scale_cols = [s0]*hc + [s1]*hc + [s2]*hc*hc; loaded once for all row tiles
     pr = min(P, n)
     sc = nl.ndarray((pr, MIX), dtype=nl.float32, buffer=nl.sbuf, name=nm("sc"))
@@ -52,25 +113,39 @@ def ds_hc_mix(x, fnT, scale, base, iters: int = 20, hc_eps: float = 1e-6, norm_e
     for r0 in range(0, n, P):
         tt = min(P, n - r0)
         g = f"r{r0}"
-        # row statistic: rsqrt(mean(x^2) + eps), rows on partitions
-        xr = nl.ndarray((tt, KD), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_xr"))
-        nisa.dma_copy(dst=xr, src=x.ap(pattern=[[KD, tt], [1, KD]], offset=r0 * KD))
-        sq = nl.ndarray((tt, KD), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_sq"))
-        rs = nl.ndarray((tt, 1), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_rs"))
-        nisa.activation_reduce(sq, op=nl.square, data=xr, reduce_op=nl.add, reduce_res=rs)
-        nisa.activation(rs, op=nl.rsqrt, data=rs, scale=1.0 / KD, bias=norm_eps)
         # x^T: column b*T + t holds x[r0 + b, p*T + t]  (320 B contiguous per partition and row)
         xT = nl.ndarray((P, tt * T), dtype=x.dtype, buffer=nl.sbuf, name=nm(f"{g}_xT"))
         nisa.dma_copy(dst=xT, src=x.ap(pattern=[[T, P], [KD, tt], [1, T]], offset=r0 * KD))  # dma-lint: allowed
+        # row statistic: rsqrt(mean(x^2) + eps)
+        rs = nl.ndarray((tt, 1), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_rs"))
+        if tt <= SMALL:  # from x^T on all 128 partitions, then one matmul sums the partitions
+            sq = nl.ndarray((P, tt * T), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_sq"))
+            nisa.tensor_tensor(sq, xT, xT, nl.multiply)
+            part = nl.ndarray((P, tt), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_part"))
+            nisa.tensor_reduce(dst=part, op=nl.add, data=sq.ap(pattern=[[tt * T, P], [T, tt], [1, T]], offset=0), axis=2)
+            ones = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_one"))
+            nisa.memset(ones, 1.0)
+            pss = nl.ndarray((tt, 1), dtype=nl.float32, buffer=nl.psum, name=nm(f"{g}_pss"))
+            nisa.nc_matmul(dst=pss, stationary=part, moving=ones)
+            nisa.activation(rs, op=nl.rsqrt, data=pss, scale=1.0 / KD, bias=norm_eps)
+        else:  # rows on partitions
+            xr = nl.ndarray((tt, KD), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_xr"))
+            nisa.dma_copy(dst=xr, src=x.ap(pattern=[[KD, tt], [1, KD]], offset=r0 * KD))
+            sq = nl.ndarray((tt, KD), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_sq"))
+            nisa.activation_reduce(sq, op=nl.square, data=xr, reduce_op=nl.add, reduce_res=rs)
+            nisa.activation(rs, op=nl.rsqrt, data=rs, scale=1.0 / KD, bias=norm_eps)
         if fnT.dtype != x.dtype:
             xc = nl.ndarray((P, tt * T), dtype=fnT.dtype, buffer=nl.sbuf, name=nm(f"{g}_xTc"))
             nisa.tensor_copy(dst=xc, src=xT)
             xT = xc
-        ps = nl.ndarray((tt, MIX), dtype=nl.float32, buffer=nl.psum, name=nm(f"{g}_ps"))
-        for t in range(T):
-            nisa.nc_matmul(dst=ps, stationary=xT.ap(pattern=[[tt * T, P], [T, tt]], offset=t),
-                           moving=fw.ap(pattern=[[T * MIX, P], [T, MIX]], offset=t) if mix_major
-                           else fw[0:P, t * MIX:(t + 1) * MIX], accumulate=t > 0)
+        if n <= SMALL:  # (fwt is t-major only then)
+            ps = _mix_blocks(xT, fwt, tt, T, MIX, g)
+        else:
+            ps = nl.ndarray((tt, MIX), dtype=nl.float32, buffer=nl.psum, name=nm(f"{g}_ps"))
+            for t in range(T):
+                nisa.nc_matmul(dst=ps, stationary=xT.ap(pattern=[[tt * T, P], [T, tt]], offset=t),
+                               moving=fw.ap(pattern=[[T * MIX, P], [T, MIX]], offset=t) if mix_major
+                               else fw[0:P, t * MIX:(t + 1) * MIX], accumulate=t > 0)
         m = nl.ndarray((tt, MIX), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_m"))
         nisa.tensor_scalar(m, ps, op0=nl.multiply, operand0=rs)
         nisa.tensor_tensor(m, m, sc[0:tt, 0:MIX], nl.multiply)
@@ -85,40 +160,29 @@ def ds_hc_mix(x, fnT, scale, base, iters: int = 20, hc_eps: float = 1e-6, norm_e
         nisa.tensor_scalar(post, post, op0=nl.multiply, operand0=2.0)
         nisa.dma_copy(dst=post_o[r0:r0 + tt, 0:hc], src=post)
 
-        # comb[j, k] at column j*hc + k. Row softmax over k.
-        c = nl.ndarray((tt, hc * hc), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_c"))
-        red = nl.ndarray((tt, 1), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_red"))
-        for j in range(hc):
-            src = m[0:tt, 2 * hc + j * hc:2 * hc + (j + 1) * hc]
-            dst = c[0:tt, j * hc:(j + 1) * hc]
-            nisa.tensor_reduce(dst=red, data=src, op=nl.maximum, axis=1)
-            nisa.tensor_scalar(red, red, op0=nl.multiply, operand0=-1.0)
-            nisa.activation(dst, op=nl.exp, data=src, bias=red)
-            nisa.tensor_reduce(dst=red, data=dst, op=nl.add, axis=1)
-            nisa.reciprocal(dst=red, data=red)
-            nisa.tensor_scalar(dst, dst, op0=nl.multiply, operand0=red, op1=nl.add, operand1=hc_eps)
-        col = nl.ndarray((tt, hc), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_col"))
+        # comb[j, k] at column j*hc + k; every normalize is one reduce + one divide over all hc x hc values
+        H2 = hc * hc
+        c = nl.ndarray((tt, H2), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_c"))
+        red = nl.ndarray((tt, hc), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_red"))
+        by_row = c.ap(pattern=[[H2, tt], [hc, hc], [1, hc]], offset=0)  # [., j, k]: reduce over k
+        by_col = c.ap(pattern=[[H2, tt], [1, hc], [hc, hc]], offset=0)  # [., k, j]: reduce over j
+        red_b = red.ap(pattern=[[hc, tt], [1, hc], [0, hc]], offset=0)  # red[i] over the view's reduced axis
+        mc = m.ap(pattern=[[MIX, tt], [hc, hc], [1, hc]], offset=2 * hc)
+        nisa.tensor_reduce(dst=red, op=nl.maximum, data=mc, axis=2)
+        nisa.tensor_tensor(by_row, mc, red_b, nl.subtract)
+        nisa.activation(c, op=nl.exp, data=c)
+        nisa.tensor_reduce(dst=red, op=nl.add, data=by_row, axis=2)
+        nisa.tensor_tensor(by_row, by_row, red_b, nl.divide)
+        nisa.tensor_scalar(c, c, op0=nl.add, operand0=hc_eps)
 
-        def col_norm():
-            nisa.tensor_tensor(col, c[0:tt, 0:hc], c[0:tt, hc:2 * hc], nl.add)
-            for j in range(2, hc):
-                nisa.tensor_tensor(col, col, c[0:tt, j * hc:(j + 1) * hc], nl.add)
-            nisa.tensor_scalar(col, col, op0=nl.add, operand0=hc_eps)
-            nisa.reciprocal(dst=col, data=col)
-            for j in range(hc):
-                nisa.tensor_tensor(c[0:tt, j * hc:(j + 1) * hc], c[0:tt, j * hc:(j + 1) * hc], col, nl.multiply)
+        def norm(view, bcast):
+            nisa.tensor_reduce(dst=red, op=nl.add, data=view, axis=2)
+            nisa.tensor_scalar(red, red, op0=nl.add, operand0=hc_eps)
+            nisa.tensor_tensor(view, view, bcast, nl.divide)
 
-        def row_norm():
-            for j in range(hc):
-                dst = c[0:tt, j * hc:(j + 1) * hc]
-                nisa.tensor_reduce(dst=red, data=dst, op=nl.add, axis=1)
-                nisa.tensor_scalar(red, red, op0=nl.add, operand0=hc_eps)
-                nisa.reciprocal(dst=red, data=red)
-                nisa.tensor_scalar(dst, dst, op0=nl.multiply, operand0=red)
-
-        col_norm()
+        norm(by_col, red_b)
         for _ in range(iters - 1):
-            row_norm()
-            col_norm()
+            norm(by_row, red_b)
+            norm(by_col, red_b)
         nisa.dma_copy(dst=comb_o.reshape((n, hc * hc))[r0:r0 + tt, 0:hc * hc], src=c)
     return pre_o, post_o, comb_o
