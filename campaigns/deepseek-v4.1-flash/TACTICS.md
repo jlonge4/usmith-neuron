@@ -120,3 +120,10 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - predicted: 18.2 ms vs floor 3.463 ms (5.26x the floor); basis: Profile of decode_1_L0_1 (tar 1): step_ops.py _copy is 208 source DMAs (0.53 us) and 152 destination DMAs, with 188 us of Sync semaphore waits, over 2 layers and both cores: about 38 copies per layer, 6 of them casts. Same-dtype copies drop one serial DMA plus its semaphore hop (about 1.1 us): about 32 x 1.1 = 35 us per layer, 40 layers = 1.4 ms from the T015 prediction (19.6). The Q term the floor omits is these per-op copies, which a fused step (kernels writing straight into the program tensor) would remove entirely.
 - lesson: Exact (byte copy). Simulate: test_op_copy_into_program_tensor (n 1 / 8 / 200, direct and cast paths) passes; step_ops and hc_mix 29 passed. Not compiled on device yet.
 - evidence: `engines/deepseek_v4_1_flash/kernels/step_ops.py`
+
+## T017 [kernel] T017 decode linear (n <= 128): x^T loaded once, contraction step outer with up to 4 PSUM output blocks sharing each stationary x^T column, weights in <= 48 KB-per-partition chunks of up to 2048 columns, one cast and one output DMA per call -- **inconclusive**
+- when: 2026-12-16T23:40:10+00:00
+- decode_1_Lall pool-mode median per step (nrt_time_tp, ms): 38.41 -> None
+- predicted: 33.6 ms vs floor 3.463 ms (9.70x the floor); basis: Measured head decode_1_Lall 38.41 ms (bc2b1d5). Deltas: T015 -2.4, T016 -1.4, T017 -1.0. T017: per layer about 8 linear calls; per call (blocks - 1) fewer x^T DMAs, output DMAs and casts (linear.py:44-45 CAST 0.55 us, DMA 0.53 us, xT DMA per block) is about 25 us per layer; if the compiler skips the reload of an unchanged stationary, LDWEIGHTS (151 us busy over 2 layers, about 38 us wall per layer) also drops, about -1.5 ms more. Q term the floor omits: per-matmul fixed cost of a 1-column stationary.
+- lesson: Exact (same fp32 PSUM accumulation order over j). Simulate: test_nki_linear_hc linear cases 26 passed (n 1 / 32 / 200, all projection shapes). n > 128 (prefill) keeps the old path. Not compiled on device yet.
+- evidence: `engines/deepseek_v4_1_flash/kernels/linear.py`

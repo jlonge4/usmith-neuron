@@ -18,6 +18,35 @@ P = 128
 NB = 512
 
 
+GB = 4  # PSUM banks (512 fp32 columns each) accumulated at once on the decode path
+WMAX = 48 * 1024  # weight bytes per partition per DMA chunk on the decode path
+
+
+def _linear_rows(x, w, out, n: int, K: int, N: int, Pk: int, J: int):
+    """n <= 128 rows (decode): x^T loaded once; up to GB output blocks share each stationary x^T column
+    (contraction step j outer, blocks inner), weights in [Pk, JC, gw] chunks; one cast and one output DMA."""
+    isz = 1 if w.dtype != nl.bfloat16 and w.dtype != nl.float16 else 2
+    xT = nl.ndarray((Pk, n * J), dtype=x.dtype, buffer=nl.sbuf, name=nm("xT"))
+    nisa.dma_copy(dst=xT, src=x.ap(pattern=[[J, Pk], [K, n], [1, J]], offset=0))  # dma-lint: allowed
+    y = nl.ndarray((n, N), dtype=nl.bfloat16, buffer=nl.sbuf, name=nm("y"))
+    for g0 in range(0, N, GB * NB):
+        gw = min(GB * NB, N - g0)
+        blocks = [(b0, min(NB, gw - b0)) for b0 in range(0, gw, NB)]
+        ps = [nl.ndarray((n, cb), dtype=nl.float32, buffer=nl.psum, name=nm(f"g{g0}b{b0}_ps")) for b0, cb in blocks]
+        JC = max(1, min(J, WMAX // (gw * isz)))
+        for j0 in range(0, J, JC):
+            jn = min(JC, J - j0)
+            wt = nl.ndarray((Pk, jn, gw), dtype=w.dtype, buffer=nl.sbuf, name=nm(f"g{g0}j{j0}_w"))
+            nisa.dma_copy(dst=wt, src=w.ap(pattern=[[J * N, Pk], [N, jn], [1, gw]], offset=j0 * N + g0))  # dma-lint: allowed
+            for j in range(j0, j0 + jn):
+                st = xT.ap(pattern=[[n * J, Pk], [J, n]], offset=j)
+                for (b0, cb), pb in zip(blocks, ps):
+                    nisa.nc_matmul(dst=pb, stationary=st, moving=wt[0:Pk, j - j0, b0:b0 + cb], accumulate=j > 0)
+        for (b0, cb), pb in zip(blocks, ps):
+            nisa.tensor_copy(dst=y[0:n, g0 + b0:g0 + b0 + cb], src=pb)
+    nisa.dma_copy(dst=out[0:n, 0:N], src=y)
+
+
 @nki.jit
 def ds_linear(x, w):
     """x [n, K] bf16, w [K, N] bf16/fp8 -> [n, N] bf16."""
@@ -27,6 +56,9 @@ def ds_linear(x, w):
     assert K == K2 and K % Pk == 0
     J = K // Pk
     out = nl.ndarray((n, N), dtype=nl.bfloat16, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    if n <= P:
+        _linear_rows(x, w, out, n, K, N, Pk, J)
+        return out
     for c0 in range(0, N, NB):
         cb = min(NB, N - c0)
         wb = nl.ndarray((Pk, J, cb), dtype=w.dtype, buffer=nl.sbuf, name=nm(f"w{c0}"))
