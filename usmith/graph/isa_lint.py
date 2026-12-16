@@ -4,6 +4,12 @@ Rule ``tt-divide``: ``nisa.tensor_tensor(..., op=nl.divide)`` is integer-only on
 "tensor_tensor: op=divide is only supported on integer tiles ... Multiply by the reciprocal of the divisor
 instead"), while ``nki.simulate`` computes it on float tiles. Use ``nisa.reciprocal`` and ``nl.multiply``.
 Opt out on a line with ``# isa-lint: allowed`` (an integer tile).
+
+Rule ``ts-bf16-operand``: a tile ``operand0`` / ``operand1`` of ``nisa.tensor_scalar``,
+``tensor_scalar_reduce`` or ``scalar_tensor_tensor`` must be float32 on device (neuronx-cc: "a tile operand0
+of an arithmetic tensor_scalar must be float32, got bfloat16, because the engines compute it in float32");
+the simulator accepts bf16. Detected for operands whose tile (a name or ``obj.attr``) is allocated in the
+same file with ``nl.ndarray(..., dtype=<bf16>)``.
 """
 from __future__ import annotations
 
@@ -29,11 +35,66 @@ def _op_arg(call: ast.Call, pos: int) -> ast.AST | None:
     return call.args[pos] if len(call.args) > pos else None
 
 
+TS_OPS = {"tensor_scalar": 3, "tensor_scalar_reduce": 3, "scalar_tensor_tensor": None}
+
+
+def _ndarray_dtypes(tree: ast.AST) -> list[tuple[int, int, str, bool]]:
+    """(function start line, assignment line, name, is_bf16) for each ``X = nl.ndarray(..., dtype=...)``;
+    ``self.X`` counts file-wide (function start 0)."""
+    alias = {"bfloat16"}
+    for node in ast.walk(tree):  # bf = nl.bfloat16
+        if isinstance(node, ast.Assign) and _attr(node.value) in alias:
+            alias |= {_attr(t) for t in node.targets if _attr(t)}
+    out = []
+    funcs = [f for f in ast.walk(tree) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    for f in funcs:
+        for node in ast.walk(f):
+            if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
+                    and _attr(node.value.func) == "ndarray"):
+                continue
+            dt = next((kw.value for kw in node.value.keywords if kw.arg == "dtype"), None)
+            for t in node.targets:
+                if _attr(t):
+                    out.append((0 if isinstance(t, ast.Attribute) else f.lineno, node.lineno, _attr(t), _attr(dt) in alias))
+    return out
+
+
+def _is_bf16(decls, func_line: int, line: int, name: str) -> bool:
+    """The latest allocation of ``name`` before ``line`` in the same function (or a ``self.`` attribute)."""
+    cand = [d for d in decls if d[2] == name and d[0] in (func_line, 0) and d[1] <= line]
+    return bool(cand) and max(cand, key=lambda d: (d[0] == func_line, d[1]))[3]
+
+
+def _root(node: ast.AST) -> str | None:
+    while isinstance(node, ast.Subscript) or (isinstance(node, ast.Call) and _attr(node.func) == "ap"):
+        node = node.value if isinstance(node, ast.Subscript) else node.func.value
+    return _attr(node)
+
+
 def violations(source: str, filename: str = "<source>") -> list[str]:
     tree = ast.parse(source, filename=filename)
     lines = source.splitlines()
     out = []
+    decls = _ndarray_dtypes(tree)
+    owner = {}
+    for f in ast.walk(tree):
+        if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for n_ in ast.walk(f):
+                owner[id(n_)] = f.lineno  # innermost function wins (walk visits outer first)
     for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _attr(node.func) in TS_OPS:
+            ops = [kw.value for kw in node.keywords if kw.arg in ("operand0", "operand1")]
+            pos = TS_OPS[_attr(node.func)]
+            if pos is not None and len(node.args) > pos:
+                ops.append(node.args[pos])
+            fl = owner.get(id(node), -1)
+            bad = [r for r in map(_root, ops) if r and _is_bf16(decls, fl, node.lineno, r)]
+            span = lines[node.lineno - 1:(node.end_lineno or node.lineno)]
+            if bad and not any(ALLOW in ln for ln in span):
+                out.append(f"{filename}:{node.lineno}: {_attr(node.func)} tile operand {bad[0]!r} is bf16: the device "
+                           f"computes tensor_scalar operands in float32 and rejects it (the simulator accepts it); "
+                           f"use a float32 tile, or annotate `# {ALLOW}`")
+            continue
         if not isinstance(node, ast.Call) or _attr(node.func) != "tensor_tensor":
             continue
         # tensor_tensor(dst, data1, data2, op)

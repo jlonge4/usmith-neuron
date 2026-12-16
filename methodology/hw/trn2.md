@@ -21,3 +21,4 @@ Chip- and SDK-level facts measured on `trn2.3xlarge` (Neuron SDK 2.34, NKI 0.8).
 - Compiler (neuronx-cc via `nki` on the device host, 2026-12-16): `nisa.tensor_tensor(..., nl.divide)` is
   rejected on float tiles ("op=divide is only supported on integer tiles ... Multiply by the reciprocal of
   the divisor instead"), while the NKI CPU simulator computes it. `usmith lint` now flags it (isa_lint).
+| `nisa.tensor_scalar` / `tensor_scalar_reduce` / `scalar_tensor_tensor` with a bf16 tile operand0/operand1 fails the device compile ("a tile operand0 of an arithmetic tensor_scalar must be float32, got bfloat16"); the simulator accepts it. `usmith lint` (isa_lint ts-bf16-operand) flags it. | T018 compile, 2026-12-16 |

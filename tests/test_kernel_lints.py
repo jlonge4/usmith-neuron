@@ -293,3 +293,30 @@ def test_isa_lint_runs_in_usmith_lint(tmp_path):
                  "def k(a, b, c):\n    nisa.tensor_tensor(a, b, c, op=nl.divide)\n")
     errs, _ = dma_lint.inspect_paths([f])
     assert any("op=divide" in e for e in errs)
+
+
+def test_isa_lint_flags_bf16_tensor_scalar_operand():
+    from usmith.graph import isa_lint
+
+    src = """
+import nki.isa as nisa
+import nki.language as nl
+bf = nl.bfloat16
+
+def k(x):
+    a = nl.ndarray((128, 1), dtype=bf, buffer=nl.sbuf)
+    b = nl.ndarray((128, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(x, x, op0=nl.add, operand0=a)
+    nisa.tensor_scalar(x, x, nl.add, a[0:128, 0:1])
+    nisa.scalar_tensor_tensor(dst=x, data=x, op0=nl.multiply, operand0=b, op1=nl.add, operand1=x)
+    nisa.tensor_scalar(x, x, op0=nl.add, operand0=b)
+    nisa.tensor_scalar(x, x, op0=nl.add, operand0=a)  # isa-lint: allowed
+    a = nl.ndarray((128, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(x, x, op0=nl.add, operand0=a)
+
+def other(x):
+    b = nl.ndarray((128, 1), dtype=nl.bfloat16, buffer=nl.sbuf)
+    nisa.tensor_scalar_reduce(dst=x, data=x, op0=nl.greater_equal, operand0=b, reduce_op=nl.add)
+"""
+    v = isa_lint.violations(src)
+    assert [int(s.split(":")[1]) for s in v] == [9, 10, 19], v

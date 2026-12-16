@@ -233,8 +233,8 @@ def _bsum(c, x, g, ps=None):
 
 def _rank(c, m, J, g):
     """m [P, J] bf16 0/1 -> PSUM [P, J] fp32: the number of set entries before each one in index order
-    (i = p * J + j), and [P, 1] bf16 row counts."""
-    rc = nl.ndarray((P, 1), dtype=nl.bfloat16, buffer=nl.sbuf, name=nm(g + "_rc"))
+    (i = p * J + j), and [P, 1] fp32 row counts."""
+    rc = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf, name=nm(g + "_rc"))  # a tensor_scalar operand: fp32
     nisa.tensor_reduce(dst=rc, data=m, op=nl.add, axis=1)
     mt = nl.ndarray((J, P), dtype=nl.bfloat16, buffer=nl.psum, name=nm(g + "_mtp"))
     nisa.nc_transpose(dst=mt, data=m)
