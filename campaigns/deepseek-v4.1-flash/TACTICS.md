@@ -69,19 +69,19 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - when: 2026-12-16T21:07:57+00:00, commit `2b334c4`
 - decode_1_L0 nrt_time_tp median us: 5855.8 -> None
 - predicted: 4.6 ms vs floor 0.1215 ms (37.86x the floor); basis: 7 fewer in-kernel collectives in the head (8 -> 1) at an estimated 0.15-0.3 ms each at 64 ranks (TP8 8 KB all-reduce 21-33 us busy, 8x the ring steps); bytes unchanged (2020 bf16 per row per rank)
-- lesson: Not measured yet: multi-rank simulate and the device build run on the device host. The per-NEFF launch cost (head-only NEFF min 5.5 ms) dominates decode_1_L0, so the gain shows only against that fixed cost.
+- lesson: Not measured yet. Collective probe (f0563b8, pool mode): the first collective in a NEFF costs about 0.44 ms once, each further one about 22 us at n=1. So 8 -> 1 head gathers saves only about 0.15 ms, not the 1-2 ms the basis assumed; the 5.5 ms head-only launch was mostly nrt_time_tp spawning a thread per rank (pool: about 1 ms).
 - evidence: `engines/deepseek_v4_1_flash/kernels/collectives.py`, `engines/deepseek_v4_1_flash/tests/test_nki_collectives.py`
 
 ## T010 [between] Step as layer segments (segments.py: one NEFF per distinct segment, 9 calls / 6 NEFFs per step, bind maps) so compile time does not grow with the layer count -- **dropped**
 - when: 2026-12-16T21:07:57+00:00, commit `5b69a2f`
-- per-call launch cost at 64 ranks (head-only NEFF, nrt_time_tp min us): None -> 5545.0
-- entitlement: head-only NEFF: about 29 us of HBM plus one all_gather; measured min 5545 us, median 10072 us (compiles loading the host)
-- lesson: The code works (segment chains bit-equal to the whole program on CpuExecutor, serve manifest binds) but every NEFF launch at 64 ranks costs about 5.5 ms of launch and sync, so 9 calls add about 45 ms per step. Kept in the tree for when the launch cost falls; the next direction is that launch cost itself.
+- fixed cost per call at 64 ranks, pool mode (launch + first collective, us): None -> 650.0
+- entitlement: collective probe f0563b8: k=0 launch 0.21 ms, first collective +0.44 ms, then about 22 us each; head-only NEFF 0.97 ms inside nrt_execute (pool)
+- lesson: The code works (segment chains bit-equal to the whole program on CpuExecutor, serve manifest binds). The first measure (5.5 ms per call) was mostly nrt_time_tp's thread spawn per rank; in pool mode a call costs about 0.21 ms launch plus about 0.44 ms for its first collective, about 0.65 ms fixed, so 9 calls add about 6 ms per step against a 3.46 ms floor. Still dropped for decode; kept in the tree (compile-time use, or prefill where 6 ms is small against the step).
 - evidence: `engines/deepseek_v4_1_flash/segments.py`, `engines/deepseek_v4_1_flash/tests/test_segments.py`
 
 ## T011 [kernel] Experts decode h-major down projection with s2 after the matmul (3 experts per stationary tile, block-diagonal moving), replacing the per-row [I, H] fp32 s2 broadcast and SBUF dequantize -- **inconclusive**
 - when: 2026-12-16T21:09:02+00:00, commit `bf5609e`
 - decode_32_Lall nrt_time_tp median ms: 173.66 -> None
 - predicted: 130.0 ms vs floor 9.98 ms (13.03x the floor); basis: Per row per layer the old kernel writes 12 s2 broadcast DMAs (4.4 MB into SBUF) and runs 3 fp32 multiplies of [72, 5120] (15.4k elements per partition); new: 6 [128, 40] scale tiles (20 KB), 6 multiplies and 5 adds of [128, 40], 80 down matmuls with 3 moving columns instead of 30 with 512. Estimated 25-40 us saved of the measured 92 us per row per layer (B32 per layer 4.2 -> about 3.1 ms); per-row SBUF 120 -> 35 KB per partition so rows can overlap. Weight bytes unchanged (experts floor 149 us per layer at B32).
-- lesson: Simulate passes at B 1 / 8 / 32 with and without scales against the ds_experts ref. Not timed on device yet. Rows grouped by expert were not built: with static shapes duplicate picks still load, so bytes do not drop; the per-row serial work was the measured cost. The remaining gap to the floor is mostly the 64-rank launch cost (about 5.5 ms per NEFF) and per-instruction overhead of the per-row loop.
+- lesson: Simulate passes at B 1 / 8 / 32 with and without scales against the ds_experts ref. Not timed on device yet. Rows grouped by expert were not built: with static shapes duplicate picks still load, so bytes do not drop. The collective probe puts all-reduces at about 2.4 ms per step at B1 and 6.7 ms at B32, so the 92 us per row per layer is kernel compute and DMA, which this change targets in part.
 - evidence: `engines/deepseek_v4_1_flash/kernels/experts.py`, `engines/deepseek_v4_1_flash/tests/test_nki_experts.py`

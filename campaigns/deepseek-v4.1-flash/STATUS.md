@@ -52,17 +52,17 @@ The reruns were stopped when the CPU box was retired. Next, on the device host (
 
 - decode_1_L0 5.86 ms, L0_1 7.09 ms, Lall 58.7 ms; Lall 89.1 ms at B8 and 173.7 ms at B32 (16.9x, 17.4x entitled).
 - Per layer 1.35 / 2.1 / 4.2 ms at B1 / 8 / 32: about 92 us more per decode row per layer.
-- A head-only 64-rank NEFF (segments.py, 5 nodes) takes min 5.5 ms: about 5 ms per NEFF launch is
-  launch and sync, not device work. That is the 4.6 ms fixed cost of decode_1_L0.
+- Those timings spawn a thread per rank per run (nrt_time_tp spawn mode): about 3.4 ms per step of host
+  cost. Pool mode (persistent rank threads, as the server): a 64-rank launch is 0.21 ms, the first
+  collective in a NEFF adds about 0.44 ms, each further one about 22 us (n=1) or 78 us (all_reduce n=32).
 - decode_1_L0 compare, 256 steps: rel L2 median 0.0079, max 0.099, argmax 240/256, no drift (gap now logged).
 
-Gap ranking (STOP rule after T009-T011; not profiled yet, rerank on the profile):
-1. Launch and sync per NEFF at 64 ranks, about 5 ms per step (probes: `nrt_time_tp` NRT_TIME_MODE /
-   TRACE / INDEP, 042fcc7). It also blocks the segmented step (T010: 9 calls would add about 45 ms).
-2. Per-layer cost at B1, about 1.2 ms against about 0.1 ms entitled: 2-3 in-kernel 64-rank collectives
-   per layer at an estimated 0.15-0.3 ms each, rest unattributed until the profile.
-3. Per-row experts work, about 92 us per row per layer (T011: h-major down, s2 after the matmul).
-4. Head collectives: 8 gather blocks -> 1 (T009).
+Gap ranking (STOP rule after T009-T011; rerank on the decode_1_L0_1 profile):
+1. Per-layer kernel compute and DMA: about 1.3 ms per layer at B1 against about 0.1 ms entitled.
+   Collectives explain only about 2.4 ms per step at B1 (6.7 ms at B32). Next: profile decode_1_L0_1.
+2. Per-row experts work, about 92 us per row per layer (T011: h-major down, s2 after the matmul).
+3. Fixed per step: about 0.65 ms (launch + first collective); segments (T010) would add about 6 ms.
+4. Head gathers 8 -> 1 (T009): about 0.15 ms.
 ## Serving path (Rust, usmith-serve over libnrt)
 
 - `executor/slot_rows.rs` builds the state-slot step inputs: a state slot per row, `nvalid`, engram
