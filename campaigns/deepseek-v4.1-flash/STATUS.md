@@ -48,17 +48,21 @@ The reruns were stopped when the CPU box was retired. Next, on the device host (
 - Next weight direction after the first device numbers: fp8 dense linears with in-kernel 32x32 block dequant.
 - Memory: the T008 export is 17.9 GB per rank (1004 tensors). The fp8 plan is 53.2 GiB per chip (T002).
 
-## Device (trn2.48xlarge, first results 2026-12-16)
+## Device (trn2.48xlarge, 2026-12-16, T008 opts, nrt_time_tp medians)
 
-- Export: `engines/deepseek_v4_1_flash/export.py` ran on the device host. 1004 tensors, no errors.
-- NEFF tar 1 (decode 1/2/40 layers B1/8/32, prefill_1024_L0, mixed_8x1024_L0): sha256 verified 9/9.
-- decode_1_L0 rollout (256 steps): median 5.88 ms, min 5.44 ms of wall time per step. Entitle of this
-  1-layer program: 121.5 us (`entitle/trn2-lnc2_tp64_tp_dev_t008_decode1_L0.txt`).
-  - At one layer this is fixed per-step cost: 64 thread spawns, 64 synchronous executes, 3 collectives.
-  - nrt_time_tp on L0, L0_1 and Lall gives the per-layer split.
-- No logits were dumped in that run: the NEFF outputs are named `output_<i>`. Fixed in 30e6eda
-  (`outputs.json`), so the compare against the golden is the next run.
+- decode_1_L0 5.86 ms, L0_1 7.09 ms, Lall 58.7 ms; Lall 89.1 ms at B8 and 173.7 ms at B32 (16.9x, 17.4x entitled).
+- Per layer 1.35 / 2.1 / 4.2 ms at B1 / 8 / 32: about 92 us more per decode row per layer.
+- A head-only 64-rank NEFF (segments.py, 5 nodes) takes min 5.5 ms: about 5 ms per NEFF launch is
+  launch and sync, not device work. That is the 4.6 ms fixed cost of decode_1_L0.
+- decode_1_L0 compare, 256 steps: rel L2 median 0.0079, max 0.099, argmax 240/256, no drift (gap now logged).
 
+Gap ranking (STOP rule after T009-T011; not profiled yet, rerank on the profile):
+1. Launch and sync per NEFF at 64 ranks, about 5 ms per step (probes: `nrt_time_tp` NRT_TIME_MODE /
+   TRACE / INDEP, 042fcc7). It also blocks the segmented step (T010: 9 calls would add about 45 ms).
+2. Per-layer cost at B1, about 1.2 ms against about 0.1 ms entitled: 2-3 in-kernel 64-rank collectives
+   per layer at an estimated 0.15-0.3 ms each, rest unattributed until the profile.
+3. Per-row experts work, about 92 us per row per layer (T011: h-major down, s2 after the matmul).
+4. Head collectives: 8 gather blocks -> 1 (T009).
 ## Serving path (Rust, usmith-serve over libnrt)
 
 - `executor/slot_rows.rs` builds the state-slot step inputs: a state slot per row, `nvalid`, engram
@@ -72,11 +76,10 @@ The reruns were stopped when the CPU box was retired. Next, on the device host (
 
 ## Next
 
-1. Device: golden compare of the 1- and 2-layer rollouts; nrt_time_tp per-layer split; 40-layer
-   decode timing against the T008 floors; then prefill and mixed (tar 2).
-2. Serve bring-up: serve_manifest, start usmith-serve, `usmith bench` against it.
-3. Profile the 1-layer NEFF; attribute the gap to the floor (`usmith attribute`).
-4. fp8 dense linears with in-kernel block dequant (after first device numbers).
+1. Launch-cost probes A-D on the device host; then the fix they point to.
+2. Time T009 (gather, 6624203) and T011 (experts, bf5609e) on decode_1_L0 and decode_32_Lall.
+3. Serve bring-up: serve_manifest, start usmith-serve, `usmith bench` against it.
+4. Profile decode_1_L0_1 (`NEURON_RT_INSPECT_*`), attribute per layer (`usmith attribute`).
 
 ## Questions for the human
 

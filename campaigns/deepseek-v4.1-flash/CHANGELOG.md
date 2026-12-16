@@ -35,3 +35,14 @@
   `outputs.json` (30e6eda). LNC2 needs `NEURON_RT_VISIBLE_CORES=0-63` for 64 ranks.
 - Step-sim harness: top-k positions compared as a set; open compression group entries left out
   of the final-state check (30e6eda).
+
+## 2026-12-16 (evening): head gather, segmented step, launch probes, experts h-major
+
+- T009: logits all-gather as one HBM collective (2b334c4, 6624203: source and destination private HBM for
+  the LNC2 simulator). `compare` logs the argmax gap per step.
+- T010 (dropped): `segments.py` cuts the step into layer segments, one NEFF per distinct segment (9 calls,
+  6 NEFFs). Segment chains are bit-equal to the whole program on CpuExecutor. A head-only segment at 64
+  ranks takes min 5.5 ms per launch, so 9 calls would add about 45 ms per step.
+- nrt_time_tp launch probes (042fcc7): spawn / pool / nrta modes, per-rank trace, independent 1-rank loads.
+- T011: experts decode h-major down projection, s2 after the matmul (bf5609e), simulate at B 1 / 8 / 32.
+- decode_1_L0 compare: rel L2 median 0.0079, max 0.099, argmax 240/256, no drift.
