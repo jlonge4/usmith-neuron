@@ -15,7 +15,9 @@
     # 4. timing of the 40-layer NEFFs against the entitlement floors (same environment as 2)
     python -m engines.deepseek_v4_1_flash.device_check time --neffs NEFFS --nrt-time BIN
 
-The decode check feeds one sequence (slot 1) a fixed token stream, one token per step, so both sides see the
+With ``--bucket B`` (a decode_B NEFF) B sequences run side by side in slots 1 .. B, row r reading the token
+stream from offset 17 * r; compare reports every (step, row). The decode check feeds one sequence (slot 1) a
+fixed token stream, one token per step, so both sides see the
 same tokens (teacher forcing) and the states (window ring, compressed KV, index keys, pooling state) carry
 over 256 steps. ``compare`` reports per step the logits' relative L2 distance, whether the argmax agrees,
 and the gap (reference logit at its argmax minus at the device's argmax, over the reference logit norm; near 0 = a tie).
@@ -90,7 +92,8 @@ def stage(a):
     tp = man["tp"]
     layers = [int(x) for x in a.layers.split(",")]
     opts = a.opts or man["opts"]
-    progs = _progs(layers, opts, tp)
+    B = a.bucket
+    progs = _progs(layers, opts, tp, bucket=B)
     p0 = progs[0]
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -112,27 +115,32 @@ def stage(a):
             v = np.array([r * -(-R // tp) for R in cfg.engram_rows], np.int32)
             v.tofile(out / f"rank{r}" / "engram_row0.bin")
     from engines.deepseek_v4_1_flash.config import DSV41_FLASH as cfg
-    toks = _token_stream(a.tokenizer, a.steps)
-    eids = None
+    # row r (slot SLOT + r) reads the token stream from offset 17 * r: B different sequences, same positions
+    base = _token_stream(a.tokenizer, a.steps + 17 * (B - 1))
+    rows_toks = [base[17 * r:17 * r + a.steps] for r in range(B)]
+    toks = rows_toks[0]
+    eids = None  # [B][T, L, c]
     if "engram_ids" in p0.tensors:
         if a.engram_tables:  # the exported tables (serve_manifest / engram_tables.py): no transformers needed
             from engines.deepseek_v4_1_flash.engram_tables import hash_ids
-            eids = hash_ids(json.loads(Path(a.engram_tables).read_text()), toks).astype(np.int32)
+            tab = json.loads(Path(a.engram_tables).read_text())
+            eids = [hash_ids(tab, t).astype(np.int32) for t in rows_toks]
         else:
-            eids = _engram_ids(a.tokenizer, toks)
+            eids = [_engram_ids(a.tokenizer, t) for t in rows_toks]
     from usmith.runtime.export import _io
     (out / "outputs.json").write_text(json.dumps({o["neff_name"]: o["name"] for o in _io(p0, "output")}))
     for k in range(a.steps):
         sd = out / "steps" / str(k)
         sd.mkdir(parents=True, exist_ok=True)
-        np.array([toks[k]], np.int32).tofile(sd / "tokens.bin")
-        np.array([k], np.int32).tofile(sd / "positions.bin")
-        np.array([SLOT], np.int32).tofile(sd / "slots.bin")
-        np.array([1], np.int32).tofile(sd / "nvalid.bin")
+        np.array([t[k] for t in rows_toks], np.int32).tofile(sd / "tokens.bin")
+        np.full(B, k, np.int32).tofile(sd / "positions.bin")
+        np.arange(SLOT, SLOT + B, dtype=np.int32).tofile(sd / "slots.bin")
+        np.array([B], np.int32).tofile(sd / "nvalid.bin")
         if eids is not None:
-            eids[k:k + 1].tofile(sd / "engram_ids.bin")
+            np.concatenate([e[k:k + 1] for e in eids], 0).tofile(sd / "engram_ids.bin")
     (out / "stage.json").write_text(json.dumps({"layers": layers, "opts": opts, "tp": tp, "steps": a.steps,
-                                                "slot": SLOT, "tokens": toks.tolist()}))
+                                                "bucket": B, "slot": SLOT, "tokens": toks.tolist(),
+                                                "row_tokens": [t.tolist() for t in rows_toks]}))
     print(f"staged {a.steps} steps in {out}")
 
 
@@ -167,7 +175,8 @@ def compare(a):
     st = json.loads((Path(a.stage) / "stage.json").read_text())
     exp = Path(a.export)
     man = json.loads((exp / "manifest.json").read_text())
-    progs = _progs(st["layers"], st["opts"], st["tp"])
+    B = st.get("bucket", 1)
+    progs = _progs(st["layers"], st["opts"], st["tp"], bucket=B)
     envs = _load_rank_data(exp, man, progs, Path(a.stage))
     lt = progs[0].tensors["logits"]
     rows = []
@@ -179,21 +188,28 @@ def compare(a):
                 if (sd / f"{n}.bin").exists():
                     e[n] = np.fromfile(sd / f"{n}.bin", np.int32).reshape(progs[0].tensors[n].shape)
         step_sim.lockstep(progs, envs, inplace=True)
-        ref = envs[0]["logits"].reshape(-1)
-        dev = np.fromfile(Path(a.device_out) / f"step{k}" / "logits.bin", _np_dtype(lt.dtype)).astype(F32).reshape(-1)
-        rel = float(np.linalg.norm(dev - ref) / max(np.linalg.norm(ref), 1e-30))
-        ia, ib = int(ref.argmax()), int(dev.argmax())
-        # how close the reference's top choice is to the device's: a flip with a gap near 0 is a tie
-        gap = float((ref[ia] - ref[ib]) / max(np.linalg.norm(ref), 1e-30))
-        row = {"step": k, "rel_l2": rel, "argmax_ref": ia, "argmax_dev": ib, "gap": gap,
-               "dev_logits_l2": float(np.linalg.norm(dev)), "dev_logits_nonzero": int(np.count_nonzero(dev))}
-        # next_tokens comes from the per-rank head shards (argmax_local -> argmax_ag -> argmax_pairs), not from
-        # the gathered logits: it can be right while the logits output is wrong, and the reverse
+        refs = envs[0]["logits"].reshape(B, -1)
+        devs = np.fromfile(Path(a.device_out) / f"step{k}" / "logits.bin", _np_dtype(lt.dtype)).astype(F32).reshape(B, -1)
         tp = Path(a.device_out) / f"step{k}" / "next_tokens.bin"
-        if "next_tokens" in envs[0]:
-            row["tok_ref"] = int(np.asarray(envs[0]["next_tokens"]).reshape(-1)[0])
-        if tp.exists():
-            row["tok_dev"] = int(np.fromfile(tp, np.int32).reshape(-1)[0])
+        tdev = np.fromfile(tp, np.int32).reshape(-1) if tp.exists() else None
+        tref = np.asarray(envs[0]["next_tokens"]).reshape(-1) if "next_tokens" in envs[0] else None
+        for b in range(B):  # one entry per (step, row); row b is slot SLOT + b
+            ref, dev = refs[b], devs[b]
+            rel = float(np.linalg.norm(dev - ref) / max(np.linalg.norm(ref), 1e-30))
+            ia, ib = int(ref.argmax()), int(dev.argmax())
+            # how close the reference's top choice is to the device's: a flip with a gap near 0 is a tie
+            gap = float((ref[ia] - ref[ib]) / max(np.linalg.norm(ref), 1e-30))
+            row = {"step": k, "row": b, "rel_l2": rel, "argmax_ref": ia, "argmax_dev": ib, "gap": gap,
+                   "dev_logits_l2": float(np.linalg.norm(dev)), "dev_logits_nonzero": int(np.count_nonzero(dev))}
+            # next_tokens comes from the per-rank head shards (argmax_local -> argmax_ag -> argmax_pairs), not
+            # from the gathered logits: it can be right while the logits output is wrong, and the reverse
+            if tref is not None:
+                row["tok_ref"] = int(tref[b])
+            if tdev is not None:
+                row["tok_dev"] = int(tdev[b])
+            if b < B - 1:
+                rows.append(row)
+                print(json.dumps(row), flush=True)
         for name, t in progs[0].tensors.items():  # USMITH_EXPOSE debug outputs (build_step.expose)
             if t.kind != "output" or name in ("logits", "next_tokens"):
                 continue
@@ -209,7 +225,7 @@ def compare(a):
         rows.append(row)
         print(json.dumps(rows[-1]), flush=True)
     agree = np.mean([r["argmax_ref"] == r["argmax_dev"] for r in rows])
-    summ = {"steps": steps, "rel_l2_median": float(np.median([r["rel_l2"] for r in rows])),
+    summ = {"steps": steps, "rows": B, "rel_l2_median": float(np.median([r["rel_l2"] for r in rows])),
             "rel_l2_max": float(max(r["rel_l2"] for r in rows)), "argmax_agree": float(agree),
             "flip_gap_max": max([r["gap"] for r in rows if r["argmax_ref"] != r["argmax_dev"]], default=0.0),
             "dev_logits_zero_steps": int(sum(r["dev_logits_nonzero"] == 0 for r in rows))}
@@ -266,6 +282,7 @@ def main(argv=None):
     s.add_argument("--layers", default="0")
     s.add_argument("--opts", default=None, help="default: the export's")
     s.add_argument("--steps", type=int, default=256)
+    s.add_argument("--bucket", type=int, default=1, help="decode rows: B sequences in slots 1 .. B (decode_B NEFF)")
     s.add_argument("--tokenizer", default=".", help="the checkpoint directory (tokenizer.json, inference/config.json)")
     s.add_argument("--engram-tables", default=None,
                    help="engram_hash.json (engram_tables.py): engram ids without transformers")
