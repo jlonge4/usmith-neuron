@@ -27,6 +27,8 @@ def test_sb2sb_bytes_and_hbm_flags():
     assert flags(_op("sbuf", "sbuf", 128, "bf16", 8192), **kw) == []
     assert flags(_op("sbuf", "sbuf", 128, "fp32", 8192), **kw) == ["sb2sb 32768 B per partition > 16384"]
     assert flags(_op("hbm", "hbm", 1024, "fp32", 8192), flag_hbm=True) == ["hbm collective (not device-proven)"]
+    assert flags(_op("sbuf", "sbuf", 1, "fp32", 8192), **kw, sb_row1_max_bytes=32768) == []   # B1-gated form
+    assert flags(_op("sbuf", "sbuf", 1, "fp32", 8192), **kw) == ["sb2sb 32768 B per partition > 16384"]
 
 
 def test_check_numbers_ops_in_order():

@@ -37,7 +37,7 @@ class CcOp:
 
 def flags(op: CcOp, sb_max_rows: int = 1, sb_dtypes: Sequence[str] = ("bf16",),
           sb_row1_dtypes: Sequence[str] = ("bf16", "fp32"), sb_max_bytes: int | None = None,
-          flag_hbm: bool = False) -> list[str]:
+          flag_hbm: bool = False, sb_row1_max_bytes: int | None = None) -> list[str]:
     out = []
     if op.src_mem != op.dst_mem:
         out.append(f"src {op.src_mem} != dst {op.dst_mem}")
@@ -50,8 +50,9 @@ def flags(op: CcOp, sb_max_rows: int = 1, sb_dtypes: Sequence[str] = ("bf16",),
         if op.dtype not in ok:
             out.append(f"sb2sb dtype {op.dtype} not in {tuple(ok)}")
         nb = op.cols * (4 if op.dtype in ("fp32", "float32") else 2)
-        if sb_max_bytes is not None and nb > sb_max_bytes:
-            out.append(f"sb2sb {nb} B per partition > {sb_max_bytes}")
+        cap = sb_row1_max_bytes if (op.rows <= 1 and sb_row1_max_bytes is not None) else sb_max_bytes
+        if cap is not None and nb > cap:
+            out.append(f"sb2sb {nb} B per partition > {cap}")
     return out
 
 
@@ -76,6 +77,8 @@ def main(argv=None) -> int:
     ap.add_argument("--sb-dtypes", default="bf16,fp32")
     ap.add_argument("--sb-row1-dtypes", default="bf16,fp32")
     ap.add_argument("--sb-max-bytes", type=int, default=16384)
+    ap.add_argument("--sb-row1-max-bytes", type=int, default=32768,
+                    help="per-partition cap of one-row sb2sb tiles ([1, 8192] fp32 posts and passes the B1 gate)")
     ap.add_argument("--flag-hbm", action="store_true")
     ap.add_argument("--flagged-only", action="store_true")
     a = ap.parse_args(argv)
@@ -83,7 +86,7 @@ def main(argv=None) -> int:
     ops = _hook(a.ops)(a.phase, a.bucket, **kw)
     res = check(ops, sb_max_rows=a.sb_max_rows, sb_dtypes=tuple(a.sb_dtypes.split(",")),
                 sb_row1_dtypes=tuple(a.sb_row1_dtypes.split(",")), sb_max_bytes=a.sb_max_bytes,
-                flag_hbm=a.flag_hbm)
+                flag_hbm=a.flag_hbm, sb_row1_max_bytes=a.sb_row1_max_bytes)
     bad = 0
     for i, op, why in res:
         bad += bool(why)

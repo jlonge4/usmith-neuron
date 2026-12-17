@@ -32,6 +32,18 @@ def _group(world: int):
 # Default "sb"; USMITH_AR=hbm / USMITH_AG=hbm select the HBM forms; USMITH_AR_SB_ROWS (hbm form only) keeps
 # tiles of up to that many rows in SBUF.
 AR_SB_BYTES = 16384
+# Per-partition cap of an SBUF all-reduce tile by row count: one-row tiles up to 32 KB (a [1, 5120] / [1, 8192]
+# fp32 all-reduce is one collective, as at a759614 and ac838bb, both gated at B1); multi-row tiles 16 KB (the
+# d1c6730 form, gated at B8). USMITH_AR_ROWS_BYTES=32768 lets tiles of <= 32 rows use 32 KB too (the T008
+# decode B8 / B32 form: [32, 8192] fp32 posted, no rollout yet).
+AR_ROW1_BYTES = 32768
+AR_ROWS32_BYTES = int(os.environ.get("USMITH_AR_ROWS_BYTES", str(AR_SB_BYTES)))
+
+
+def _ar_cap(rows: int) -> int:
+    if rows <= 1:
+        return AR_ROW1_BYTES
+    return AR_ROWS32_BYTES if rows <= 32 else AR_SB_BYTES
 
 
 def _form(kind: str) -> str:
@@ -46,9 +58,12 @@ def ar_plan(n: int, F: int, dtype, sb_rows: int | None = None):
     """The collectives ds_all_reduce issues for x [n, F]: [(src_mem, dst_mem, rows, cols, dtype)] in order.
     ds_all_reduce follows this list, so a static check of the plan is a check of the kernel."""
     if _form("AR") == "sb":
-        CB = max(1, min(F, AR_SB_BYTES // _isz(dtype)))
-        return [("sbuf", "sbuf", min(P, n - r0), min(CB, F - c0), dtype)
-                for r0 in range(0, n, P) for c0 in range(0, F, CB)]
+        out = []
+        for r0 in range(0, n, P):
+            tt = min(P, n - r0)
+            CB = max(1, min(F, _ar_cap(tt) // _isz(dtype)))
+            out += [("sbuf", "sbuf", tt, min(CB, F - c0), dtype) for c0 in range(0, F, CB)]
+        return out
     sb_rows = int(os.environ.get("USMITH_AR_SB_ROWS", "1")) if sb_rows is None else sb_rows
     if n <= sb_rows:
         return [("sbuf", "sbuf", n, F, dtype)]
