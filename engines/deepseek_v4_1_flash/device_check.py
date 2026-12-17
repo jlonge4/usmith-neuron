@@ -180,12 +180,26 @@ def compare(a):
         ia, ib = int(ref.argmax()), int(dev.argmax())
         # how close the reference's top choice is to the device's: a flip with a gap near 0 is a tie
         gap = float((ref[ia] - ref[ib]) / max(np.linalg.norm(ref), 1e-30))
-        rows.append({"step": k, "rel_l2": rel, "argmax_ref": ia, "argmax_dev": ib, "gap": gap})
+        row = {"step": k, "rel_l2": rel, "argmax_ref": ia, "argmax_dev": ib, "gap": gap,
+               "dev_logits_l2": float(np.linalg.norm(dev)), "dev_logits_nonzero": int(np.count_nonzero(dev))}
+        # next_tokens comes from the per-rank head shards (argmax_local -> argmax_ag -> argmax_pairs), not from
+        # the gathered logits: it can be right while the logits output is wrong, and the reverse
+        tp = Path(a.device_out) / f"step{k}" / "next_tokens.bin"
+        if "next_tokens" in envs[0]:
+            row["tok_ref"] = int(np.asarray(envs[0]["next_tokens"]).reshape(-1)[0])
+        if tp.exists():
+            row["tok_dev"] = int(np.fromfile(tp, np.int32).reshape(-1)[0])
+        rows.append(row)
         print(json.dumps(rows[-1]), flush=True)
     agree = np.mean([r["argmax_ref"] == r["argmax_dev"] for r in rows])
     summ = {"steps": steps, "rel_l2_median": float(np.median([r["rel_l2"] for r in rows])),
             "rel_l2_max": float(max(r["rel_l2"] for r in rows)), "argmax_agree": float(agree),
-            "flip_gap_max": max([r["gap"] for r in rows if r["argmax_ref"] != r["argmax_dev"]], default=0.0)}
+            "flip_gap_max": max([r["gap"] for r in rows if r["argmax_ref"] != r["argmax_dev"]], default=0.0),
+            "dev_logits_zero_steps": int(sum(r["dev_logits_nonzero"] == 0 for r in rows))}
+    tok = [r for r in rows if "tok_dev" in r and "tok_ref" in r]
+    if tok:
+        summ["next_tokens_agree"] = float(np.mean([r["tok_dev"] == r["tok_ref"] for r in tok]))
+        summ["next_tokens_vs_ref_argmax"] = float(np.mean([r["tok_dev"] == r["argmax_ref"] for r in tok]))
     print(json.dumps(summ))
     Path(a.device_out, "compare.json").write_text(json.dumps({"summary": summ, "steps": rows}, indent=1))
 

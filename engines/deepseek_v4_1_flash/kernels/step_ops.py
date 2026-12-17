@@ -13,6 +13,8 @@ compressed caches stored as bf16 (campaign option cache_dtype=bf16).
 """
 from __future__ import annotations
 
+import os
+
 import numpy as np
 
 import nki
@@ -376,6 +378,11 @@ def op_all_reduce(x, out, tag, world=64, wire_dtype=None):
 
 def op_all_gather(x, out, tag, world=64):
     with scope(tag):
+        if tag.startswith("head_ag") and os.environ.get("USMITH_HEAD_AG", "hbm") == "sb":
+            # A/B probe for the logits output: the T008 SBUF column-block gather (8 collectives, the form of
+            # the a759614 NEFFs that passed the rollout) instead of the one HBM gather of 2b334c4 / 6624203
+            _copy(out, collectives.ds_all_gather_sb(x, world=world), tag)
+            return
         _put(out, collectives.ds_all_gather(x, world=world, out=out), tag)
 
 
