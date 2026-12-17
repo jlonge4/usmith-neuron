@@ -22,7 +22,7 @@ import nki.language as nl
 from engines.deepseek_v4_1_flash.kernels import attn_rows, collectives, engram, experts, experts_prefill, hc_apply, hc_mix, linear
 from engines.deepseek_v4_1_flash.kernels import indexer, norm_router, sparse_attn
 from engines.deepseek_v4_1_flash.kernels.compressor import ds_compress_chunk, ds_compress_decode, ds_ring_write_decode
-from engines.deepseek_v4_1_flash.kernels.scope import nm, scope
+from engines.deepseek_v4_1_flash.kernels.scope import into, nm, scope
 
 P = 128
 FB = 8192  # free-dim block of the copy / elementwise ops (fp32: 32 KiB per partition)
@@ -58,6 +58,13 @@ def _copy(dst, src, tag: str):
                 a = b
             nisa.dma_copy(dst=d2[r0:r0 + tt, c0:c0 + cb], src=a)
 
+
+
+def _put(out, y, tag: str):
+    """After a kernel called with out=out: copy (and cast) only when the kernel could not write out in place
+    (scope.into uses out exactly when the dtypes match)."""
+    if y.dtype != out.dtype:
+        _copy(out, y, tag)
 
 # ------------------------------------------------------------------ rope cos / sin on device
 @nki.jit
@@ -102,18 +109,31 @@ def ds_rope_cs(positions, freqs: tuple = (), shift: int = 0):
     return cos, sin
 
 
+_CS = {}  # (id(positions), freqs, shift) -> (positions, cos, sin) within one step trace
+
+
 def _cs(positions, freqs, tag, shift=0):
+    """cos / sin of (positions + shift) * freqs, computed once per step: every layer with the same rope
+    frequencies and shift reads the tensors of its first use (the values are identical). The entry holds the
+    positions tensor itself, so an id is not reused while cached and a new trace (new positions) recomputes."""
+    fr = tuple(float(f) for f in freqs)
+    key = (id(positions), fr, int(shift))
+    hit = _CS.get(key)
+    if hit is not None and hit[0] is positions:
+        return hit[1], hit[2]
     with scope(f"{tag}::cs"):
-        return ds_rope_cs(positions, freqs=tuple(float(f) for f in freqs), shift=shift)
+        cos, sin = ds_rope_cs(positions, freqs=fr, shift=shift)
+    _CS[key] = (positions, cos, sin)
+    return cos, sin
 
 
 # ------------------------------------------------------------------ small elementwise kernels
 @nki.jit
-def ds_embed_hc(tokens, embed, hc: int = 4):
+def ds_embed_hc(tokens, embed, hc: int = 4, out=None):
     """tokens [n] int32, embed [V, D] -> [n, hc, D] bf16 (the row repeated hc times)."""
     n = tokens.shape[0]
     V, D = embed.shape
-    out = nl.ndarray((n, hc, D), dtype=nl.bfloat16, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    out = into(out, (n, hc, D), nl.bfloat16)
     o2 = out.reshape((n, hc * D))
     for r0 in range(0, n, P):
         tt = min(P, n - r0)
@@ -130,11 +150,11 @@ def ds_embed_hc(tokens, embed, hc: int = 4):
 
 
 @nki.jit
-def ds_swiglu(gu, limit: float = 10.0):
+def ds_swiglu(gu, limit: float = 10.0, out=None):
     """gu [n, 2 I] = [gate | up] -> [n, I] bf16: silu(min(gate, limit)) * clip(up, -limit, limit)."""
     n, I2 = gu.shape
     I = I2 // 2
-    out = nl.ndarray((n, I), dtype=nl.bfloat16, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    out = into(out, (n, I), nl.bfloat16)
     for r0 in range(0, n, P):
         tt = min(P, n - r0)
         g_ = nl.ndarray((tt, I), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"sw{r0}_g"))
@@ -253,7 +273,7 @@ def _argmax_pairs_into(pairs, out, tag, F):
 # ------------------------------------------------------------------ the ops (lower_nki calling convention)
 def op_embed_hc(tokens, embed, out, tag, hc=4):
     with scope(tag):
-        _copy(out, ds_embed_hc(tokens, embed, hc=hc), tag)
+        _put(out, ds_embed_hc(tokens, embed, hc=hc, out=out), tag)
 
 
 def op_onehot_pre(h, out, tag):
@@ -271,59 +291,60 @@ def op_onehot_pre(h, out, tag):
 
 def op_hc_mix(x, fn, scale, base, pre, post, comb, tag, iters=20, hc_eps=1e-6, eps=1e-20):
     with scope(tag):
-        r = hc_mix.ds_hc_mix(x, fn, scale, base, iters=iters, hc_eps=hc_eps, norm_eps=eps, mix_major=True)
+        r = hc_mix.ds_hc_mix(x, fn, scale, base, iters=iters, hc_eps=hc_eps, norm_eps=eps, mix_major=True,
+                             outs=(pre, post, comb))
         for i, (d, s) in enumerate(zip((pre, post, comb), r)):
-            _copy(d, s, f"{tag}_{i}")
+            _put(d, s, f"{tag}_{i}")
 
 
 def op_hc_pre(x, pre, out, tag):
     with scope(tag):
-        _copy(out, hc_apply.ds_hc_pre(x, pre), tag)
+        _put(out, hc_apply.ds_hc_pre(x, pre, out=out), tag)
 
 
 def op_hc_post(y, res, post, comb, out, tag):
     with scope(tag):
-        _copy(out, hc_apply.ds_hc_post(y, res, post, comb), tag)
+        _put(out, hc_apply.ds_hc_post(y, res, post, comb, out=out), tag)
 
 
 def op_rmsnorm(x, w, out, tag, eps=1e-6):
     with scope(tag):
-        _copy(out, norm_router.ds_rmsnorm(x, w, eps=eps), tag)
+        _put(out, norm_router.ds_rmsnorm(x, w, eps=eps, out=out), tag)
 
 
 def op_linear(x, w, out, tag, label=None):
     with scope(tag):
-        _copy(out, linear.ds_linear(x, w), tag)
+        _put(out, linear.ds_linear(x, w, out=out), tag)
 
 
 def op_linear_fp8dr(x, w, s, out, tag, label=None):
     with scope(tag):
-        _copy(out, linear.ds_linear_fp8dr(x, w, s), tag)
+        _put(out, linear.ds_linear_fp8dr(x, w, s, out=out), tag)
 
 
 def op_grouped_linear(x, w, out, tag, label=None):
     G, din, dout = w.shape
     assert G == 1, "grouped wo_a with more than one group per rank is not written yet"
     with scope(tag):
-        _copy(out, linear.ds_linear(x, w.reshape((din, dout))), tag)
+        _put(out, linear.ds_linear(x, w.reshape((din, dout)), out=out), tag)
 
 
 def op_rope_heads(x, positions, out, tag, d=512, rd=64, freqs=()):
     cos, sin = _cs(positions, freqs, tag)
     with scope(tag):
-        _copy(out, attn_rows.ds_rope_heads(x, cos, sin, d=d), tag)
+        _put(out, attn_rows.ds_rope_heads(x, cos, sin, d=d, out=out), tag)
 
 
 def op_kv_new(kv, w, positions, out, tag, eps=1e-20, rd=64, freqs=()):
     cos, sin = _cs(positions, freqs, tag)
     with scope(tag):
-        _copy(out, attn_rows.ds_kv_new(kv, w, cos, sin, eps=eps), tag)
+        _put(out, attn_rows.ds_kv_new(kv, w, cos, sin, eps=eps, out=out), tag)
 
 
 def op_o_post(o, positions, out, tag, d=512, rd=64, freqs=()):
     cos, sin = _cs(positions, freqs, tag)
     with scope(tag):
-        _copy(out, attn_rows.ds_o_post(o, cos, sin), tag)
+        _put(out, attn_rows.ds_o_post(o, cos, sin, out=out), tag)
 
 
 def op_sparse_attn(*args, tag, ratio=0, topk=512, d=512, chunk=False):
@@ -333,10 +354,10 @@ def op_sparse_attn(*args, tag, ratio=0, topk=512, d=512, chunk=False):
         (q, kv_new, win, sink, pos, slots, nvalid, out), ckv, idx = args, None, None
     with scope(tag):
         if chunk:  # idx is the selection mask [n, Lc]
-            y = sparse_attn.ds_sparse_attn_chunk(q, kv_new, win, sink, pos, slots, nvalid, ckv=ckv, sel=idx)
+            y = sparse_attn.ds_sparse_attn_chunk(q, kv_new, win, sink, pos, slots, nvalid, ckv=ckv, sel=idx, out=out)
         else:
-            y = sparse_attn.ds_sparse_attn_decode(q, kv_new, win, sink, pos, slots, ckv=ckv, idx=idx)
-        _copy(out, y, tag)
+            y = sparse_attn.ds_sparse_attn_decode(q, kv_new, win, sink, pos, slots, ckv=ckv, idx=idx, out=out)
+        _put(out, y, tag)
 
 
 def op_ring_write(kv, pos, slots, nvalid, ring_r, ring_w, tag, chunk=False):
@@ -350,19 +371,19 @@ def op_all_reduce(x, out, tag, world=64, wire_dtype=None):
             xf = nl.ndarray(x.shape, dtype=nl.float32, buffer=nl.hbm, name=nm(f"{tag}_xf"))
             _copy(xf, x, f"{tag}_in")
             x = xf
-        _copy(out, collectives.ds_all_reduce(x, world=world), tag)
+        _put(out, collectives.ds_all_reduce(x, world=world, out=out), tag)
 
 
 def op_all_gather(x, out, tag, world=64):
     with scope(tag):
-        _copy(out, collectives.ds_all_gather(x, world=world), tag)
+        _put(out, collectives.ds_all_gather(x, world=world, out=out), tag)
 
 
 def op_router(x, gate, bias, idx, wt, tag, top_k=6, route_scale=1.5):
     with scope(tag):
-        i, w = norm_router.ds_router(x, gate, bias, top_k=top_k, route_scale=route_scale)
-        _copy(idx, i, f"{tag}_i")
-        _copy(wt, w, f"{tag}_w")
+        i, w = norm_router.ds_router(x, gate, bias, top_k=top_k, route_scale=route_scale, outs=(idx, wt))
+        _put(idx, i, f"{tag}_i")
+        _put(wt, w, f"{tag}_w")
 
 
 def op_experts(*args, tag, e_first=0, limit=10.0, top_k=6, ep_groups=1, scale_per_value=0.0):
@@ -373,15 +394,14 @@ def op_experts(*args, tag, e_first=0, limit=10.0, top_k=6, ep_groups=1, scale_pe
     out = args[-1]
     with scope(tag):
         if x.shape[0] > 32 and x.shape[0] % 128 == 0:  # a prefill chunk: 128-token blocks per expert
-            y = experts_prefill.ds_experts_prefill(x, idx, wt, w13, w2, limit=limit, s13=s13, s2=s2)
+            _copy(out, experts_prefill.ds_experts_prefill(x, idx, wt, w13, w2, limit=limit, s13=s13, s2=s2), tag)
         else:
-            y = experts.ds_experts_decode(x, idx, wt, w13, w2, limit=limit, s13=s13, s2=s2)
-        _copy(out, y, tag)
+            _put(out, experts.ds_experts_decode(x, idx, wt, w13, w2, limit=limit, s13=s13, s2=s2, out=out), tag)
 
 
 def op_swiglu(gu, out, tag, limit=10.0):
     with scope(tag):
-        _copy(out, ds_swiglu(gu, limit=limit), tag)
+        _put(out, ds_swiglu(gu, limit=limit, out=out), tag)
 
 
 def op_add(a, b, out, tag):
@@ -433,12 +453,12 @@ def op_slice_ids(eids, out, tag, k=0):
 
 def op_engram_gather(ids, table, row0, out, tag, row_first=0, world=1, k=0):
     with scope(tag):
-        _copy(out, engram.ds_engram_gather(ids, table, row0, row0_index=k), tag)
+        _put(out, engram.ds_engram_gather(ids, table, row0, row0_index=k, out=out), tag)
 
 
 def op_engram_gate(h, kv, qk, out, tag, eps=1e-20):
     with scope(tag):
-        _copy(out, engram.ds_engram_gate(h, kv, qk, eps=eps), tag)
+        _put(out, engram.ds_engram_gate(h, kv, qk, eps=eps, out=out), tag)
 
 
 def op_compress(*args, tag, ratio=2, owns_k=False, eps=1e-20, rd=64, freqs=(), chunk=False, proj_in=False):
@@ -466,7 +486,7 @@ def op_index_score(x, qr, wq, wproj, idxk, pos, slots, out, tag, ih=1, d=128, ra
     cos, sin = _cs(pos, freqs, tag)
     k = indexer.ds_index_score_chunk if chunk else indexer.ds_index_score_decode
     with scope(tag):
-        _copy(out, k(x, qr, wq, wproj, idxk, cos, sin, pos, slots, ratio=ratio, n_heads=n_heads), tag)
+        _put(out, k(x, qr, wq, wproj, idxk, cos, sin, pos, slots, ratio=ratio, n_heads=n_heads, out=out), tag)
 
 
 def op_index_select(*args, tag, ratio=2, topk=512, cand_source=False, cand_blocks=2048, cand_bs=8, uses_cand=False,
@@ -477,7 +497,7 @@ def op_index_select(*args, tag, ratio=2, topk=512, cand_source=False, cand_block
     cand = reads[2] if len(reads) > 2 else None
     with scope(tag):
         r = indexer.ds_index_select_decode(score, pos, cand, ratio=ratio, topk=topk, cand_source=cand_source,
-                                           mask_out=chunk)
+                                           mask_out=chunk, outs=(writes[0], writes[1] if nw == 2 else None))
         r = r if isinstance(r, tuple) else (r,)
         for i, (w, v) in enumerate(zip(writes, r)):
-            _copy(w, v, f"{tag}_{i}")
+            _put(w, v, f"{tag}_{i}")

@@ -12,7 +12,7 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
-from engines.deepseek_v4_1_flash.kernels.scope import nm
+from engines.deepseek_v4_1_flash.kernels.scope import into, nm
 
 P = 128
 NB = 512
@@ -57,14 +57,14 @@ def _linear_rows(x, w, out, n: int, K: int, N: int, Pk: int, J: int):
 
 
 @nki.jit
-def ds_linear(x, w):
+def ds_linear(x, w, out=None):
     """x [n, K] bf16, w [K, N] bf16/fp8 -> [n, N] bf16."""
     n, K = x.shape
     K2, N = w.shape
     Pk = min(P, K)  # contraction partitions (K < 128: one partial tile, e.g. the shared expert's w2)
     assert K == K2 and K % Pk == 0
     J = K // Pk
-    out = nl.ndarray((n, N), dtype=nl.bfloat16, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    out = into(out, (n, N), nl.bfloat16)
     if n <= P:
         _linear_rows(x, w, out, n, K, N, Pk, J)
         return out
@@ -150,7 +150,7 @@ def _fp8dr_tile(x, w, sN, out, r0: int, n: int, K: int, N: int, Pk: int, J: int,
 
 
 @nki.jit
-def ds_linear_fp8dr(x, w, s):
+def ds_linear_fp8dr(x, w, s, out=None):
     """x [n, K] bf16, w [K, N] trn2 e4m3, s [N] fp32 (per-column power-of-two scale) -> [n, N] bf16:
     y = (e4m3(x / s_x) @ w) * s_x * s with a per-row power-of-two s_x, double-row fp8 matmuls."""
     n, K = x.shape
@@ -162,7 +162,7 @@ def ds_linear_fp8dr(x, w, s):
         assert Pk % 2 == 0, K
         Pk, J = Pk // 2, J * 2
     assert Pk * J == K
-    out = nl.ndarray((n, N), dtype=nl.bfloat16, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    out = into(out, (n, N), nl.bfloat16)
     tn = min(P, n)
     sN = nl.ndarray((tn, N), dtype=nl.float32, buffer=nl.sbuf, name=nm("sN"))
     nisa.dma_copy(dst=sN, src=s.ap(pattern=[[0, tn], [1, N]], offset=0))

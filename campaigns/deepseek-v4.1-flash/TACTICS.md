@@ -162,3 +162,24 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - predicted: 22.9 ms vs floor 3.463 ms (6.61x the floor); basis: 40-layer profile (bc2b1d5): hc_mix.py:85 selector MATMUL 1440 x 0.90 us = 1.29 ms Tensor (fp32 moving pm, fp32 stationary sel); the nc_matmul doc: setting the one/zero hint on an fp32 0/1 operand could give 2x. About -0.65 ms on 23.52 (88db6cf).
 - lesson: Exact (sel and ones are 0 / 1). Simulate: hc_mix + step_ops 35 passed. Gain depends on the compiler honoring the hint.
 - evidence: `engines/deepseek_v4_1_flash/kernels/hc_mix.py`
+
+## T023 [kernel] T023 kernels write the step's program tensors in place: every ds_* kernel takes out= (scope.into uses it when the dtype matches), so the step_ops wrappers drop the HBM -> HBM copy after each kernel; sparse_attn and experts decode cast their fp32 result to the bf16 program tensor on their last op -- **inconclusive**
+- when: 2026-12-17T00:51:05+00:00
+- decode_1_Lall pool-mode median per step (nrt_time_tp, ms): 23.52 -> None
+- predicted: 21.5 ms vs floor 3.463 ms (6.21x the floor); basis: 40-layer profile (bc2b1d5, pcore 0): step_ops _copy 4.9 ms wall (1683 semaphore waits 2.6 ms, 2760 DMAs). T016 halved the DMAs; about 40 copies per layer remain, each a dependent DMA of about 1.5 us plus its wait: about -2 ms at B1 and B8. Prefill experts, the fp32 wire cast and the rope cs keep a copy.
+- lesson: Simulate: in-place result bit-equal to the standalone kernel (cast to the program dtype) for rmsnorm, linear, hc_mix, router, sparse_attn decode, experts decode (n 1 / 8); all kernel tests pass with out=None. Needs test_step_sim on the box (64 ranks).
+- evidence: `engines/deepseek_v4_1_flash/kernels/scope.py`, `engines/deepseek_v4_1_flash/kernels/step_ops.py`, `engines/deepseek_v4_1_flash/tests/test_inplace_outs.py`
+
+## T024 [kernel] T024 rmsnorm D-major for decode rows (n <= 32): hidden index p * J + j on 128 partitions, rows side by side, per-row sum of squares as a [128, n] partial reduced and broadcast by one fp32 ones matmul (one/zero hint), rsqrt on [128, n], two broadcast multiplies, the last one writing the output dtype -- **inconclusive**
+- when: 2026-12-17T00:51:05+00:00
+- decode_1_Lall pool-mode median per step (nrt_time_tp, ms): 23.52 -> None
+- predicted: 22.5 ms vs floor 3.463 ms (6.50x the floor); basis: 40-layer profile (bc2b1d5): norm_router.py:17-45 (rmsnorm) 1.97 ms wall over 121 calls, one-lane [n, D] ops (TENSOR_TENSOR 4.2 us, ACTIVATE 3.4 us, TENSOR_SCALAR 2.2 us, CAST 2.1 us per call, ACT_TABLE_LOAD). D-major ops cover 40 values per lane: about 5 us per call: about -1.0 ms at B1 and B8.
+- lesson: Simulate: D 5120 / 1280, n 1 / 8 / 32 within one bf16 ulp of the fp32 reference, over 99% equal to the rounded reference (fp32 summation order). Prefill tiles keep the row layout.
+- evidence: `engines/deepseek_v4_1_flash/kernels/norm_router.py`, `engines/deepseek_v4_1_flash/tests/test_nki_norm_router.py`
+
+## T025 [kernel] T025 rope cos / sin once per step: step_ops._cs caches ds_rope_cs results per (positions tensor, frequencies, shift) within one trace, so 132 rope cs kernels per decode step become 3 -- **inconclusive**
+- when: 2026-12-17T00:51:05+00:00
+- decode_1_Lall pool-mode median per step (nrt_time_tp, ms): 23.52 -> None
+- predicted: 22.8 ms vs floor 3.463 ms (6.58x the floor); basis: 40-layer profile (bc2b1d5): ds_rope_cs (step_ops.py:63-104) 0.72 ms wall over 132 calls (4224 one-column memsets 0.35 ms, sin activations, DMAs); decode_1_Lall has 3 distinct (freqs, shift) keys: about -0.7 ms at B1 and B8.
+- lesson: Exact (same values reused). Simulate: three rope calls with two frequency sets compute cos / sin twice and are bit-equal to separate calls; a new trace with other positions recomputes.
+- evidence: `engines/deepseek_v4_1_flash/kernels/step_ops.py`, `engines/deepseek_v4_1_flash/tests/test_inplace_outs.py`

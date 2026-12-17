@@ -17,7 +17,7 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
-from engines.deepseek_v4_1_flash.kernels.scope import nm
+from engines.deepseek_v4_1_flash.kernels.scope import into, nm
 
 P = 128
 LO = 12  # id split: hi = id >> 12, lo = id & 4095
@@ -37,14 +37,14 @@ def _split(t, sh, tag):
 
 
 @nki.jit
-def ds_engram_gather(ids, table, row0, row0_index: int = 0):
+def ds_engram_gather(ids, table, row0, row0_index: int = 0, out=None):
     """ids [n, c] int32, table [R, d] (fp8 or bf16), row0 int32 [>= row0_index + 1] (element row0_index) or
     a Python int -> [n, c * d] bf16."""
     n, c = ids.shape
     R, d = table.shape
     rows = n * c
     assert R < (1 << 24)
-    out = nl.ndarray((n, c * d), dtype=nl.bfloat16, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    out = into(out, (n, c * d), nl.bfloat16)
     out_rows = out.reshape((rows, d))
     ids_flat = ids.reshape((rows, 1))
     for t0 in range(0, rows, P):
@@ -87,10 +87,10 @@ def ds_engram_gather(ids, table, row0, row0_index: int = 0):
 
 
 @nki.jit
-def ds_engram_gate(h, kv, qk, eps: float = 1e-20):
+def ds_engram_gate(h, kv, qk, eps: float = 1e-20, out=None):
     """h [n, hc, D], kv [n, (hc + 1) * D], qk [hc, D] fp32 -> [n, hc, D] in h's dtype."""
     n, hc, D = h.shape
-    out = nl.ndarray((n, hc, D), dtype=h.dtype, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    out = into(out, (n, hc, D), h.dtype)
     out_rows = out.reshape((n, hc * D))
     for r0 in range(0, n, P):
         tt = min(P, n - r0)

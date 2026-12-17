@@ -15,7 +15,7 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
-from engines.deepseek_v4_1_flash.kernels.scope import nm
+from engines.deepseek_v4_1_flash.kernels.scope import into, nm
 
 P = 128
 DMAJ_ROWS = 8  # up to this many rows, D on partitions (n * hc * (hc + 1) ops of [128, D / 128])
@@ -79,10 +79,10 @@ def _hc_post_dmaj(y, res, post, comb, out):
 
 
 @nki.jit
-def ds_hc_pre(x, pre):
+def ds_hc_pre(x, pre, out=None):
     """x [n, hc, D] bf16, pre [n, hc] fp32 -> [n, D] bf16."""
     n, hc, D = x.shape
-    out = nl.ndarray((n, D), dtype=nl.bfloat16, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    out = into(out, (n, D), nl.bfloat16)
     if n <= DMAJ_ROWS and D % P == 0:
         _hc_pre_dmaj(x, pre, out)
         return out
@@ -105,10 +105,10 @@ def ds_hc_pre(x, pre):
 
 
 @nki.jit
-def ds_hc_post(y, res, post, comb):
+def ds_hc_post(y, res, post, comb, out=None):
     """y [n, D] bf16, res [n, hc, D] bf16, post [n, hc], comb [n, hc, hc] fp32 -> [n, hc, D] bf16."""
     n, hc, D = res.shape
-    out = nl.ndarray((n, hc, D), dtype=nl.bfloat16, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    out = into(out, (n, hc, D), nl.bfloat16)
     if n <= DMAJ_ROWS and D % P == 0:
         _hc_post_dmaj(y, res, post, comb, out)
         return out

@@ -25,7 +25,7 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
-from engines.deepseek_v4_1_flash.kernels.scope import nm
+from engines.deepseek_v4_1_flash.kernels.scope import into, nm
 
 P = 128
 
@@ -246,16 +246,21 @@ def ds_experts_decode_hm(xn, idx, wt, w13, w2, o, limit: float = 10.0, tag: str 
                 else:
                     nisa.tensor_tensor(dst, dst, view, nl.add)
                 first = False
-    # acc[p, b*J + j] -> o[b, p*J + j]: rows of J fp32 (160 B)
+    if o.dtype != nl.float32:  # a bf16 program tensor: cast once in SBUF instead of an HBM copy after the kernel
+        ob = nl.ndarray((P, B * J), dtype=o.dtype, buffer=nl.sbuf, name=nm(f"{tag}_accb"))
+        nisa.tensor_copy(dst=ob, src=acc)
+        acc = ob
+    # acc[p, b*J + j] -> o[b, p*J + j]: rows of J values
     nisa.dma_copy(dst=o.ap(pattern=[[J, P], [H, B], [1, J]], offset=0),  # dma-lint: allowed (one DMA, B * 20 KB)
                   src=acc.ap(pattern=[[B * J, P], [J, B], [1, J]], offset=0))
 
 
 @nki.jit
-def ds_experts_decode(xn, idx, wt, w13, w2, limit: float = 10.0, s13=None, s2=None):
-    """HBM entry: this rank's routed-expert partial [B, H] fp32 (ds_experts_decode_hm)."""
+def ds_experts_decode(xn, idx, wt, w13, w2, limit: float = 10.0, s13=None, s2=None, out=None):
+    """HBM entry: this rank's routed-expert partial [B, H] fp32 (ds_experts_decode_hm), or written into the
+    caller's bf16 / fp32 ``out``."""
     B, H = xn.shape
-    o = nl.ndarray((B, H), dtype=nl.float32, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    o = into(out, (B, H), out.dtype if out is not None and out.dtype in (nl.bfloat16, nl.float32) else nl.float32)
     ds_experts_decode_hm(xn, idx, wt, w13, w2, o, limit, s13=s13, s2=s2)
     return o
 

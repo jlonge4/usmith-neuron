@@ -14,7 +14,7 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
-from engines.deepseek_v4_1_flash.kernels.scope import nm
+from engines.deepseek_v4_1_flash.kernels.scope import into, nm
 
 from engines.deepseek_v4_1_flash.kernels.attn_rows import _rope_tail
 from engines.deepseek_v4_1_flash.kernels.quant import qdq
@@ -50,7 +50,7 @@ def _load_w(w, K: int, N: int, tag: str):
 
 
 @nki.jit
-def ds_index_score_chunk(x, qr, wq, wproj, idxk, cos, sin, pos, slots, ratio: int = 2, n_heads: int = 32):
+def ds_index_score_chunk(x, qr, wq, wproj, idxk, cos, sin, pos, slots, ratio: int = 2, n_heads: int = 32, out=None):
     """A prefill chunk (one slot, rows in 128-row tiles): the same score as ds_index_score_decode, as matmuls.
 
     The slot's keys (written by this step's compressor) are transposed once on the PE into K^T [d, Lc]; per
@@ -63,7 +63,7 @@ def ds_index_score_chunk(x, qr, wq, wproj, idxk, cos, sin, pos, slots, ratio: in
     ih = wproj.shape[1]
     NBK = Lc // P
     assert ih == 1 and d == P and Lc % P == 0
-    out = nl.ndarray((n, Lc), dtype=nl.float32, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    out = into(out, (n, Lc), nl.float32)
     sl = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf, name=nm("sl"))
     nisa.dma_copy(dst=sl, src=slots.reshape((1, n))[0:1, 0:1])
     # K^T [d, Lc] bf16: one DMA of all keys (partition p, block bb = key bb * 128 + p), a PE transpose per block
@@ -116,7 +116,7 @@ def ds_index_score_chunk(x, qr, wq, wproj, idxk, cos, sin, pos, slots, ratio: in
 
 
 @nki.jit
-def ds_index_score_decode(x, qr, wq, wproj, idxk, cos, sin, pos, slots, ratio: int = 2, n_heads: int = 32):  # dma-lint: budget=192 (5 per decode row, n <= 32)
+def ds_index_score_decode(x, qr, wq, wproj, idxk, cos, sin, pos, slots, ratio: int = 2, n_heads: int = 32, out=None):  # dma-lint: budget=192 (5 per decode row, n <= 32)
     """x [n, D] bf16, qr [n, q_lora] bf16, wq [q_lora, ih*d], wproj [D, ih] bf16, idxk [S, Lc, d] bf16,
     cos/sin [n, rd/2], pos/slots [n] int32 -> score [n, Lc] fp32 (this rank's heads).
 
@@ -129,7 +129,7 @@ def ds_index_score_decode(x, qr, wq, wproj, idxk, cos, sin, pos, slots, ratio: i
     ih = wproj.shape[1]
     NBK = Lc // P
     assert n <= P and ih == 1 and Lc % P == 0 and NBK <= P
-    out = nl.ndarray((n, Lc), dtype=nl.float32, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    out = into(out, (n, Lc), nl.float32)
     q = _rows_matmul(qr, wq, n, ql, d, "q")
     c = nl.ndarray((n, cos.shape[1]), dtype=nl.float32, buffer=nl.sbuf, name=nm("c"))
     s = nl.ndarray((n, cos.shape[1]), dtype=nl.float32, buffer=nl.sbuf, name=nm("s"))
@@ -564,7 +564,7 @@ def _select_rows_dmaj(score, pos, cand, n: int, Lc: int, ratio: int, topk: int, 
 
 @nki.jit
 def ds_index_select_decode(score, pos, cand=None, ratio: int = 2, topk: int = 512, cand_source: bool = False,
-                           mask_out: bool = False):
+                           mask_out: bool = False, outs=(None, None)):
     """score [n, Lc] fp32 (all heads), pos [n] int32, cand [n, Lc] int32 (layers after the candidate
     source) -> idx [n, topk] int32: the top-k positions j < L (and cand != 0) in descending score order,
     -1 where fewer than topk are valid (the reference sorts them ascending: same set).
@@ -575,8 +575,8 @@ def ds_index_select_decode(score, pos, cand=None, ratio: int = 2, topk: int = 51
     n, Lc = score.shape
     assert topk % 8 == 0
     sh = (n, Lc) if mask_out else (n, topk)
-    sel_out = nl.ndarray(sh, dtype=nl.int32, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
-    cand_out = nl.ndarray((n, Lc), dtype=nl.int32, buffer=nl.shared_hbm) if cand_source else None  # hbm-lint: allowed (NEFF entry argument)
+    sel_out = into(outs[0], sh, nl.int32)
+    cand_out = into(outs[1], (n, Lc), nl.int32) if cand_source else None
     if SEL_ROWS < n <= SEL_BATCH and not mask_out and Lc % P == 0 and Lc // P <= P and topk == 512:
         _select_rows_dmaj(score, pos, cand, n, Lc, ratio, topk, sel_out, cand_out)
         return (sel_out, cand_out) if cand_source else sel_out

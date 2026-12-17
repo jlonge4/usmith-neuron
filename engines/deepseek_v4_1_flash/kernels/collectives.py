@@ -15,7 +15,7 @@ import nki.collectives as ncc
 import nki.isa as nisa
 import nki.language as nl
 
-from engines.deepseek_v4_1_flash.kernels.scope import nm
+from engines.deepseek_v4_1_flash.kernels.scope import into, nm
 
 P = 128
 
@@ -46,11 +46,11 @@ def ag_plan(n: int, F: int, dtype: str, world: int = 64):
 
 
 @nki.jit
-def ds_all_reduce(x, world: int = 64):
+def ds_all_reduce(x, world: int = 64, out=None):
     """n <= AR_SB_ROWS: one SBUF all-reduce of [n, F]. Otherwise one HBM all-reduce of the whole [n, F] (private
     HBM source and destination, as in ds_all_gather), which is also 1 collective instead of ceil(n / 128)."""
     n, F = x.shape
-    out = nl.ndarray((n, F), dtype=x.dtype, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    out = into(out, (n, F), x.dtype)
     ((src_mem, _, _, _, _),) = ar_plan(n, F, "x")
     if src_mem == "sbuf":
         src = nl.ndarray((n, F), dtype=x.dtype, buffer=nl.sbuf, name=nm("ar_src"))
@@ -73,14 +73,14 @@ GB = 32768  # bytes per partition of one gathered SBUF block
 
 
 @nki.jit
-def ds_all_gather(x, world: int = 64):
+def ds_all_gather(x, world: int = 64, out=None):
     """One HBM all-gather (rank-major rows [world * n, F]), then one HBM DMA into [n, world * F]. An SBUF gather
     holds world * F per partition, so a [n, 2020] bf16 logits gather would need 8 collectives of 256 columns
     (``ds_all_gather_sb``). The collective's source and destination are both private HBM (the LNC2 simulator
     requires matching buffers, and a step passes its temps in private HBM while a test passes shared
     inputs), so x is first copied into a private tile."""
     n, F = x.shape
-    out = nl.ndarray((n, world * F), dtype=x.dtype, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    out = into(out, (n, world * F), x.dtype)
     xs = nl.ndarray((n, F), dtype=x.dtype, buffer=nl.hbm, name=nm("ag_src"))  # hbm-lint: allowed (collective source)
     nisa.dma_copy(dst=xs, src=x)
     g = nl.ndarray((world * n, F), dtype=x.dtype, buffer=nl.hbm, name=nm("ag_rows"))  # hbm-lint: allowed (collective destination)

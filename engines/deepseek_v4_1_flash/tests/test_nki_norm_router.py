@@ -47,3 +47,18 @@ def test_router(n):
         if set(idx[r]) == set(ridx[r]):
             o = np.argsort(idx[r]); ro = np.argsort(ridx[r])
             np.testing.assert_allclose(wt[r][o], rwt[r][ro], rtol=2e-3, atol=1e-5)
+
+
+@pytest.mark.parametrize("D", [5120, 1280])
+@pytest.mark.parametrize("n", [1, 8, 32])
+def test_rmsnorm_dmajor_rounding(n, D):
+    """The D-major decode path (n <= 32) matches the fp32 reference to bf16 rounding: at most one ulp apart,
+    and nearly all values equal to the rounded reference."""
+    rng = np.random.default_rng(7 * n + D)
+    x = bf(rng.standard_normal((n, D)) * 2)
+    w = (1 + 0.1 * rng.standard_normal(D)).astype(np.float32)
+    y = np.asarray(nki.simulate(ds_rmsnorm)(x, w, eps=C.eps)).astype(np.float32)
+    ref = M.rms(x.astype(np.float32), w, C.eps)
+    rb = bf(ref).astype(np.float32)
+    ulp = np.abs(rb) * 2.0 ** -7
+    assert np.all(np.abs(y - rb) <= ulp + 1e-30) and np.mean(y == rb) > 0.99

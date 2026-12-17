@@ -12,7 +12,7 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
-from engines.deepseek_v4_1_flash.kernels.scope import nm
+from engines.deepseek_v4_1_flash.kernels.scope import into, nm
 
 from engines.deepseek_v4_1_flash.kernels.quant import qdq
 
@@ -52,12 +52,12 @@ def _load_cs(cos, sin, r0: int, tt: int, h: int, tag: str):
 
 
 @nki.jit
-def ds_kv_new(kv, w, cos, sin, eps: float = 1e-20):
+def ds_kv_new(kv, w, cos, sin, eps: float = 1e-20, out=None):
     """kv [n, d] bf16 (wkv output), w [d] fp32 (kv_norm), cos/sin [n, rd/2] -> [n, d] bf16 (exact:
     fp8 values times a power of two)."""
     n, d = kv.shape
     h = cos.shape[1]
-    out = nl.ndarray((n, d), dtype=nl.bfloat16, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    out = into(out, (n, d), nl.bfloat16)
     for r0 in range(0, n, P):
         tt = min(P, n - r0)
         g = f"r{r0}"
@@ -81,12 +81,12 @@ def ds_kv_new(kv, w, cos, sin, eps: float = 1e-20):
 
 
 @nki.jit
-def ds_rope_heads(x, cos, sin, d: int = 512):
+def ds_rope_heads(x, cos, sin, d: int = 512, out=None):
     """x [n, hq * d] bf16 (wq_b output) -> [n, hq, d] bf16 with the last rd dims of every head rotated."""
     n, w = x.shape
     hq = w // d
     h = cos.shape[1]
-    out = nl.ndarray((n, hq, d), dtype=nl.bfloat16, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    out = into(out, (n, hq, d), nl.bfloat16)
     for r0 in range(0, n, P):
         tt = min(P, n - r0)
         g = f"r{r0}"
@@ -102,11 +102,11 @@ def ds_rope_heads(x, cos, sin, d: int = 512):
 
 
 @nki.jit
-def ds_o_post(o, cos, sin):
+def ds_o_post(o, cos, sin, out=None):
     """o [n, hq, d] (attention output) -> [n, hq * d] bf16: inverse rope on each head's tail, fp8 qdq."""
     n, hq, d = o.shape
     h = cos.shape[1]
-    out = nl.ndarray((n, hq * d), dtype=nl.bfloat16, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    out = into(out, (n, hq * d), nl.bfloat16)
     for r0 in range(0, n, P):
         tt = min(P, n - r0)
         g = f"r{r0}"

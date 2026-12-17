@@ -21,7 +21,7 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
-from engines.deepseek_v4_1_flash.kernels.scope import nm
+from engines.deepseek_v4_1_flash.kernels.scope import into, nm
 
 P = 128
 SMALL = 32  # row tiles up to this many rows take the 128-partition row statistic
@@ -92,16 +92,16 @@ def _mix_blocks(xT, fwt, tt, T, MIX, g):
 
 @nki.jit
 def ds_hc_mix(x, fnT, scale, base, iters: int = 20, hc_eps: float = 1e-6, norm_eps: float = 1e-20,
-              mix_major: bool = False):
+              mix_major: bool = False, outs=(None, None, None)):
     """mix_major: the weight is the program's hc_fn [mix, hc * D] (read as 160-value runs per partition and
     mix row) instead of hc_fn^T. An fp32 weight (campaign hc_dtype=fp32) runs the matmul in fp32."""
     n, hc, D = x.shape
     MIX, KD = fnT.shape if mix_major else fnT.shape[::-1]
     assert KD == hc * D and MIX == (2 + hc) * hc and KD % P == 0
     T = KD // P
-    pre_o = nl.ndarray((n, hc), dtype=nl.float32, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
-    post_o = nl.ndarray((n, hc), dtype=nl.float32, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
-    comb_o = nl.ndarray((n, hc, hc), dtype=nl.float32, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    pre_o = into(outs[0], (n, hc), nl.float32)
+    post_o = into(outs[1], (n, hc), nl.float32)
+    comb_o = into(outs[2], (n, hc, hc), nl.float32)
     fw = nl.ndarray((P, T * MIX), dtype=fnT.dtype, buffer=nl.sbuf, name=nm("fw"))
     if mix_major:  # fw[p, m * T + t] = fn[m, p * T + t]
         nisa.dma_copy(dst=fw, src=fnT.ap(pattern=[[T, P], [KD, MIX], [1, T]], offset=0))

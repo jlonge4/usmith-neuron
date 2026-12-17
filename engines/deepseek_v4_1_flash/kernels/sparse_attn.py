@@ -16,9 +16,13 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
-from engines.deepseek_v4_1_flash.kernels.scope import nm
+from engines.deepseek_v4_1_flash.kernels.scope import into, nm
 
 P = 128
+
+
+def _odt(out):
+    return out.dtype if out is not None and out.dtype in (nl.bfloat16, nl.float32) else nl.float32
 NEG = -30000.0
 
 
@@ -32,7 +36,7 @@ def _col_scores(keys, qb, d: int, tag: str):
 
 
 @nki.jit
-def ds_sparse_attn_decode(q, kv_new, ring, sink, pos, slots, ckv=None, idx=None):  # dma-lint: budget=384 (about 11 per decode row, n <= 32)
+def ds_sparse_attn_decode(q, kv_new, ring, sink, pos, slots, ckv=None, idx=None, out=None):  # dma-lint: budget=384 (about 11 per decode row, n <= 32)
     """q [n, 1, d] bf16, kv_new [n, d] bf16, ring [S, W, d] bf16, sink [1] fp32, pos / slots [n] int32,
     ckv [S, C, d] bf16 and idx [n, K] int32 for compressed layers -> [n, 1, d] fp32."""
     n, hq, d = q.shape
@@ -43,7 +47,7 @@ def ds_sparse_attn_decode(q, kv_new, ring, sink, pos, slots, ckv=None, idx=None)
     C = ckv.shape[1] if comp else 0
     NT = 1 + K // P  # key tiles: ring, then compressed
     scale = float(d) ** -0.5
-    out = nl.ndarray((n, hq, d), dtype=nl.float32, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    out = into(out, (n, hq, d), _odt(out))  # the caller's bf16 / fp32 tensor, cast on the last multiply
     sl = nl.ndarray((1, n), dtype=nl.int32, buffer=nl.sbuf, name=nm("slots"))
     nisa.dma_copy(dst=sl, src=slots.reshape((1, n)))
     snk = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf, name=nm("sink"))
@@ -142,7 +146,7 @@ def ds_sparse_attn_decode(q, kv_new, ring, sink, pos, slots, ckv=None, idx=None)
             nisa.tensor_copy(dst=pc, src=pt)
             nisa.nc_matmul(dst=ps, stationary=pc, moving=keys, accumulate=t > 0)
         nisa.nc_matmul(dst=ps, stationary=e[0:1, NT * P:NT * P + 1], moving=kn, accumulate=True)
-        o = nl.ndarray((1, d), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_o"))
+        o = nl.ndarray((1, d), dtype=out.dtype, buffer=nl.sbuf, name=nm(f"{g}_o"))
         nisa.tensor_scalar(o, ps, op0=nl.multiply, operand0=den)
         nisa.dma_copy(dst=out.reshape((n, d))[r:r + 1, 0:d], src=o)
     return out
@@ -166,7 +170,7 @@ def _kT_blocks(src_rows, nrows: int, d: int, dst, c0: int, tag: str):
 
 
 @nki.jit
-def ds_sparse_attn_chunk(q, kv_new, ring, sink, pos, slots, nvalid, ckv=None, sel=None):  # dma-lint: budget=4096 (key blocks of one chunk)
+def ds_sparse_attn_chunk(q, kv_new, ring, sink, pos, slots, nvalid, ckv=None, sel=None, out=None):  # dma-lint: budget=4096 (key blocks of one chunk)
     """A prefill chunk (one slot s, positions p0 + t, back-padded at nvalid): q [n, 1, d] bf16, kv_new
     [n, d] bf16 (this chunk's rows), ring [S, W, d] (the window before the chunk), sink [1], pos / slots
     [n], nvalid [1], ckv [S, Lc, d] and the selection mask sel [n, Lc] int32 (1 = attend) for compressed
@@ -183,7 +187,7 @@ def ds_sparse_attn_chunk(q, kv_new, ring, sink, pos, slots, nvalid, ckv=None, se
     Lc = ckv.shape[1] if comp else 0
     DC = d // P
     scale = float(d) ** -0.5
-    out = nl.ndarray((n, hq, d), dtype=nl.float32, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    out = into(out, (n, hq, d), _odt(out))  # the caller's bf16 / fp32 tensor, cast on the last multiply
     q2 = q.reshape((n, d))
     sl = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf, name=nm("sl"))
     nisa.dma_copy(dst=sl, src=slots.reshape((1, n))[0:1, 0:1])
@@ -313,7 +317,7 @@ def ds_sparse_attn_chunk(q, kv_new, ring, sink, pos, slots, nvalid, ckv=None, se
                 nisa.nc_matmul(dst=po, stationary=pc, moving=kn[0:bw, 0:d], accumulate=not first)
                 first = False
             c0 += wdt
-        o = nl.ndarray((tt, d), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_o"))
+        o = nl.ndarray((tt, d), dtype=out.dtype, buffer=nl.sbuf, name=nm(f"{g}_o"))
         nisa.tensor_scalar(o, po, op0=nl.multiply, operand0=den)
         nisa.dma_copy(dst=out.reshape((n, d))[r0:r0 + tt, 0:d], src=o)
     return out
