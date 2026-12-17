@@ -22,6 +22,7 @@ The `SessionStart` hook runs `usmith orient` automatically (goal, live `STATUS.m
 usmith orient    [campaigns/<c>]                       # live state, all tactics, floor, gates, refs
 usmith refs      status|mark campaigns/<c> [--all]     # project-init reference-library gate
 usmith lint      engines/<e>/kernels                   # static LNC1 HBM-pair + DMA-count/row-size lint
+usmith cclint    --ops engines.<e>.ccops:program_ccops --phase prefill --bucket 1024   # every collective: src/dst memory, dtype; flags sb2sb forms
 usmith programs  campaigns/<c>                         # verify + summarize step-graph bucket programs
 usmith lower     campaigns/<c> --phase decode --bucket 1 -o build/step.py
 usmith export    campaigns/<c> --model-path <hf-dir> -o build/

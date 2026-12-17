@@ -1,0 +1,25 @@
+"""Every collective of every bucket program posts in a device-supported form (usmith cclint rules): no SBUF
+collective above one row (prefill op 362, [128, 8192] fp32 sb2sb, failed to post at 966ed07)."""
+import pytest
+
+pytest.importorskip("nki", reason="the plans live in the NKI collectives module")
+
+from engines.deepseek_v4_1_flash.ccops import program_ccops
+from usmith.graph.cc_lint import check
+
+BUCKETS = [("decode", "1"), ("decode", "8"), ("decode", "32"), ("prefill", "1024"), ("prefill", "2048"),
+           ("mixed", "8x1024"), ("mixed", "32x1024")]
+
+
+@pytest.mark.parametrize("phase,bucket", BUCKETS)
+def test_no_flagged_collective(phase, bucket):
+    res = check(program_ccops(phase, bucket))
+    assert res and not [(i, op, w) for i, op, w in res if w]
+    n = {"decode": int(bucket.split("x")[0])}.get(phase)
+    if n == 1:  # decode B1 keeps the one-row SBUF form
+        assert all(op.src_mem == "sbuf" for _, op, _ in res if op.kind == "all_reduce")
+
+
+def test_prefill_index_score_reduce_is_one_hbm_op():
+    ops = [op for _, op, _ in check(program_ccops("prefill", "1024")) if op.name == "l20.i_ar"]
+    assert [(o.src_mem, o.dst_mem, o.rows, o.cols, o.dtype) for o in ops] == [("hbm", "hbm", 1024, 8192, "fp32")]

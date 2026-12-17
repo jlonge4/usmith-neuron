@@ -24,7 +24,7 @@ def _run(k, xs):
     return nki.multi_rank_simulate(k, world_size=TP, per_rank_inputs=[((x,), {"world": TP}) for x in xs])
 
 
-@pytest.mark.parametrize("n", [1, 8, 32])
+@pytest.mark.parametrize("n", [1, 8, 32, 256])  # 1: SBUF; > 1: one HBM all-reduce (256: rows past one tile)
 @pytest.mark.parametrize("F,dt", [(5120, np.float32), (6144, BF), (24, np.float32), (4096, np.float32)])
 def test_all_reduce(n, F, dt):
     xs = _xs(np.random.default_rng(n), (n, F), dt)

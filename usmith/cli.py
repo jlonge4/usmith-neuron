@@ -16,6 +16,7 @@
   usmith orient   [CAMPAIGN]                     compact boot/post-compaction briefing (status + all tactics)
   usmith refs     status|mark CAMPAIGN ...       project-init reference-library inspection gate
   usmith lint     PATHS...                       static HBM-pair, DMA-count/row-size and device-only ISA kernel lints
+  usmith cclint   --ops MOD:FN --phase P --bucket B   list every collective (src/dst memory, dtype), flag unpostable forms
   usmith hook     session-start|pre-edit|...     Claude Code mechanical hook entrypoint
   usmith law      ...                            Level-3 closed-form serving law (dense & MoE)
   usmith sweep    ...                            CPU discrete-event scheduler sweep
@@ -174,6 +175,7 @@ DISPATCH_COMMANDS = {
     "orient": "usmith.loop.orient",
     "refs": "usmith.loop.refs",
     "lint": "usmith.graph.dma_lint",
+    "cclint": "usmith.graph.cc_lint",
     "hook": "usmith.loop.hooks",
     "law": "usmith.serving_law",
     "sweep": "usmith.sched_sim",
