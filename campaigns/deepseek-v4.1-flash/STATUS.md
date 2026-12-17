@@ -53,7 +53,7 @@ and the bc2b1d5 profile gaps: CHANGELOG (2026-12-16 night).
 | decode:32 | 173.7 ms | 112.2 ms | 117.7 ms | 9.98 ms |
 
 - Gates at d1c6730: decode_1_L0 256 steps rel L2 0.0079, 242/256; decode_8_L0 1624 row-steps 0.0081, 1551/1624.
-- d1c6730 B8 / B32 gap: 85 extra split all-reduces (16 KB cap). Variant (one-row tiles whole, <= 32 rows at 32 KB) next.
+- d1c6730 B8 / B32 gap: 85 extra split all-reduces (16 KB cap). ac0169b T043/T044 gate-pass (B1 242/256, B8 1957/2048); quiet retime pending.
 - HBM collectives inside a step NEFF are wrong on device (HBM all_gather: all-zero logits on rank 0).
   Every all_gather and all_reduce is SBUF by default (d1c6730); `usmith cclint --flag-hbm` checks it.
 - Served (bench/, prefill via decode:1): c1 TTFT 25.5 s, interactivity p50 41.3 tok/s (an upper bound:

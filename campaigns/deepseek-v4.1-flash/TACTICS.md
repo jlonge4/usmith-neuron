@@ -311,3 +311,15 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - gate: `campaigns/deepseek-v4.1-flash/gates/2026-12-17T032923+0000.json`
 - lesson: Before: 1641 ms for 32 tokens (51.3 ms per token, 37 steps) at ac838bb + USMITH_AG=sb. After (d1c6730 NEFFs, server at 3e46a31): 1474 ms for 52 tokens (28.3 ms per token, prompt steps included) and 837 ms for 28 after the first request; the first request after load still costs about 1 s once (1997 ms). Step trace: 3 of 5 inputs written on 64 ranks in 134-152 us, execute about 25.3 ms, read 13-16 us; /stats decode host p50 8 us (fraction 0.0003). Most of the old gap was first-request cost, not per-step host time: the 1024-token TTFT was already 24.9 ms per step before the fix, so the per-step saving is small and not isolated. Coherence unchanged (Paris / fibonacci / 42); c1 TTFT 26.26 s, interactivity 39.35 tok/s.
 - evidence: `campaigns/deepseek-v4.1-flash/bench/tp64_lnc2_pvd_d1h_isl1024_osl128.jsonl`, `campaigns/deepseek-v4.1-flash/bench/README.md`, `rust/usmith-serve/src/executor/nrt.rs`
+
+## T043 [between] T043 decode all-reduce tiles: one-row all-reduces kept whole up to 32 KB per partition (default at ac0169b), so decode:1 issues 103 collectives instead of 188 -- **inconclusive**
+- when: 2026-12-17T04:39:39+00:00, commit `ac0169b`
+- decode_1_Lall pool-mode median per step (nrt_time_tp, ms): 25.3 -> None
+- predicted: 25.0 ms vs floor 3.463 ms (7.22x the floor); basis: removes 85 chained split all-reduces of about 22 us each at B1
+- lesson: Accuracy passes: decode_1_L0 256-step rollout rel_l2 median 0.0079, max 0.0987, argmax 242/256, tok 242/256. Timing unsettled: measured under CPU load from rollout compares, median 30.0 ms min 24.46 ms vs d1c6730 median 30.0 min 25.76 in the same window; the quiet retime was not completed before the device host was stopped.
+
+## T044 [between] T044 multi-row all-reduce tiles up to 32 KB per partition for tiles of 32 rows or fewer (opt-in USMITH_AR_ROWS_BYTES=32768 at ac0169b), so decode:8 and decode:32 issue 103 collectives instead of 188 -- **inconclusive**
+- when: 2026-12-17T04:39:40+00:00, commit `ac0169b`
+- decode_8_Lall / decode_32_Lall pool-mode median per step (nrt_time_tp, ms): 48.8 -> None
+- predicted: 44.0 ms vs floor 4.95 ms (8.89x the floor); basis: removes 85 chained split all-reduces at B8 / B32, estimated 50-78 us each
+- lesson: Accuracy passes: decode_8_L0 rollout on the 8-row stage, 2048 row-steps, rel_l2 median 0.0080, max 0.1296, argmax 1957/2048 (95.6%), tok 1957. Timing under CPU load: B8 median 52.8 ms min 49.4 (d1c6730 quiet 48.8), B32 median 117.9 min 117.1 (d1c6730 quiet 117.7), so no gain seen at B32. Needs a quiet retime before it can become the default.

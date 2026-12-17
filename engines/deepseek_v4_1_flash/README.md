@@ -117,15 +117,20 @@ Checks:
 ## Known issues
 
 - No prefill NEFF is served. prefill:1024 failed to post an SBUF [128, 8192] fp32 all-reduce at 966ed07.
-  d1c6730 splits it into [128, 4096] tiles, but no prefill NEFF has been gated since. Prompts run token by
-  token, so TTFT is about 25 ms per prompt token.
+  The d1c6730 prefill_1024 (40 layers, 801 collectives) compiles but fails at its first execute in
+  usmith-serve: every rank logs `ENC:enc_barrier_internal [gid: N] generation ID overflow`, then
+  `dlr_build_and_load_cc_resources` fails and `nrt_execute` returns status 1 (status 2 on the first
+  request). Cause not yet found (see `methodology/hw/trn2.md`). Prompts run token by token, so TTFT is
+  about 25 ms per prompt token.
 - HBM-to-HBM collectives inside a step NEFF give wrong results on device: rank 0 reads all-zero logits
   through the HBM all_gather, while every layer-0 intermediate matches. d1c6730 makes the SBUF forms the
   default for every all_gather and all_reduce. `USMITH_AG=hbm` / `USMITH_AR=hbm` keep the HBM forms for
   probes only.
 - d1c6730 is 3 ms slower at B8 and 5.5 ms at B32 than ac838bb + `USMITH_AG=sb` (85 extra split
-  all-reduces under the 16 KB tile cap). A variant that keeps one-row tiles whole and lets tiles of up to 32
-  rows use 32 KB is next, after a B8 rollout gate.
+  all-reduces under the 16 KB tile cap). Branch `dsv41-ar-row1` (ac0169b) keeps one-row tiles whole
+  (default, T043) and lets tiles of up to 32 rows use 32 KB (`USMITH_AR_ROWS_BYTES=32768`, T044). Both pass
+  their rollout gates (B1 242/256; B8 1957/2048), but their timings were taken under CPU load and are not
+  settled; B32 showed no gain (117.9 vs 117.7 ms).
 - The first request after load takes about 1 s extra (one time).
 - Layer 0 has no indexer, so the L0 gates do not cover the indexer kernels (T018, T021); an L2 or L20
   rollout is pending.

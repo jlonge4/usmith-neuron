@@ -1,5 +1,15 @@
 # CHANGELOG: deepseek-v4.1-flash
 
+## 2026-12-16 (late)
+
+- ac0169b (branch `dsv41-ar-row1`): T043 one-row all-reduces whole (default) and T044 tiles of <= 32
+  rows at 32 KB (`USMITH_AR_ROWS_BYTES=32768`). Gates pass: decode_1_L0 256 steps rel_l2 median 0.0079,
+  argmax 242/256; decode_8_L0 2048 row-steps rel_l2 median 0.0080, argmax 1957/2048. Timings under CPU
+  load only (B1 median 30.0 / min 24.5 ms; B8 52.8 / 49.4; B32 117.9 / 117.1); quiet retime not done.
+- d1c6730 prefill_1024_Lall compiles but fails at first execute: `generation ID overflow` in the
+  collective LOAD barrier on every rank, then `dlr_build_and_load_cc_resources` fails. Device fact and
+  runtime notes in `methodology/hw/trn2.md` (a156e45). Device host stopped.
+
 ## 2026-12-16
 
 - First served run on device (usmith-serve, TP64 LNC2, tar 1 decode NEFFs, prefill via decode:1):
