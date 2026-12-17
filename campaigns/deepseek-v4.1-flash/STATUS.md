@@ -1,11 +1,11 @@
 # STATUS: deepseek-v4.1-flash
 
-Current state only (<= 100 lines). History: `CHANGELOG.md`; reasons: `TACTICS.md` (T001-T019).
+Current state only (<= 100 lines). History: `CHANGELOG.md`; reasons: `TACTICS.md`.
 
 ## Phase
 
-CPU onboarding (GOAL.md items 1-5) is done except the open points below. Device bring-up started
-2026-12-16 on a trn2.48xlarge (LNC2, 64 ranks = logical cores 0-63). Branch `deepseek-v4.1-flash`.
+CPU onboarding (GOAL.md items 1-5) is done. On device (trn2.48xlarge, LNC2, 64 ranks = logical cores 0-63)
+the 40-layer decode NEFFs pass the B1 rollout gate and serve coherent text. Branch `deepseek-v4.1-flash`.
 Golden: the model repo's `inference/model.py` at 314113f8 with CPU torch kernels (human-approved).
 
 ## GOAL items
@@ -25,9 +25,6 @@ B8 harness fixes for layers 2+3 / 14+15 are in 30e6eda (CHANGELOG). Rerun on the
 
 ## Open points
 
-- GOAL 3 runs the Rust engine through the pyref executor on the 4-layer models A and B.
-  - Setup: 5 requests on 3 state slots, two-chunk prefills, 6 mixed steps per run.
-  - Outputs equal each request alone, and garbage in the padded rows changes nothing.
 - Mixed programs keep the attention input weights replicated (a chunk-only shard is unpriced).
 
 ## Layout and formats
@@ -46,24 +43,23 @@ B8 harness fixes for layers 2+3 / 14+15 are in 30e6eda (CHANGELOG). Rerun on the
 
 ## Device (trn2.48xlarge LNC2, 64 ranks, pool-mode nrt_time_tp medians)
 
-- decode_1_Lall: 55.2 ms (T008) -> 43.07 (T012) -> 38.41 ms at bc2b1d5 (T013+T014). Floors B1 3.46, B32 9.98 ms.
-- One layer at d1 (us): L0 1512 (T015) -> 1210 (T016+T017); L2 2323 -> 1629, L20 2783 -> 1474 (T018). L20_24 2210.
-- T019 (2-program grid, split linear) L0: g1 1210.5 vs g2 1249.9 us: no gain; per-core profiles pending.
-- Launch 0.21 ms; first collective +0.44 ms, each further about 22 us (B1).
-- decode_1_L0 compare, 256 steps: rel L2 median 0.0079, max 0.099, argmax 240/256, no drift.
-- First served bench (bc2b1d5, `bench/`): coherent, c1 18.1 tok/s per user, prefill via decode:1.
+40-layer NEFFs at ac838bb with `USMITH_AG=sb` (SBUF all_gather; the default from d1c6730). Previous numbers
+and the bc2b1d5 profile gaps: CHANGELOG (2026-12-16 night).
 
-Gaps, 40-layer decode_1_Lall profile at bc2b1d5 (rank 0, pcore 0, span 37.25 ms; busy ms per engine:
-Vector 19.6, Tensor 12.2, Sync 5.5, Scalar 5.0, GpSimd 4.8). Both pcores run every op in full (1-program launch).
-1. indexer top-k: 7.25 ms Vector (64 one-lane max8 + match_replace8 rounds, 8 layers). T018: about 0.11 ms per call.
-2. dense linears: 6.1 ms Tensor (MATMUL 4.97, LDWEIGHTS 1.15) + 1.9 ms DMA (bf16 weights). T017; fp8dr (approved, gated).
-3. step-op copies: 4.2 ms Sync (2.6 semaphore waits, 1.5 DMA) + 0.9 Vector cast/memset. T016.
-4. hc_mix: 3.55 Vector + 1.95 Tensor (Sinkhorn one-lane ops ~2.1 ms; blocked matmuls ~1.7 ms).
-5. fp8 / fp4 qdq: 3.1 ms Vector (one-lane [1, 32] blocks). T015.
-6. experts 2.2 ms Tensor; norm_router 1.5 Vector (rmsnorm one-lane) + 0.8 Tensor (router).
-7. sparse_attn 0.6, hc_apply 0.5, compressor 0.4, attn_rows 0.3, engram 0.2, collectives 0.1 ms.
-After T015-T018 Vector drops to about 9 ms and Tensor (about 11 ms) binds: next are fp8dr (halves the
-linear passes and bytes), the LNC2 core split (if T019 shows why g2 gave nothing), hc_mix Sinkhorn op count.
+| program | first bench (a759614) | now | floor_ideal (T008) |
+|---|---|---|---|
+| decode:1 | 55.2 ms | 25.0 ms | 3.463 ms |
+| decode:8 | 85.7 ms | 46.9 ms | 4.95 ms |
+| decode:32 | 173.7 ms | 111.0 ms | 9.98 ms |
+
+- Gate: decode_1_L0, 256 steps, rel L2 median 0.0079, max 0.0987, argmax and next_tokens 242/256.
+- HBM collectives inside a step NEFF are wrong on device (HBM all_gather: all-zero logits on rank 0).
+  Every all_gather and all_reduce is SBUF by default (d1c6730); `usmith cclint --flag-hbm` checks it.
+- Served (bench/, prefill via decode:1): c1 TTFT 25.5 s, interactivity p50 41.3 tok/s (an upper bound:
+  SSE chunks); c8 is bound by the prefill queue. Coherent (Paris / fibonacci / 42).
+- Host: a 32-token completion of a 5-token prompt took 1641 ms (37 steps x 25.0 ms device = 925 ms). The
+  1024-token TTFT is 24.9 ms per step, so most of the gap is per request (2.0 GB state reset on admission).
+  3e46a31 runs the reset and the step input writes per rank in parallel; not measured yet.
 
 ## Serving path (Rust, usmith-serve over libnrt)
 
@@ -72,29 +68,33 @@ linear passes and bytes), the LNC2 core split (if T019 shows why g2 gave nothing
   has `slot_rows`.
 - `engram.rs` is the n-gram hasher. Its tables come from `engram_tables.py`, and it matches the golden
   on the real tokenizer tables.
-- `serve_manifest.py` turns the export plus the NEFFs into `serve_manifest.json`.
-- Start: `usmith-serve --executor nrt --manifest EXP/serve_manifest.json` (127.0.0.1).
+- `serve_manifest.py` writes `serve_manifest.json`; start: `usmith-serve --executor nrt --manifest EXP/serve_manifest.json` (127.0.0.1).
 - Gaps: no DeepSeek chat template (bench uses raw prompts); the engine runs one mixed program (mixed:32).
 
-## Next
+## Next (STOP RULE fired)
 
-1. decode_1/8/32_Lall at 88db6cf (T015-T018) timed and served; record T015-T018 outcomes with gates.
-2. T019: per-core instruction counts of g1 / g2 L0 profiles decide the core split; else fp8dr (G0 on CPU first).
+T012-T025 were 14 non-kept directions in a row with no device gate: the LOOP.md stop rule was ignored.
+They are now classified (T027-T041) against the B1 rollout gate. No new kernel directions until:
+1. A 40-layer profile of the current decode:1 build (25.0 ms) and a re-ranked gap list in this file.
+2. d1c6730 gated (decode_1_L0, decode_8_L0, L2 / L20 for the indexer) and 3e46a31 measured.
+3. From now on every kernel change gets a one-layer device rollout gate before the next one is stacked.
 
 ## Questions for the human
 
-- None open.
+- Add a device rollout gate to `campaign.yaml` (`device_check compare` pass rule) so receipts cover it.
 
 ## Device handoff checklist
 
 - [x] Export on the device host: `python -m engines.deepseek_v4_1_flash.export --ckpt CKPT --out EXP --workers 16`.
 - [x] NEFF tar 1 relayed and sha256-checked (decode, prefill_1024_L0, mixed_8x1024_L0).
 - [ ] NEFF tar 2: prefill 1024/2048 and mixed 8x1024/32x1024, 40 layers (from `build/dev/`).
+- [x] decode_1_L0 rollout gate (ac838bb, `USMITH_AG=sb`).
 - [ ] Rollouts: `device_check stage` (`--engram-tables` for layer 1), `nrt_rollout_tp` with
       `NEURON_RT_VISIBLE_CORES=0-63 NEURON_LOGICAL_NC_CONFIG=2`, `device_check compare`, for
       L0, L0_1, L2_3, L20_24. Accept: argmax agreement and logits rel L2 at the step-sim level.
-- [ ] `nrt_time_tp` medians: L0, L0_1, Lall at B1; Lall at B8 and B32 (`device_check time`).
+- [x] `nrt_time_tp` medians: Lall at B1, B8 and B32 (pool mode).
 - [ ] Measure HBM and TE roofs and 64-rank collectives inside a step NEFF; replace the spec roofs.
 - [ ] Profile decode_1_L0_1 (done, `profile/`) and the 40-layer B1 NEFF; attribute against entitle.
-- [ ] `serve_manifest.py`, then `usmith-serve --executor nrt`, then `usmith bench` against vllm/sglang baselines.
+- [x] `serve_manifest.py`, `usmith-serve --executor nrt`, `usmith bench` (prefill via decode).
+- [ ] Bench against vllm / sglang baselines.
 - [ ] fp8 dense linears (block dequant in kernel); prefill fp32 wire only if the prefill logit gate fails.

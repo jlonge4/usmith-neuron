@@ -1,0 +1,29 @@
+{
+ "date": "2026-12-16",
+ "server": "usmith-serve --executor nrt, 127.0.0.1",
+ "code": "ac838bb, NEFFs built with USMITH_AG=sb (SBUF all_gather; the default from d1c6730); serve_manifest --prefill-via-decode",
+ "neffs": "decode_1/8/32_Lall (ac838bb, T008 opts, ar_wire=fp32, USMITH_AG=sb)",
+ "layout": "trn2.48xlarge LNC2 TP64",
+ "temperature": 0,
+ "load": "resident tensors on 64 ranks in 80.9 s (1214.9 GB)",
+ "completions": [
+  {
+   "prompt": "The capital of France is",
+   "max_tokens": 32,
+   "text": " Paris.\nThe capital of France is Paris.\nThe capital of France is Paris.\nThe capital of France is Paris.\nThe capital of France is Paris.\nThe capital",
+   "wall_ms": 1641
+  },
+  {
+   "prompt": "def fibonacci(n):",
+   "max_tokens": 48,
+   "text": " if n <= 0: return 0 elif n == 1: return 1 else: return fibonacci(n-1) + fibonacci(n-2) 2\n\n2\n2\n2\n2\n2\n",
+   "wall_ms": 1441
+  },
+  {
+   "prompt": "Q: What is 17 + 25?\nA:",
+   "max_tokens": 16,
+   "text": " 42# 17 + 25 = 42## Examples",
+   "wall_ms": 847
+  }
+ ]
+}

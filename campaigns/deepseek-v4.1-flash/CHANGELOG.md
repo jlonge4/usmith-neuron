@@ -75,3 +75,40 @@ Gaps, decode_1_L0_1 profile (`profile/`, `profile_map.py`): device 2.93 ms vs 23
 3. Argmax over the gathered 129280 logits on one lane: 307 us per step (T013: sharded, about 35 us).
 4. Attention linears: about 255 us busy per layer against a 45 us region floor; fp8 quant 135 us.
 5. Collectives about 0.3 ms per 2 layers; experts 0.2 ms.
+
+## 2026-12-16 night: rollout failure bisected, SBUF collectives, served build, host overhead
+
+### Device (previous STATUS text)
+
+- decode_1_Lall: 55.2 ms (T008) -> 43.07 (T012) -> 38.41 ms at bc2b1d5 (T013+T014). Floors B1 3.46, B32 9.98 ms.
+- One layer at d1 (us): L0 1512 (T015) -> 1210 (T016+T017); L2 2323 -> 1629, L20 2783 -> 1474 (T018). L20_24 2210.
+- T019 (2-program grid, split linear) L0: g1 1210.5 vs g2 1249.9 us: no gain.
+- Gaps from the bc2b1d5 40-layer profile (rank 0, span 37.25 ms): indexer top-k 7.25 ms Vector (T018),
+  dense linears 6.1 ms Tensor + 1.9 ms DMA (T017, fp8dr), step-op copies 4.2 ms Sync (T016, T023),
+  hc_mix 5.5 ms (T014, T022), fp8 / fp4 qdq 3.1 ms Vector (T015).
+
+### What happened
+
+- Every decode rollout after a759614 failed (rel L2 1.0). Bisect on decode_1_L0: a759614 good; cb7d7f2,
+  6782faa, e600c8c, 441a8cf, ac838bb bad. The commits in between that change the program: 2b334c4 (HBM
+  logits all_gather), 6624203 (private-HBM gather source and destination), bf5609e (experts h-major).
+- T019's core split was live in every LNC2 build: the device tracer's `nl.num_programs(0)` returns 2 even
+  without a grid. 35cba9a gates it on `USMITH_CORE_SPLIT=1`. Not the rollout cause (441a8cf also failed).
+- ac838bb: explicit `accumulate=False` on matmuls into PSUM slices (experts h-major down projection, and
+  three more); `usmith lint` rule mm-implicit-accumulate. Not the rollout cause either.
+- `USMITH_EXPOSE=all` (215d37a) at step 63: every layer-0 intermediate matched (experts rel L2 0.039), but
+  rank 0's logits were all zero and its token 0. A/B at ac838bb: `USMITH_AG=sb` passes (64 steps, rel L2
+  0.0088, argmax 59/64), `USMITH_EXPERTS=v1` alone fails. Cause: the HBM all_gather inside a step NEFF.
+- 788a083: prefill op 362 (l20.i_ar, SBUF [128, 8192] fp32 all-reduce) failed to post; `usmith cclint`
+  lists every collective of a program and flags forms that do not post.
+- d1c6730: SBUF forms by default for every all_gather and all_reduce (all-reduce tiles <= 128 rows and
+  <= 16 KB per partition: l20.i_ar becomes 16 x [128, 4096]); cclint `--sb-max-bytes`, `--flag-hbm`.
+- Gate at ac838bb + `USMITH_AG=sb`: decode_1_L0, 256 steps, rel L2 median 0.0079, max 0.0987, argmax and
+  next_tokens 242/256.
+- 40-layer pool medians at ac838bb + `USMITH_AG=sb`: decode:1 25.0 ms, decode:8 46.9 ms, decode:32 111.0 ms.
+- Served (prefill via decode:1): c1 TTFT 25.5 s, interactivity p50 41.3 tok/s; c8 TTFT p50 117 s (prefill
+  queue). Coherent: Paris / fibonacci / 42 (`bench/`).
+- 3e46a31: usmith-serve writes step inputs and zeroes the admitted slot's state (54 tensors, 31.5 MB per
+  rank, 2.0 GB over 64 ranks) per rank in parallel on the rank pool, and skips unchanged inputs
+  (`USMITH_INPUT_CACHE=0` writes all); `USMITH_STEP_TRACE=1` prints the per-step split. Not measured yet.
+- B8 floor computed: decode:8 floor_ideal 4.95 ms (`entitle/trn2-lnc2_tp64_tp_dev_t008_decode8.txt`).

@@ -14,8 +14,9 @@ and uses the [Neuron agentic development skills](https://github.com/aws-neuron/n
 
 Engines so far: **Qwen/Qwen3-8B** (dense), **Qwen/Qwen3.6-35B-A3B** (MoE + Gated DeltaNet) and
 **Qwen4-35B-A3B** (Qwen3.6 plus hyper-connections, per-layer n-gram embeddings and vision), bf16, on
-one trn2.3xlarge, each measured against upstream vllm-neuron on the same box (goals: each campaign's
-`GOAL.md`).
+one trn2.3xlarge, each measured against upstream vllm-neuron on the same box; and
+**deepseek-ai/DeepSeek-V4.1-Flash** (384-expert MoE, compressed sparse attention, hyper-connections,
+engram) on a trn2.48xlarge at TP64 (goals: each campaign's `GOAL.md`).
 
 ## Models
 
@@ -26,6 +27,7 @@ Each engine keeps its own results, raw bench links and known issues in its READM
 | Qwen/Qwen3-8B | trn2.3xlarge, TP8, LNC1, bf16 | [`engines/qwen3_8b/README.md`](engines/qwen3_8b/README.md) |
 | Qwen/Qwen3.6-35B-A3B (MoE + Gated DeltaNet) | trn2.3xlarge, TP8, LNC1, bf16 | [`engines/qwen3_6_35b_a3b/README.md`](engines/qwen3_6_35b_a3b/README.md) |
 | Qwen4-35B-A3B (MoE + Gated DeltaNet, hyper-connections, n-gram embeddings, vision) | trn2.3xlarge, TP8, LNC1, bf16 | [`engines/qwen4_35b_a3b/README.md`](engines/qwen4_35b_a3b/README.md) |
+| deepseek-ai/DeepSeek-V4.1-Flash (MoE, compressed sparse attention, hyper-connections, engram) | trn2.48xlarge, TP64, LNC2, bf16 linears + e4m3 experts | [`engines/deepseek_v4_1_flash/README.md`](engines/deepseek_v4_1_flash/README.md) |
 
 ## How the agents work
 
@@ -63,6 +65,7 @@ trn2.3xlarge.
 | Qwen3-8B | none (started on device) | ~13.7 h | 2026-12-09 to 2026-12-12 |
 | Qwen3.6-35B-A3B | ~5.4 h | ~6.8 h | 2026-12-12 to 2026-12-14 |
 | Qwen4-35B-A3B | ~1.4 h | ~3.0 h | 2026-12-14 to 2026-12-15 |
+| DeepSeek-V4.1-Flash | ~5.1 h | ~6.5 h (trn2.48xlarge) | 2026-12-16 |
 
 ## The harness improves with each model
 
@@ -185,7 +188,9 @@ engines/             one engine per model (agents own them); each has a README w
   qwen3_8b/          Qwen3-8B: device.py builds and exports the device step
   qwen3_6_35b_a3b/   Qwen3.6-35B-A3B: NKI kernels, simulator tests, export and build
   qwen4_35b_a3b/     Qwen4-35B-A3B: text and vision kernels, logits gate, export and build
-campaigns/           qwen3-8b-latency, qwen3.6-35b-a3b, qwen3-8b-frontier, qwen4-35b-a3b, qwen4-35b-a3b-vision
+  deepseek_v4_1_flash/  DeepSeek-V4.1-Flash: TP64 NKI kernels, step build, export, device rollout check
+campaigns/           qwen3-8b-latency, qwen3.6-35b-a3b, qwen3-8b-frontier, qwen4-35b-a3b, qwen4-35b-a3b-vision,
+                     deepseek-v4.1-flash
 methodology/         LOOP, BRIEF, DEVICE, ENTITLEMENT, KERNELS, RUNTIME, SKILLS, HARNESS; hw/<chip>.md
 scripts/             logit and GSM8K gates, baseline launchers, device probes (scripts/probe)
 ```
