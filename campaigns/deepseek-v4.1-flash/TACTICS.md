@@ -155,3 +155,10 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - predicted: 45.1 ms vs floor 9.98 ms (4.52x the floor); basis: B8 / B32 still ran 64 rounds of max8 + match_replace8 over [n, Lc] (about 1.1 ms per Lc-8192 layer, 0.55 ms per Lc-4096 layer, rows in parallel on lanes). New, n = 8: bisection 36 x 13 ops on [128, 8 x J] and [128, 8] (about 75 us), ranks and one-hot (J chunks of 3 ops + J x 2 matmuls, about 60 us): about 0.15 ms per call; n = 32: about 0.39 ms (Lc 8192) / 0.25 ms (Lc 4096). decode_8_Lall -6.1 ms (51.18 to 45.1); decode_32_Lall about -4.4 ms. Floor is the B32 floor (9.98 ms; B8 floor not tabled).
 - lesson: Exact set, boundary ties in index order. Simulate: 42 stress cases (n 4 / 8 / 32; Lc 4096 / 8192; random, ties, all equal, negative, few valid, none valid, candidate mask) plus the existing indexer tests: 60 passed. Device unknowns: 4-D access patterns in tensor_tensor, tensor_tensor_scan. n <= 4 keeps T018's per-row path (device-proven).
 - evidence: `engines/deepseek_v4_1_flash/kernels/indexer.py`, `engines/deepseek_v4_1_flash/tests/test_nki_indexer.py`
+
+## T022 [kernel] T022 hc_mix one/zero matmul hints: the fp32 selector matmul (stationary sel is 0 / 1) with is_stationary_onezero, the row-statistic ones matmul with is_moving_onezero (exact; the hint lets fp32 run at 2x) -- **inconclusive**
+- when: 2026-12-17T00:19:34+00:00
+- decode_1_Lall pool-mode median per step (nrt_time_tp, ms): 23.52 -> None
+- predicted: 22.9 ms vs floor 3.463 ms (6.61x the floor); basis: 40-layer profile (bc2b1d5): hc_mix.py:85 selector MATMUL 1440 x 0.90 us = 1.29 ms Tensor (fp32 moving pm, fp32 stationary sel); the nc_matmul doc: setting the one/zero hint on an fp32 0/1 operand could give 2x. About -0.65 ms on 23.52 (88db6cf).
+- lesson: Exact (sel and ones are 0 / 1). Simulate: hc_mix + step_ops 35 passed. Gain depends on the compiler honoring the hint.
+- evidence: `engines/deepseek_v4_1_flash/kernels/hc_mix.py`

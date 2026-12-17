@@ -83,7 +83,7 @@ def _mix_blocks(xT, fwt, tt, T, MIX, g):
                                pr.ap(pattern=[[W * MIX, K], [MIX, w], [1, MIX]], offset=0),
                                mk.ap(pattern=[[W, K], [1, w], [0, MIX]], offset=0), nl.multiply)
             nisa.nc_matmul(dst=acc[0:tt, 0:w * MIX], stationary=sel[0:K, 0:tt], moving=pm[0:K, 0:w * MIX],
-                           accumulate=not first)
+                           accumulate=not first, is_stationary_onezero=True)  # sel is 0 / 1: fp32 at 2x
             first = False
     mx = nl.ndarray((tt, MIX), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_mx"))
     nisa.tensor_reduce(dst=mx, op=nl.add, data=acc.ap(pattern=[[W * MIX, tt], [1, MIX], [MIX, W]], offset=0), axis=2)
@@ -135,7 +135,7 @@ def ds_hc_mix(x, fnT, scale, base, iters: int = 20, hc_eps: float = 1e-6, norm_e
             ones = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_one"))
             nisa.memset(ones, 1.0)
             pss = nl.ndarray((tt, 1), dtype=nl.float32, buffer=nl.psum, name=nm(f"{g}_pss"))
-            nisa.nc_matmul(dst=pss, stationary=part, moving=ones)
+            nisa.nc_matmul(dst=pss, stationary=part, moving=ones, is_moving_onezero=True)
             nisa.activation(rs, op=nl.rsqrt, data=pss, scale=1.0 / KD, bias=norm_eps)
         else:  # rows on partitions
             xr = nl.ndarray((tt, KD), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_xr"))
