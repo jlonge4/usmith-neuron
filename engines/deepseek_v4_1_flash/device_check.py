@@ -44,6 +44,11 @@ def _progs(layers, opts, tp, phase="decode", bucket=1):
     return [build_program(phase, bucket, layers, opts, rank=r) for r in range(tp)]
 
 
+def _ident(name):
+    from usmith.graph.lower_nki import ident
+    return ident(name)
+
+
 def _np_dtype(dt):
     from engines.deepseek_v4_1_flash.step_sim import _np_dtype as f
     return f(dt)
@@ -189,6 +194,18 @@ def compare(a):
             row["tok_ref"] = int(np.asarray(envs[0]["next_tokens"]).reshape(-1)[0])
         if tp.exists():
             row["tok_dev"] = int(np.fromfile(tp, np.int32).reshape(-1)[0])
+        for name, t in progs[0].tensors.items():  # USMITH_EXPOSE debug outputs (build_step.expose)
+            if t.kind != "output" or name in ("logits", "next_tokens"):
+                continue
+            fp = Path(a.device_out) / f"step{k}" / f"{name.replace('.', '_')}.bin"
+            fp = fp if fp.exists() else Path(a.device_out) / f"step{k}" / f"{_ident(name)}.bin"
+            if not fp.exists():
+                continue
+            d = np.fromfile(fp, _np_dtype(t.dtype)).astype(F32).reshape(-1)
+            e = np.asarray(envs[0][name], F32).reshape(-1)
+            row.setdefault("exposed", {})[name] = {
+                "rel_l2": float(np.linalg.norm(d - e) / max(np.linalg.norm(e), 1e-30)),
+                "dev_nonzero": int(np.count_nonzero(d)), "dev_l2": float(np.linalg.norm(d))}
         rows.append(row)
         print(json.dumps(rows[-1]), flush=True)
     agree = np.mean([r["argmax_ref"] == r["argmax_dev"] for r in rows])
@@ -196,6 +213,17 @@ def compare(a):
             "rel_l2_max": float(max(r["rel_l2"] for r in rows)), "argmax_agree": float(agree),
             "flip_gap_max": max([r["gap"] for r in rows if r["argmax_ref"] != r["argmax_dev"]], default=0.0),
             "dev_logits_zero_steps": int(sum(r["dev_logits_nonzero"] == 0 for r in rows))}
+    ex = {}
+    for r in rows:  # per exposed tensor: first step and count of steps with rel_l2 > 0.05
+        for n, v in r.get("exposed", {}).items():
+            q = ex.setdefault(n, {"bad_steps": 0, "first_bad": None, "zero_steps": 0})
+            if v["rel_l2"] > 0.05:
+                q["bad_steps"] += 1
+                q["first_bad"] = r["step"] if q["first_bad"] is None else q["first_bad"]
+            q["zero_steps"] += v["dev_nonzero"] == 0
+    if ex:
+        summ["exposed"] = ex
+        print(json.dumps({"exposed_in_program_order": list(ex)}))
     tok = [r for r in rows if "tok_dev" in r and "tok_ref" in r]
     if tok:
         summ["next_tokens_agree"] = float(np.mean([r["tok_dev"] == r["tok_ref"] for r in tok]))

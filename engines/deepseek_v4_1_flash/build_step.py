@@ -43,11 +43,33 @@ def build_program(phase: str, bucket, layers, opts: str, rank: int = 0):
     o = opts_from(opts)
     slots = state_slots(c.layout, c.decode_buckets())
     if phase == "decode":
-        return build_decode(cfg, c.layout, int(bucket), rank, slots, o)
-    if phase == "prefill":
-        return build_prefill(cfg, c.layout, int(bucket), rank, slots, o)
-    b, ch = (int(x) for x in str(bucket).split("x"))
-    return build_mixed(cfg, c.layout, b, ch, rank, slots, o)
+        p = build_decode(cfg, c.layout, int(bucket), rank, slots, o)
+    elif phase == "prefill":
+        p = build_prefill(cfg, c.layout, int(bucket), rank, slots, o)
+    else:
+        b, ch = (int(x) for x in str(bucket).split("x"))
+        p = build_mixed(cfg, c.layout, b, ch, rank, slots, o)
+    return expose(p, os.environ.get("USMITH_EXPOSE", ""))
+
+
+def expose(p, spec: str):
+    """Debug builds: make intermediate tensors program outputs, so a device rollout dumps them and
+    ``device_check compare`` checks each against the lockstep reference per step. ``spec``: "all" (every node
+    output that is not a state or already an output) or a comma list of program tensor names. Set the same
+    USMITH_EXPOSE for build_step, device_check stage and compare (it decides the outputs and their order).
+    Names may be program names or their NEFF identifiers (as in step.py, e.g. final_norm_0)."""
+    if not spec:
+        return p
+    from engines.deepseek_v4_1_flash.step_sim import intermediates
+    from usmith.graph.lower_nki import ident
+    by_ident = {ident(n): n for n in p.tensors}
+    names = intermediates(p) if spec == "all" else [by_ident.get(x, x) for x in spec.split(",") if x]
+    for n in names:
+        if n not in p.tensors:
+            raise KeyError(f"USMITH_EXPOSE: no tensor {n!r} in {p.name}")
+        if p.tensors[n].kind not in ("output", "state"):
+            p.tensors[n].kind = "output"
+    return p
 
 
 def _array(t):
@@ -101,7 +123,7 @@ def main(argv=None):
     (out / "step.py").write_text(lower(p, NKI_KERNELS, func_name=fn))
     rec = {"phase": a.phase, "bucket": a.bucket, "layers": a.layers, "opts": a.opts, "rank": a.rank, "grid": a.grid,
            "nodes": len(p.nodes), "lower_s": round(time.time() - t0, 2),
-           "head_ag": os.environ.get("USMITH_HEAD_AG", "hbm"), **seg}
+           "head_ag": os.environ.get("USMITH_HEAD_AG", "hbm"), "expose": os.environ.get("USMITH_EXPOSE", ""), **seg}
     if not a.no_compile:
         os.environ.setdefault("NEURON_LOGICAL_NC_CONFIG", "2")
         os.environ["USMITH_CORE_SPLIT"] = "1" if a.grid > 1 else "0"  # T019 split only in a --grid 2 build
