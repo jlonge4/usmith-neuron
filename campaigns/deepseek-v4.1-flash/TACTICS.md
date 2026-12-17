@@ -303,3 +303,11 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - decode_1_Lall pool-mode median per step (nrt_time_tp, ms): 25.0 -> None
 - lesson: Not in the gated build (opt-in lin_dtype=fp8dr). The device compile failed with NCC_INLA001 before 35cba9a; not compiled or gated since.
 - evidence: `campaigns/deepseek-v4.1-flash/bench/README.md`, `campaigns/deepseek-v4.1-flash/bench/coherence_tp64_pvd_sb.json`, `campaigns/deepseek-v4.1-flash/CHANGELOG.md`
+
+## T042 [serving] T042 usmith-serve nrt host path: step input writes and the admission state reset (2.0 GB of zeros over 64 ranks) run per rank on the rank pool, unchanged inputs are skipped (staged::InputCache), USMITH_STEP_TRACE=1 per-step split -- **kept**
+- when: 2026-12-17T03:50:03+00:00, commit `3e46a31`
+- served wall per generated token, short prompt, after the first request (ms): 51.3 -> 28.3 (-44.8%)
+- predicted: 25.75 ms vs floor 3.463 ms (7.44x the floor); basis: 320 serial nrt_tensor_write per step become 3-5 per rank thread in parallel; the 2 GB reset runs on 64 threads
+- gate: `campaigns/deepseek-v4.1-flash/gates/2026-12-17T032923+0000.json`
+- lesson: Before: 1641 ms for 32 tokens (51.3 ms per token, 37 steps) at ac838bb + USMITH_AG=sb. After (d1c6730 NEFFs, server at 3e46a31): 1474 ms for 52 tokens (28.3 ms per token, prompt steps included) and 837 ms for 28 after the first request; the first request after load still costs about 1 s once (1997 ms). Step trace: 3 of 5 inputs written on 64 ranks in 134-152 us, execute about 25.3 ms, read 13-16 us; /stats decode host p50 8 us (fraction 0.0003). Most of the old gap was first-request cost, not per-step host time: the 1024-token TTFT was already 24.9 ms per step before the fix, so the per-step saving is small and not isolated. Coherence unchanged (Paris / fibonacci / 42); c1 TTFT 26.26 s, interactivity 39.35 tok/s.
+- evidence: `campaigns/deepseek-v4.1-flash/bench/tp64_lnc2_pvd_d1h_isl1024_osl128.jsonl`, `campaigns/deepseek-v4.1-flash/bench/README.md`, `rust/usmith-serve/src/executor/nrt.rs`

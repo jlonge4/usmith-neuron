@@ -43,23 +43,22 @@ B8 harness fixes for layers 2+3 / 14+15 are in 30e6eda (CHANGELOG). Rerun on the
 
 ## Device (trn2.48xlarge LNC2, 64 ranks, pool-mode nrt_time_tp medians)
 
-40-layer NEFFs at ac838bb with `USMITH_AG=sb` (SBUF all_gather; the default from d1c6730). Previous numbers
+40-layer NEFFs, nrt_time_tp pool medians on a quiet host (decode:1 from the serve step trace). Previous numbers
 and the bc2b1d5 profile gaps: CHANGELOG (2026-12-16 night).
 
-| program | first bench (a759614) | now | floor_ideal (T008) |
-|---|---|---|---|
-| decode:1 | 55.2 ms | 25.0 ms | 3.463 ms |
-| decode:8 | 85.7 ms | 46.9 ms | 4.95 ms |
-| decode:32 | 173.7 ms | 111.0 ms | 9.98 ms |
+| program | first bench (a759614) | ac838bb + AG=sb | d1c6730 (merged) | floor_ideal (T008) |
+|---|---|---|---|---|
+| decode:1 | 55.2 ms | 25.0 ms | 25.3 ms (serve trace) | 3.463 ms |
+| decode:8 | 85.7 ms | 45.9 ms | 48.8 ms | 4.95 ms |
+| decode:32 | 173.7 ms | 112.2 ms | 117.7 ms | 9.98 ms |
 
-- Gate: decode_1_L0, 256 steps, rel L2 median 0.0079, max 0.0987, argmax and next_tokens 242/256.
+- Gates at d1c6730: decode_1_L0 256 steps rel L2 0.0079, 242/256; decode_8_L0 1624 row-steps 0.0081, 1551/1624.
+- d1c6730 B8 / B32 gap: 85 extra split all-reduces (16 KB cap). Variant (one-row tiles whole, <= 32 rows at 32 KB) next.
 - HBM collectives inside a step NEFF are wrong on device (HBM all_gather: all-zero logits on rank 0).
   Every all_gather and all_reduce is SBUF by default (d1c6730); `usmith cclint --flag-hbm` checks it.
 - Served (bench/, prefill via decode:1): c1 TTFT 25.5 s, interactivity p50 41.3 tok/s (an upper bound:
   SSE chunks); c8 is bound by the prefill queue. Coherent (Paris / fibonacci / 42).
-- Host: a 32-token completion of a 5-token prompt took 1641 ms (37 steps x 25.0 ms device = 925 ms). The
-  1024-token TTFT is 24.9 ms per step, so most of the gap is per request (2.0 GB state reset on admission).
-  3e46a31 runs the reset and the step input writes per rank in parallel; not measured yet.
+- Host (3e46a31, T042): writes 134-152 us, read 13-16 us, /stats host p50 8 us per step; first request +1 s once.
 
 ## Serving path (Rust, usmith-serve over libnrt)
 
@@ -75,8 +74,8 @@ and the bc2b1d5 profile gaps: CHANGELOG (2026-12-16 night).
 
 T012-T025 were 14 non-kept directions in a row with no device gate: the LOOP.md stop rule was ignored.
 They are now classified (T027-T041) against the B1 rollout gate. No new kernel directions until:
-1. A 40-layer profile of the current decode:1 build (25.0 ms) and a re-ranked gap list in this file.
-2. d1c6730 gated (decode_1_L0, decode_8_L0, L2 / L20 for the indexer) and 3e46a31 measured.
+1. A 40-layer profile of the current decode:1 build (25.3 ms) and a re-ranked gap list in this file.
+2. L2 / L20 rollout gates for the indexer (T018, T021); B8 gate for the 32 KB all-reduce variant.
 3. From now on every kernel change gets a one-layer device rollout gate before the next one is stacked.
 
 ## Questions for the human

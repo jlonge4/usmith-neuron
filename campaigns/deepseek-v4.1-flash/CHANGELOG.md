@@ -112,3 +112,11 @@ Gaps, decode_1_L0_1 profile (`profile/`, `profile_map.py`): device 2.93 ms vs 23
   rank, 2.0 GB over 64 ranks) per rank in parallel on the rank pool, and skips unchanged inputs
   (`USMITH_INPUT_CACHE=0` writes all); `USMITH_STEP_TRACE=1` prints the per-step split. Not measured yet.
 - B8 floor computed: decode:8 floor_ideal 4.95 ms (`entitle/trn2-lnc2_tp64_tp_dev_t008_decode8.txt`).
+- Quiet retime (nrt_time_tp pool, 50 runs): d1c6730 B8 48.82 ms (min 48.47), B32 117.74 ms (min 116.82);
+  ac838bb + USMITH_AG=sb B8 45.86 ms, B32 112.22 ms. The d1c6730 B1 run under load (28.7 ms) is not valid;
+  served at 3e46a31 the decode:1 execute is 25.2-25.3 ms per step (/stats exec p50 25.5 ms). Cause of the B8 /
+  B32 gap: 85 extra split all-reduces under the 16 KB tile cap (188 vs 103 collectives per step).
+- d1c6730 gates: decode_1_L0 256 steps rel L2 0.0079, 242/256; decode_8_L0 1624 row-steps rel L2 0.0081, max
+  0.1296, 1551/1624 (the first rollout through the multi-row SBUF all-reduce tiles).
+- 3e46a31 measured (T042 kept): per step 3 of 5 inputs written in 134-152 us, read 13-16 us, /stats host p50
+  8 us. The first request after load costs about 1 s once; c1 TTFT 26.26 s, interactivity 39.35 tok/s.

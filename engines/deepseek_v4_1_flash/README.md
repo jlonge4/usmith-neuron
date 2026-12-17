@@ -31,22 +31,38 @@ served yet. Load: resident tensors on 64 ranks in 80.9 s (1214.9 GB). Raw:
 Previous run (a759614 NEFFs, `tp64_lnc2_pvd_tar1_isl1024_osl128.jsonl`): c1 18.1 tok/s per user,
 TTFT 56.7 s.
 
+d1c6730 NEFFs with the host fix 3e46a31 (`tp64_lnc2_pvd_d1h_isl1024_osl128.jsonl`): c1 TTFT p50 26.26 s,
+interactivity p50 39.35 tok/s. The step trace shows 3 of 5 inputs written on 64 ranks in 134-152 us,
+one execute call of about 25.3 ms, and a 13-16 us read. `/stats` decode host p50 is 8 us (host fraction
+0.0003). The first request after load costs about 1 s once (1997 ms for the first request); after that
+52 tokens take 1474 ms and 28 tokens 837 ms. Most of the earlier 1641 ms for 32 tokens was that first-request
+cost, not per-step host time.
+
 ## Step times vs floor
 
-`nrt_time_tp` pool mode (persistent rank threads, as the server), 40-layer NEFFs, TP64 LNC2, built at
-ac838bb with `USMITH_AG=sb` (the default from d1c6730). Floors: `usmith entitle` floor_ideal for the T008
-format (`campaigns/deepseek-v4.1-flash/entitle/trn2-lnc2_tp64_tp_dev_t008_decode{1,8,32}.txt`).
+40-layer NEFFs, TP64 LNC2, at d1c6730 (the merged defaults: every collective in SBUF). decode:8 / decode:32:
+`nrt_time_tp` pool mode (persistent rank threads, as the server), 50 runs on a quiet host. decode:1: the
+execute time per step in the server's step trace at 3e46a31 (`USMITH_STEP_TRACE=1`; `/stats` decode exec p50
+25.5 ms). Floors: `usmith entitle` floor_ideal for the T008 format
+(`campaigns/deepseek-v4.1-flash/entitle/trn2-lnc2_tp64_tp_dev_t008_decode{1,8,32}.txt`).
 
-| program | first bench (a759614) | now | floor | ratio |
-|---|---|---|---|---|
-| decode:1 | 55.2 ms | 25.0 ms | 3.463 ms | 7.2x |
-| decode:8 | 85.7 ms | 46.9 ms | 4.95 ms | 9.5x |
-| decode:32 | 173.7 ms | 111.0 ms | 9.98 ms | 11.1x |
+| program | first bench (a759614) | ac838bb + `USMITH_AG=sb` | d1c6730 (merged) | floor | ratio |
+|---|---|---|---|---|---|
+| decode:1 | 55.2 ms | 25.0 ms | 25.3 ms | 3.463 ms | 7.3x |
+| decode:8 | 85.7 ms | 45.9 ms | 48.8 ms | 4.95 ms | 9.9x |
+| decode:32 | 173.7 ms | 112.2 ms | 117.7 ms | 9.98 ms | 11.8x |
 
-The gains came from the decode kernels T012-T018 (hc pre / post D-major, sharded greedy sample, hc_mix in
-blocks, whole-tile fp8 / fp4 qdq, HBM-to-HBM step-op copies, the decode linear, indexer top-512 on 128
-partitions) and T021-T025. These are the ac838bb + `USMITH_AG=sb` NEFFs. The d1c6730 defaults are gated
-at B1 and B8 (below), but their timing is not settled yet (Known issues).
+d1c6730 is slower at B8 / B32 because its all-reduce tiles are capped at 16 KB per partition: with the fp32
+decode wire every [n, 5120] fp32 all-reduce splits in two and every [n, 8192] in two, so a step issues 85
+more collectives (188 instead of 103). ac838bb + `USMITH_AG=sb` used one HBM all-reduce per tensor at B8 /
+B32, a form no rollout has gated.
+
+The gains from the first bench come from the kept decode kernels: T011 (experts h-major down projection),
+T012 (hc pre / post D-major), T013 (sharded greedy sample), T014 (hc_mix in blocks), T015 (whole-tile fp8 /
+fp4 qdq), T016 (HBM-to-HBM step-op copies), T017 (the decode linear), T022 (hc_mix one/zero hints), T023
+(kernels write program tensors in place), T024 (rmsnorm D-major) and T025 (rope cos / sin once per step). The
+indexer kernels T018 and T021 are in the build, but no gate covers them (layer 0 has no indexer); they are
+pending an L2 / L20 rollout gate.
 
 ## Accuracy
 
@@ -107,13 +123,11 @@ Checks:
   through the HBM all_gather, while every layer-0 intermediate matches. d1c6730 makes the SBUF forms the
   default for every all_gather and all_reduce. `USMITH_AG=hbm` / `USMITH_AR=hbm` keep the HBM forms for
   probes only.
-- d1c6730 times slower than ac838bb + `USMITH_AG=sb` on a loaded host (B1 28.7, B8 59.8, B32 129.9 ms
-  medians); a retime is pending. With the fp32 decode wire, its 16 KB tiles split every [n, 5120] fp32
-  all-reduce in two, so a decode step issues 188 collectives instead of 103.
+- d1c6730 is 3 ms slower at B8 and 5.5 ms at B32 than ac838bb + `USMITH_AG=sb` (85 extra split
+  all-reduces under the 16 KB tile cap). A variant that keeps one-row tiles whole and lets tiles of up to 32
+  rows use 32 KB is next, after a B8 rollout gate.
+- The first request after load takes about 1 s extra (one time).
 - Layer 0 has no indexer, so the L0 gates do not cover the indexer kernels (T018, T021); an L2 or L20
   rollout is pending.
 - c8 is bound by the prefill queue (prompts through decode:1), not by batched decode.
-- The host-overhead fix in 3e46a31 is not measured yet. It makes the per-request state reset (2.0 GB of
-  zeros over 64 ranks) and the step input writes run per rank in parallel, and skips unchanged inputs. A
-  32-token completion of a 5-token prompt took 1641 ms before it, against 37 x 25.0 ms of device time.
 - No DeepSeek chat template; the bench uses raw prompts.

@@ -9,6 +9,7 @@ client, temperature 0.
 | `tp64_lnc2_pvd_tar1_isl1024_osl128.jsonl` | c1 and c8, 1024 in / 128 out |
 | `coherence_tp64_pvd_sb.json` | three greedy completions, ac838bb NEFFs with SBUF gathers |
 | `tp64_lnc2_pvd_sb_isl1024_osl128.jsonl` | c1 and c8, 1024 in / 128 out, ac838bb NEFFs with SBUF gathers |
+| `tp64_lnc2_pvd_d1h_isl1024_osl128.jsonl` | c1, 1024 in / 128 out, d1c6730 NEFFs, server at 3e46a31 |
 
 ## 2026-12-16: first served run (prefill via decode)
 
@@ -40,3 +41,12 @@ client, temperature 0.
   device time on average. The 1024-token TTFT (24.9 ms per step) shows the steady-state host cost per step is
   small, so most of it is per request (the 2.0 GB state reset on admission). 3e46a31 parallelizes the reset
   and the step input writes across ranks (not measured yet).
+
+## 2026-12-16 night: d1c6730 NEFFs, server at 3e46a31 (host fix)
+
+- c1: TTFT p50 26.26 s, interactivity p50 39.35 tok/s.
+- Step trace (`USMITH_STEP_TRACE=1`): 3 of 5 inputs written on 64 ranks in 134-152 us, one execute call of
+  about 25.3 ms, read 13-16 us. `/stats` decode exec p50 25.5 ms, host p50 8 us (host fraction 0.0003).
+- Coherence unchanged (Paris / fibonacci / 42). The first request after load took 1997 ms (about 1 s once);
+  then 1474 ms for 52 tokens and 837 ms for 28. The earlier 1641 ms for 32 tokens was mostly that
+  first-request cost, not per-step host time.
