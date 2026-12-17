@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 
@@ -32,7 +33,7 @@ STEPS = 6  # decode steps of A and B; C is prefilled in the mixed step (step 1) 
 MIXED_STEP = 1
 LAYOUT = Layout(tp=1, page_size=8, num_pages=64, max_pages_per_seq=8, moe_layout="tp", weight_dtype=None)
 
-_BASE = {"vocab": 256, "dim": 128, "n_heads": 4, "head_dim": 64, "rope_dim": 16, "q_lora": 64, "o_lora": 32,
+_BASE: dict[str, Any] = {"vocab": 256, "dim": 128, "n_heads": 4, "head_dim": 64, "rope_dim": 16, "q_lora": 64, "o_lora": 32,
          "o_groups": 2, "window": 8, "index_heads": 16, "index_dim": 32, "index_topk": 4, "experts": 8, "top_k": 2,
          "moe_inter": 32, "engram_rows": (1, 1), "engram_ngram": 3, "engram_heads": 2, "engram_dim": 32,
          "original_seq_len": 32, "rope_factor": 4.0}
@@ -223,11 +224,11 @@ class _TieRecorder:
             self.run.ties[self.key] = self.run.ties.get(self.key, 0) + fp8_ties(x, block_size, scale_fmt)
             return orig(x, block_size, scale_fmt, *a, **kw)
 
-        self.G.act_quant = act_quant
+        self.G.act_quant = act_quant  # ty: ignore[invalid-assignment]
         return self
 
     def __exit__(self, *exc):
-        self.G.act_quant = self.orig
+        self.G.act_quant = self.orig  # ty: ignore[invalid-assignment]
 
 
 def run_golden(cfg, model, ties=False) -> Run:

@@ -186,7 +186,7 @@ def ds_hc_mix(x, fnT, scale, base, iters: int = 20, hc_eps: float = 1e-6, norm_e
         nisa.tensor_tensor(by_row, by_row, red_b, nl.multiply)
         nisa.tensor_scalar(c, c, op0=nl.add, operand0=hc_eps)
 
-        def norm(view, bcast):
+        def norm(view, bcast, red=red):
             nisa.tensor_reduce(dst=red, op=nl.add, data=view, axis=2)
             nisa.tensor_scalar(red, red, op0=nl.add, operand0=hc_eps)
             nisa.reciprocal(dst=red, data=red)

@@ -39,7 +39,7 @@ def golden_state(ckpt_dir, tokenizer=None, max_seq_len=64):
     known = set(G.ModelArgs.__dataclass_fields__)
     args = G.ModelArgs(**{k: v for k, v in cfgj.items() if k in known}, max_batch_size=1, max_seq_len=max_seq_len)
     tok = tokenizer if tokenizer is not None else AutoTokenizer.from_pretrained(str(ckpt_dir))
-    return E.NgramHashState(args, E.EngramLayout.from_args(args), tok)
+    return E.NgramHashState(args, E.EngramLayout.from_args(args), tok)  # ty: ignore[invalid-argument-type]
 
 
 def tables(ckpt_dir) -> dict:

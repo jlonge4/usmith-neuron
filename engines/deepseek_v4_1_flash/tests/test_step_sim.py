@@ -14,6 +14,8 @@ import numpy as np
 import pytest
 
 nki = pytest.importorskip("nki", reason="needs NKI (the Neuron SDK, or the NKI CPU simulator)")
+if not hasattr(nki, "multi_rank_simulate"):
+    pytest.skip("this NKI build has no multi_rank_simulate (run on a Neuron host)", allow_module_level=True)
 
 from engines.deepseek_v4_1_flash import step_sim
 from engines.deepseek_v4_1_flash.config import DSV41_FLASH as C

@@ -71,7 +71,8 @@ def test_moe_layout_accepts_hybrid_ep_groups(tmp_path):
             CampaignConfig.from_yaml(p)
     from usmith.cli import _moe_layout
     assert _moe_layout("ep8") == "ep8"
-    with pytest.raises(Exception):
+    import argparse
+    with pytest.raises(argparse.ArgumentTypeError):
         _moe_layout("ep0")
 
 

@@ -29,7 +29,7 @@ def test_prefill_index_score_reduce_is_one_hbm_op(monkeypatch):
     assert [(o.src_mem, o.dst_mem, o.rows, o.cols, o.dtype) for o in ops] == [("hbm", "hbm", 1024, 8192, "fp32")]
 
 
-SB = dict(sb_max_rows=128, sb_dtypes=("bf16", "fp32"), sb_max_bytes=16384, flag_hbm=True)
+SB = {"sb_max_rows": 128, "sb_dtypes": ("bf16", "fp32"), "sb_max_bytes": 16384, "flag_hbm": True}
 
 
 @pytest.mark.parametrize("phase,bucket", BUCKETS)

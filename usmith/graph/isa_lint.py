@@ -60,8 +60,8 @@ def _ndarray_dtypes(tree: ast.AST) -> list[tuple[int, int, str, bool]]:
                 continue
             dt = next((kw.value for kw in node.value.keywords if kw.arg == "dtype"), None)
             for t in node.targets:
-                if _attr(t):
-                    out.append((0 if isinstance(t, ast.Attribute) else f.lineno, node.lineno, _attr(t), _attr(dt) in alias))
+                if name := _attr(t):
+                    out.append((0 if isinstance(t, ast.Attribute) else f.lineno, node.lineno, name, _attr(dt) in alias))
     return out
 
 
@@ -73,7 +73,12 @@ def _is_bf16(decls, func_line: int, line: int, name: str) -> bool:
 
 def _root(node: ast.AST) -> str | None:
     while isinstance(node, ast.Subscript) or (isinstance(node, ast.Call) and _attr(node.func) == "ap"):
-        node = node.value if isinstance(node, ast.Subscript) else node.func.value
+        if isinstance(node, ast.Subscript):
+            node = node.value
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            node = node.func.value
+        else:
+            break
     return _attr(node)
 
 
@@ -88,9 +93,9 @@ def violations(source: str, filename: str = "<source>") -> list[str]:
             for n_ in ast.walk(f):
                 owner[id(n_)] = f.lineno  # innermost function wins (walk visits outer first)
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and _attr(node.func) in TS_OPS:
+        if isinstance(node, ast.Call) and (fn := _attr(node.func) or "") in TS_OPS:
             ops = [kw.value for kw in node.keywords if kw.arg in ("operand0", "operand1")]
-            pos = TS_OPS[_attr(node.func)]
+            pos = TS_OPS[fn]
             if pos is not None and len(node.args) > pos:
                 ops.append(node.args[pos])
             fl = owner.get(id(node), -1)

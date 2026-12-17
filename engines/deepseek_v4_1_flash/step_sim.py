@@ -114,7 +114,7 @@ def lockstep(progs, data, forced=None, inplace=False):
     for j, n0 in enumerate(progs[0].nodes):
         nodes = [p.nodes[j] for p in progs]
         if n0.kernel in fk:
-            for e, ke, n in zip(envs, kenv, nodes):
+            for e, ke, n in zip(envs, kenv, nodes):  # ty: ignore[invalid-argument-type]
                 for w in n.writes:
                     e[w] = np.array(ke["out:" + w])
             continue
@@ -154,9 +154,9 @@ def load_kernel(prog, out_dir: Path, fn: str, expose: bool = False):
         code = "\n".join(lines)
     src.write_text(code)
     spec = importlib.util.spec_from_file_location(f"dsv41_sim_{fn}_{abs(hash(str(out_dir)))}", src)
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
+    mod = importlib.util.module_from_spec(spec)  # ty: ignore[invalid-argument-type]
+    sys.modules[spec.name] = mod  # ty: ignore[missing-union-attribute]
+    spec.loader.exec_module(mod)  # ty: ignore[missing-union-attribute]
     return getattr(mod, fn)
 
 

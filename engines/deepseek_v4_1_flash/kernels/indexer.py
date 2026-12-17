@@ -14,10 +14,9 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
-from engines.deepseek_v4_1_flash.kernels.scope import into, nm
-
 from engines.deepseek_v4_1_flash.kernels.attn_rows import _rope_tail
 from engines.deepseek_v4_1_flash.kernels.quant import qdq
+from engines.deepseek_v4_1_flash.kernels.scope import into, nm
 
 P = 128
 NB = 512
@@ -59,7 +58,7 @@ def ds_index_score_chunk(x, qr, wq, wproj, idxk, cos, sin, pos, slots, ratio: in
     accumulation differs from the reference only by summation order."""
     n, D = x.shape
     ql = qr.shape[1]
-    S, Lc, d = idxk.shape
+    _S, Lc, d = idxk.shape
     ih = wproj.shape[1]
     NBK = Lc // P
     assert ih == 1 and d == P and Lc % P == 0
@@ -125,7 +124,7 @@ def ds_index_score_decode(x, qr, wq, wproj, idxk, cos, sin, pos, slots, ratio: i
     transposed once into [Lc / 128, 128] and stored as the row."""
     n, D = x.shape
     ql = qr.shape[1]
-    S, Lc, d = idxk.shape
+    _S, Lc, d = idxk.shape
     ih = wproj.shape[1]
     NBK = Lc // P
     assert n <= P and ih == 1 and Lc % P == 0 and NBK <= P
@@ -604,7 +603,7 @@ def ds_index_select_decode(score, pos, cand=None, ratio: int = 2, topk: int = 51
         if cand_source:
             cm = nl.ndarray((tt, Lc), dtype=nl.int32, buffer=nl.sbuf, name=nm(f"{g}_cm"))
             nisa.tensor_copy(dst=cm, src=ok)
-            nisa.dma_copy(dst=cand_out[r0:r0 + tt, 0:Lc], src=cm)
+            nisa.dma_copy(dst=cand_out[r0:r0 + tt, 0:Lc], src=cm)  # ty: ignore[not-subscriptable]
         if cand is not None:
             cn = nl.ndarray((tt, Lc), dtype=nl.int32, buffer=nl.sbuf, name=nm(f"{g}_cn"))
             nisa.dma_copy(dst=cn, src=cand[r0:r0 + tt, 0:Lc])

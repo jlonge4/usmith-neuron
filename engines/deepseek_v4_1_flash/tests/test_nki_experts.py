@@ -10,7 +10,10 @@ import ml_dtypes
 
 from engines.deepseek_v4_1_flash import ref_kernels  # noqa: F401  (registers the ds_* refs)
 from engines.deepseek_v4_1_flash.config import DSV41_FLASH as C
-from engines.deepseek_v4_1_flash.kernels.experts import ds_experts_decode, ds_experts_decode_v1
+from engines.deepseek_v4_1_flash.kernels.experts import (
+    ds_experts_decode,
+    ds_experts_decode_v1,
+)
 from usmith.kernels.registry import get
 
 TP = 64

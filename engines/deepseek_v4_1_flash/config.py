@@ -9,6 +9,7 @@ import json
 import re
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
+from typing import Any
 
 HF_CONFIG = Path(__file__).resolve().parents[2] / "campaigns" / "deepseek-v4.1-flash" / "hf_config.json"
 
@@ -119,25 +120,25 @@ class DSV41Config:
         if "text_config" in data:
             t = data["text_config"]
             rs = t.get("rope_scaling") or {}
-            d = dict(
-                vocab=t["vocab_size"], dim=t["hidden_size"], n_layers=t["num_hidden_layers"],
-                n_heads=t["num_attention_heads"], head_dim=t["head_dim"], rope_dim=t["qk_rope_head_dim"],
-                q_lora=t["q_lora_rank"], o_lora=t["o_lora_rank"], o_groups=t["o_groups"],
-                window=t["sliding_window"], compress_ratios=tuple(t["compress_ratios"]),
-                kv_sources=tuple(t["kv_source_layer_ids"]), index_sources=tuple(t["index_source_layer_ids"]),
-                index_heads=t["index_n_heads"], index_dim=t["index_head_dim"], index_topk=t["index_topk"],
-                candidate_source=t["candidate_source_layer_id"], candidate_blocks=t["candidate_topk_blocks"],
-                candidate_block_size=t["candidate_block_size"], experts=t["n_routed_experts"],
-                top_k=t["num_experts_per_tok"], moe_inter=t["moe_intermediate_size"],
-                route_scale=t["routed_scaling_factor"], swiglu_limit=t["swiglu_limit"], hc=t["hc_mult"],
-                hc_iters=t["hc_sinkhorn_iters"], hc_eps=t["hc_eps"],
-                engram_layers=tuple(t["engram_layer_ids"]), engram_rows=tuple(t["engram_num_embeddings"]),
-                engram_ngram=t["engram_max_ngram_size"], engram_heads=t["engram_n_heads"],
-                engram_dim=t["engram_head_dim"], rope_theta=float(t["rope_theta"]),
-                compress_rope_theta=float(t["compress_rope_theta"]),
-                original_seq_len=rs.get("original_max_position_embeddings", 0),
-                rope_factor=float(rs.get("factor", 1.0)), beta_fast=rs.get("beta_fast", 32),
-                beta_slow=rs.get("beta_slow", 1), eps=t["rms_norm_eps"])
+            d: dict[str, Any] = {
+                "vocab": t["vocab_size"], "dim": t["hidden_size"], "n_layers": t["num_hidden_layers"],
+                "n_heads": t["num_attention_heads"], "head_dim": t["head_dim"], "rope_dim": t["qk_rope_head_dim"],
+                "q_lora": t["q_lora_rank"], "o_lora": t["o_lora_rank"], "o_groups": t["o_groups"],
+                "window": t["sliding_window"], "compress_ratios": tuple(t["compress_ratios"]),
+                "kv_sources": tuple(t["kv_source_layer_ids"]), "index_sources": tuple(t["index_source_layer_ids"]),
+                "index_heads": t["index_n_heads"], "index_dim": t["index_head_dim"], "index_topk": t["index_topk"],
+                "candidate_source": t["candidate_source_layer_id"], "candidate_blocks": t["candidate_topk_blocks"],
+                "candidate_block_size": t["candidate_block_size"], "experts": t["n_routed_experts"],
+                "top_k": t["num_experts_per_tok"], "moe_inter": t["moe_intermediate_size"],
+                "route_scale": t["routed_scaling_factor"], "swiglu_limit": t["swiglu_limit"], "hc": t["hc_mult"],
+                "hc_iters": t["hc_sinkhorn_iters"], "hc_eps": t["hc_eps"],
+                "engram_layers": tuple(t["engram_layer_ids"]), "engram_rows": tuple(t["engram_num_embeddings"]),
+                "engram_ngram": t["engram_max_ngram_size"], "engram_heads": t["engram_n_heads"],
+                "engram_dim": t["engram_head_dim"], "rope_theta": float(t["rope_theta"]),
+                "compress_rope_theta": float(t["compress_rope_theta"]),
+                "original_seq_len": rs.get("original_max_position_embeddings", 0),
+                "rope_factor": float(rs.get("factor", 1.0)), "beta_fast": rs.get("beta_fast", 32),
+                "beta_slow": rs.get("beta_slow", 1), "eps": t["rms_norm_eps"]}
             return cls(**d)
         m = {f.name: f.name for f in fields(cls)}
         alias = {"dim": "dim", "n_layers": "n_layers", "vocab_size": "vocab", "rope_head_dim": "rope_dim",
@@ -149,32 +150,32 @@ class DSV41Config:
                  "hc_mult": "hc", "hc_sinkhorn_iters": "hc_iters", "engram_layer_ids": "engram_layers",
                  "engram_num_embeddings": "engram_rows", "engram_max_ngram_size": "engram_ngram",
                  "engram_n_heads": "engram_heads", "engram_head_dim": "engram_dim", "norm_eps": "eps"}
-        d = {}
+        d: dict[str, Any] = {}
         for k, v in data.items():
             name = alias.get(k, m.get(k))
             if name:
                 d[name] = tuple(v) if isinstance(v, list) else v
         return cls(**d)
 
-    def to_args(self) -> dict:
+    def to_args(self) -> dict[str, Any]:
         """Keyword arguments for the golden ``ModelArgs`` (inference/model.py)."""
-        return dict(
-            vocab_size=self.vocab, dim=self.dim, moe_inter_dim=self.moe_inter, n_layers=self.n_layers,
-            n_mtp_layers=0, n_heads=self.n_heads, n_routed_experts=self.experts, n_shared_experts=1,
-            n_activated_experts=self.top_k, score_func="sqrtsoftplus", route_scale=self.route_scale,
-            swiglu_limit=self.swiglu_limit, q_lora_rank=self.q_lora, head_dim=self.head_dim,
-            rope_head_dim=self.rope_dim, norm_eps=self.eps, o_groups=self.o_groups, o_lora_rank=self.o_lora,
-            window_size=self.window, compress_ratios=tuple(self.compress_ratios[:self.n_layers]),
-            kv_source_layers=tuple(self.kv_sources), index_source_layers=tuple(self.index_sources),
-            compress_rope_theta=self.compress_rope_theta, original_seq_len=self.original_seq_len,
-            rope_theta=self.rope_theta, rope_factor=self.rope_factor, beta_fast=self.beta_fast,
-            beta_slow=self.beta_slow, index_n_heads=self.index_heads, index_head_dim=self.index_dim,
-            index_topk=self.index_topk, candidate_source_layer=self.candidate_source,
-            candidate_topk_blocks=self.candidate_blocks, candidate_block_size=self.candidate_block_size,
-            hc_mult=self.hc, hc_sinkhorn_iters=self.hc_iters, hc_eps=self.hc_eps,
-            engram_layer_ids=tuple(self.engram_layers), engram_num_embeddings=tuple(self.engram_rows),
-            engram_max_ngram_size=self.engram_ngram, engram_n_heads=self.engram_heads,
-            engram_head_dim=self.engram_dim, dtype="bf16", expert_dtype=None)
+        return {
+            "vocab_size": self.vocab, "dim": self.dim, "moe_inter_dim": self.moe_inter, "n_layers": self.n_layers,
+            "n_mtp_layers": 0, "n_heads": self.n_heads, "n_routed_experts": self.experts, "n_shared_experts": 1,
+            "n_activated_experts": self.top_k, "score_func": "sqrtsoftplus", "route_scale": self.route_scale,
+            "swiglu_limit": self.swiglu_limit, "q_lora_rank": self.q_lora, "head_dim": self.head_dim,
+            "rope_head_dim": self.rope_dim, "norm_eps": self.eps, "o_groups": self.o_groups, "o_lora_rank": self.o_lora,
+            "window_size": self.window, "compress_ratios": tuple(self.compress_ratios[:self.n_layers]),
+            "kv_source_layers": tuple(self.kv_sources), "index_source_layers": tuple(self.index_sources),
+            "compress_rope_theta": self.compress_rope_theta, "original_seq_len": self.original_seq_len,
+            "rope_theta": self.rope_theta, "rope_factor": self.rope_factor, "beta_fast": self.beta_fast,
+            "beta_slow": self.beta_slow, "index_n_heads": self.index_heads, "index_head_dim": self.index_dim,
+            "index_topk": self.index_topk, "candidate_source_layer": self.candidate_source,
+            "candidate_topk_blocks": self.candidate_blocks, "candidate_block_size": self.candidate_block_size,
+            "hc_mult": self.hc, "hc_sinkhorn_iters": self.hc_iters, "hc_eps": self.hc_eps,
+            "engram_layer_ids": tuple(self.engram_layers), "engram_num_embeddings": tuple(self.engram_rows),
+            "engram_max_ngram_size": self.engram_ngram, "engram_n_heads": self.engram_heads,
+            "engram_head_dim": self.engram_dim, "dtype": "bf16", "expert_dtype": None}
 
     def small(self, **kw) -> DSV41Config:
         return replace(self, **kw)

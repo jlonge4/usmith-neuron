@@ -1,6 +1,7 @@
 """usmith cclint: collective listing and the sb2sb / memory-mismatch flags."""
 import sys
 import types
+from typing import Any
 
 from usmith.graph.cc_lint import CcOp, check, flags, main
 
@@ -21,7 +22,7 @@ def test_sb2sb_rows_and_dtype_flags():
 
 
 def test_sb2sb_bytes_and_hbm_flags():
-    kw = dict(sb_max_rows=128, sb_dtypes=("bf16", "fp32"), sb_max_bytes=16384)
+    kw: dict[str, Any] = {"sb_max_rows": 128, "sb_dtypes": ("bf16", "fp32"), "sb_max_bytes": 16384}
     assert flags(_op("sbuf", "sbuf", 128, "fp32", 4096), **kw) == []          # posted on device
     assert flags(_op("sbuf", "sbuf", 128, "bf16", 8192), **kw) == []
     assert flags(_op("sbuf", "sbuf", 128, "fp32", 8192), **kw) == ["sb2sb 32768 B per partition > 16384"]
@@ -35,7 +36,7 @@ def test_check_numbers_ops_in_order():
 
 def test_main_lists_and_exits_nonzero_on_flags(capsys, monkeypatch):
     mod = types.ModuleType("_cc_hook")
-    mod.ops = lambda phase, bucket: [_op("hbm", "hbm", int(bucket), "fp32"), _op("sbuf", "sbuf", int(bucket), "fp32")]
+    mod.__dict__["ops"] = lambda phase, bucket: [_op("hbm", "hbm", int(bucket), "fp32"), _op("sbuf", "sbuf", int(bucket), "fp32")]
     monkeypatch.setitem(sys.modules, "_cc_hook", mod)
     assert main(["--ops", "_cc_hook:ops", "--phase", "prefill", "--bucket", "128"]) == 1
     out = capsys.readouterr().out

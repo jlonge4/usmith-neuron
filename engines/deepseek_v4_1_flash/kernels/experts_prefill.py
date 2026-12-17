@@ -253,7 +253,7 @@ def ds_experts_prefill(x, idx, wt, w13, w2, limit: float = 10.0, s13=None, s2=No
             nisa.dma_copy(dst=sg, src=s13.ap(pattern=[[0, P], [1, I2]], offset=0, scalar_offset=e_sb),  # dma-lint: allowed
                           oob_mode=skip)
             sd = nl.ndarray((P, H), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{t}_sd"))
-            nisa.dma_copy(dst=sd, src=s2.ap(pattern=[[0, P], [1, H]], offset=0, scalar_offset=e_sb),  # dma-lint: allowed
+            nisa.dma_copy(dst=sd, src=s2.ap(pattern=[[0, P], [1, H]], offset=0, scalar_offset=e_sb),  # ty: ignore[missing-union-attribute]  # dma-lint: allowed
                           oob_mode=skip)
         o = _expert_tile(xT, wgu, wd, aff_T[0:P, n:n + 1], I, H, limit, t, sg=sg, sd=sd)
         nisa.dma_copy(dst=routed.ap(pattern=[[H, P], [1, H]], offset=0, vector_offset=slot_T[0:P, n:n + 1],  # dma-lint: allowed

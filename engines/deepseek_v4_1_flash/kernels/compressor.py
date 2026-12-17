@@ -21,10 +21,9 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
-from engines.deepseek_v4_1_flash.kernels.scope import nm
-
 from engines.deepseek_v4_1_flash.kernels.attn_rows import _rope_tail
 from engines.deepseek_v4_1_flash.kernels.quant import qdq
+from engines.deepseek_v4_1_flash.kernels.scope import nm
 
 P = 128
 NB = 512
@@ -153,8 +152,8 @@ def ds_compress_decode(x, wkv, c_norm, pos, slots, nvalid, cos_c, sin_c, ckv, wg
         sc = _proj(xT, J, n, wgate, d, "sg")
         # pool state: store this row at p % r, then pool the r entries with this row in its place
         so = _row_offsets(pos, slots, nvalid, n, ratio, 0, ratio, "ps")
-        _store(c_kv.reshape((S * ratio, d)), kv, so, n, d)
-        _store(c_score.reshape((S * ratio, d)), sc, so, n, d)
+        _store(c_kv.reshape((S * ratio, d)), kv, so, n, d)  # ty: ignore[missing-union-attribute]
+        _store(c_score.reshape((S * ratio, d)), sc, so, n, d)  # ty: ignore[missing-union-attribute]
         pm = nl.ndarray((n, 1), dtype=nl.int32, buffer=nl.sbuf, name=nm("pm"))
         nisa.dma_copy(dst=pm, src=pos.reshape((n, 1)))
         nisa.tensor_scalar(pm, pm, op0=nl.bitwise_and, operand0=ratio - 1)
@@ -168,9 +167,9 @@ def ds_compress_decode(x, wkv, c_norm, pos, slots, nvalid, cos_c, sin_c, ckv, wg
             so_ = nl.ndarray((n, d), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"so{i}"))
             gi = nl.ndarray((n, 1), dtype=nl.int32, buffer=nl.sbuf, name=nm(f"gi{i}"))
             nisa.tensor_scalar(gi, si, op0=nl.multiply, operand0=ratio, op1=nl.add, operand1=i)
-            nisa.dma_copy(dst=ko, src=c_kv.reshape((S * ratio, d)).ap(pattern=[[d, n], [1, d]], offset=0,
+            nisa.dma_copy(dst=ko, src=c_kv.reshape((S * ratio, d)).ap(pattern=[[d, n], [1, d]], offset=0,  # ty: ignore[missing-union-attribute]
                           vector_offset=gi, indirect_dim=0), dge_mode=nisa.dge_mode.swdge)
-            nisa.dma_copy(dst=so_, src=c_score.reshape((S * ratio, d)).ap(pattern=[[d, n], [1, d]], offset=0,
+            nisa.dma_copy(dst=so_, src=c_score.reshape((S * ratio, d)).ap(pattern=[[d, n], [1, d]], offset=0,  # ty: ignore[missing-union-attribute]
                           vector_offset=gi, indirect_dim=0), dge_mode=nisa.dge_mode.swdge)
             # entry i is this row's when p % r == i (old state may predate this step's store)
             mi = nl.ndarray((n, 1), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"mi{i}"))
@@ -207,7 +206,7 @@ def ds_compress_decode(x, wkv, c_norm, pos, slots, nvalid, cos_c, sin_c, ckv, wg
     jo = _row_offsets(pos, slots, nvalid, n, Lc, ratio, 0, "jo")  # slot * Lc + p // r
     outs = [ckv]
     if owns:
-        di = wk.shape[1]
+        di = wk.shape[1]  # ty: ignore[missing-union-attribute]
         # lat^T (bf16) as the stationary of lat @ wk
         latb = nl.ndarray((n, d), dtype=nl.bfloat16, buffer=nl.sbuf, name=nm("latb"))
         nisa.tensor_copy(dst=latb, src=lat)
@@ -217,8 +216,8 @@ def ds_compress_decode(x, wkv, c_norm, pos, slots, nvalid, cos_c, sin_c, ckv, wg
             tp = nl.ndarray((P, n), dtype=nl.bfloat16, buffer=nl.psum)
             nisa.nc_transpose(dst=tp, data=latb[0:n, t * P:(t + 1) * P])
             nisa.tensor_copy(dst=lT[0:P, t * n:(t + 1) * n], src=tp)
-        wkb = nl.ndarray((P, JD, di), dtype=wk.dtype, buffer=nl.sbuf, name=nm("wk"))
-        nisa.dma_copy(dst=wkb, src=wk.ap(pattern=[[di, P], [P * di, JD], [1, di]], offset=0))  # k = t * 128 + p
+        wkb = nl.ndarray((P, JD, di), dtype=wk.dtype, buffer=nl.sbuf, name=nm("wk"))  # ty: ignore[missing-union-attribute]
+        nisa.dma_copy(dst=wkb, src=wk.ap(pattern=[[di, P], [P * di, JD], [1, di]], offset=0))  # ty: ignore[missing-union-attribute]  # k = t * 128 + p
         kps = nl.ndarray((n, di), dtype=nl.float32, buffer=nl.psum, name=nm("kps"))
         for t in range(JD):
             nisa.nc_matmul(dst=kps, stationary=lT[0:P, t * n:(t + 1) * n], moving=wkb[0:P, t, 0:di], accumulate=t > 0)
@@ -290,7 +289,7 @@ def ds_compress_chunk(x, wkv, c_norm, pos, slots, nvalid, cos_c, sin_c, ckv, wga
         nisa.tensor_scalar(gs, gs, op0=nl.left_shift, operand0=_log2(ratio))
         nisa.tensor_tensor(go, go, gs, nl.bitwise_or)
         for w_, st in enumerate((c_kv, c_score)):
-            old = _gather_rows(st.reshape((S * ratio, d)), go, ratio, d, f"old{w_}")
+            old = _gather_rows(st.reshape((S * ratio, d)), go, ratio, d, f"old{w_}")  # ty: ignore[missing-union-attribute]
             nisa.dma_copy(dst=ext[w_][0:ratio, 0:d], src=old)
     outs = [ckv] + ([idxk] if owns else []) + ([c_kv, c_score] if ratio > 1 else [])
     for r0 in range(0, n, P):
@@ -316,8 +315,8 @@ def ds_compress_chunk(x, wkv, c_norm, pos, slots, nvalid, cos_c, sin_c, ckv, wga
                 nisa.dma_copy(dst=ext[w_][ratio + r0:ratio + r0 + tt, 0:d], src=v)
             # pool state: the last r valid rows (entry p % r)
             so = _row_offsets(pos, slots, nvalid, n, ratio, 0, ratio, f"{g}_ps", r0=r0, tt=tt, keep_last=ratio)
-            _store(c_kv.reshape((S * ratio, d)), kv, so, tt, d)
-            _store(c_score.reshape((S * ratio, d)), sc, so, tt, d)
+            _store(c_kv.reshape((S * ratio, d)), kv, so, tt, d)  # ty: ignore[missing-union-attribute]
+            _store(c_score.reshape((S * ratio, d)), sc, so, tt, d)  # ty: ignore[missing-union-attribute]
             base = _iota_col(tt, ratio + r0, f"{g}_b")  # ext row of this row
             ks, ss = [], []
             for i in range(ratio):
@@ -360,7 +359,7 @@ def ds_compress_chunk(x, wkv, c_norm, pos, slots, nvalid, cos_c, sin_c, ckv, wga
             nisa.tensor_scalar(oi, oi, op0=nl.left_shift, operand0=30)
             nisa.tensor_tensor(jo, jo, oi, nl.bitwise_or)
         if owns:
-            di = wk.shape[1]
+            di = wk.shape[1]  # ty: ignore[missing-union-attribute]
             latb = nl.ndarray((tt, d), dtype=nl.bfloat16, buffer=nl.sbuf, name=nm(f"{g}_latb"))
             nisa.tensor_copy(dst=latb, src=lat)
             JD = d // P
@@ -369,8 +368,8 @@ def ds_compress_chunk(x, wkv, c_norm, pos, slots, nvalid, cos_c, sin_c, ckv, wga
                 tp = nl.ndarray((P, tt), dtype=nl.bfloat16, buffer=nl.psum, name=nm(f"{g}_tp{t}"))
                 nisa.nc_transpose(dst=tp, data=latb[0:tt, t * P:(t + 1) * P])
                 nisa.tensor_copy(dst=lT[0:P, t * tt:(t + 1) * tt], src=tp)
-            wkb = nl.ndarray((P, JD, di), dtype=wk.dtype, buffer=nl.sbuf, name=nm(f"{g}_wk"))
-            nisa.dma_copy(dst=wkb, src=wk.ap(pattern=[[di, P], [P * di, JD], [1, di]], offset=0))
+            wkb = nl.ndarray((P, JD, di), dtype=wk.dtype, buffer=nl.sbuf, name=nm(f"{g}_wk"))  # ty: ignore[missing-union-attribute]
+            nisa.dma_copy(dst=wkb, src=wk.ap(pattern=[[di, P], [P * di, JD], [1, di]], offset=0))  # ty: ignore[missing-union-attribute]
             kps = nl.ndarray((tt, di), dtype=nl.float32, buffer=nl.psum, name=nm(f"{g}_kps"))
             for t in range(JD):
                 nisa.nc_matmul(dst=kps, stationary=lT[0:P, t * tt:(t + 1) * tt], moving=wkb[0:P, t, 0:di],

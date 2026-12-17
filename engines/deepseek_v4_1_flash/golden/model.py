@@ -555,7 +555,7 @@ class Indexer(torch.nn.Module):
         apply_rotary_emb(q[..., -rd:], self.freqs_cis[start_pos:end_pos])
         fp4_act_quant(q, fp4_block_size, True)
 
-        index_k = shared_attn.index_k[:bsz, : end_pos // ratio]
+        index_k = shared_attn.index_k[:bsz, : end_pos // ratio]  # ty: ignore[not-subscriptable]
         weights = self.weights_proj(x) * (self.softmax_scale * self.n_heads**-0.5)
         index_score = torch.einsum("bshd,btd->bsht", q, index_k)
         index_score = (index_score.relu_() * weights.unsqueeze(-1)).sum(dim=2)
@@ -576,7 +576,7 @@ class Indexer(torch.nn.Module):
             )
         elif self.uses_candidates:
             # level two: score with our own weights, but only inside the source's candidate blocks
-            index_score = index_score.masked_fill(~shared_attn.candidates, -torch.inf)
+            index_score = index_score.masked_fill(~shared_attn.candidates, -torch.inf)  # ty: ignore[unsupported-operator]
 
         # top-k by score, re-sorted into position order; unreachable -> -1, rest shifted by offset
         topk = min(self.index_topk, end_pos // ratio)
@@ -764,7 +764,7 @@ class Attention(nn.Module):
             fp4_act_quant(latent, 16, True, scale_dtype=torch.float8_e4m3fn)
             self.compress_kv_cache[:bsz, start_pos // ratio : start_pos // ratio + latent.size(1)] = latent
         # read after the write, so this does not depend on the slice aliasing the cache
-        return shared_attn.compress_kv[:bsz, :compress_len], idxs
+        return shared_attn.compress_kv[:bsz, :compress_len], idxs  # ty: ignore[not-subscriptable]
 
     def forward(self, x: torch.Tensor, start_pos: int):
         bsz, seqlen, _ = x.size()
@@ -1035,7 +1035,7 @@ def get_dspark_topk_idxs(window_size: int, bsz: int, block_size: int, start_pos:
 
 
 class DSparkAttention(Attention):
-    def forward(self, x: torch.Tensor, start_pos: int, main_x: torch.Tensor):
+    def forward(self, x: torch.Tensor, start_pos: int, main_x: torch.Tensor):  # ty: ignore[incompatible-method-override]
         assert self.compress_ratio == 0
         bsz, seqlen, _ = main_x.size()
         win = self.window_size
@@ -1125,7 +1125,7 @@ class DSparkBlock(Block):
         self.embed: ParallelEmbedding | None = None
         self.head: ParallelHead | None = None
 
-    def forward(self, x: torch.Tensor, start_pos: int, pre_mix: torch.Tensor, main_x: torch.Tensor):
+    def forward(self, x: torch.Tensor, start_pos: int, pre_mix: torch.Tensor, main_x: torch.Tensor):  # ty: ignore[incompatible-method-override]
         if start_pos == 0:
             self.attn(x, start_pos, main_x)  # prefill only seeds the window KV cache
             return x, pre_mix
@@ -1266,7 +1266,7 @@ class Transformer(nn.Module):
         pre_mix = make_identity_pre_mix(h, self.hc_mult)
         for i, layer in enumerate(self.layers):
             if layer.engram is not None:
-                h = layer.engram(h, engram_hashes[:, :, layer.engram.layer_hash_index, :], engram_mask)
+                h = layer.engram(h, engram_hashes[:, :, layer.engram.layer_hash_index, :], engram_mask)  # ty: ignore[not-subscriptable]
             # the MTP head reads the attention input of its target layers, not their output
             if i in self.target_layer_ids:
                 main_hiddens.append(h.mean(dim=2))

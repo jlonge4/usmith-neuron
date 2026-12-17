@@ -10,7 +10,11 @@ import ml_dtypes
 from engines.deepseek_v4_1_flash import ref_kernels  # noqa: F401  (registers the ds_* refs)
 from engines.deepseek_v4_1_flash import ref_math as M
 from engines.deepseek_v4_1_flash.config import DSV41_FLASH as C
-from engines.deepseek_v4_1_flash.kernels.compressor import ds_compress_chunk, ds_compress_decode, ds_ring_write_decode
+from engines.deepseek_v4_1_flash.kernels.compressor import (
+    ds_compress_chunk,
+    ds_compress_decode,
+    ds_ring_write_decode,
+)
 from engines.deepseek_v4_1_flash.model import _rope_attrs
 from usmith.kernels.registry import get
 
@@ -61,7 +65,7 @@ def test_compress_decode(layer, n, nvalid):
     st_kv = rng.standard_normal((S, ratio, HD)).astype(np.float32)
     st_sc = rng.standard_normal((S, ratio, HD)).astype(np.float32)
     c, s = M.rope_cos_sin(M.layer_rope(C, layer), pos + 1 - ratio)
-    kw = dict(ratio=ratio)
+    kw = {"ratio": ratio}
     if ratio > 1:
         kw.update(wgate=wg, c_kv=st_kv.copy(), c_score=st_sc.copy())
     if owns:
@@ -137,7 +141,7 @@ def test_compress_chunk(layer, n, nvalid, p0):
     st_kv = rng.standard_normal((S, ratio, HD)).astype(np.float32)
     st_sc = rng.standard_normal((S, ratio, HD)).astype(np.float32)
     c, s = M.rope_cos_sin(M.layer_rope(C, layer), pos + 1 - ratio)
-    kw = dict(ratio=ratio)
+    kw = {"ratio": ratio}
     if ratio > 1:
         kw.update(wgate=wg, c_kv=st_kv.copy(), c_score=st_sc.copy())
     if owns:

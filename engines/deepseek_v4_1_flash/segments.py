@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -77,7 +78,7 @@ def split(p: Program, segs: list[list[int]]) -> list[Program]:
             raise ValueError(f"node {n.name}: layer {li} is in no segment")
         else:
             where.append(seg_of_layer[li])
-    if any(b < a for a, b in zip(where, where[1:])):
+    if any(b < a for a, b in itertools.pairwise(where)):
         raise ValueError("segments are not in program order")
     writer: dict[str, int] = {}
     readers: dict[str, set] = {}
@@ -126,9 +127,9 @@ def canon(q: Program) -> str:
         if li is None:
             return name
         if li not in m:  # another segment's layer (a KV / index source's state): by order of first use
-            m[li] = f"x{len([k for k in m.values() if isinstance(k, str)])}"
+            m[li] = f"x{len([k for k in m.values() if isinstance(k, str)])}"  # ty: ignore[invalid-assignment]
         k = m[li]
-        return (f"s{k}." if isinstance(k, int) else f"{k}.") + name[_LAYER.match(name).end():]
+        return (f"s{k}." if isinstance(k, int) else f"{k}.") + name[_LAYER.match(name).end():]  # ty: ignore[missing-union-attribute]
     d = {"tensors": [[rn(t.name), list(t.shape), t.dtype, t.kind] for t in q.tensors.values()],
          "nodes": [[rn(n.name), n.kernel, [rn(r) for r in n.reads], [rn(w) for w in n.writes],
                     sorted((k, repr(v)) for k, v in n.attrs.items())] for n in q.nodes],
@@ -228,7 +229,7 @@ def main(argv=None):
                    "--bucket", str(a.bucket), "--layers", a.layers, "--opts", a.opts, "--rule", a.rule,
                    "--segment", str(gs[g][0]), "--out", str(d)]
             d.mkdir(parents=True, exist_ok=True)
-            log = open(d / "build.log", "w")
+            log = open(d / "build.log", "w")  # noqa: SIM115 (the child process writes it until it exits)
             procs.append((g, subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env), time.time()))
         for item in list(procs):
             g, pr, t0 = item

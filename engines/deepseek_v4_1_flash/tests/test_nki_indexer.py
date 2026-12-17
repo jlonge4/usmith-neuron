@@ -8,8 +8,11 @@ import ml_dtypes
 from engines.deepseek_v4_1_flash import ref_kernels  # noqa: F401  (registers the ds_* refs)
 from engines.deepseek_v4_1_flash import ref_math as M
 from engines.deepseek_v4_1_flash.config import DSV41_FLASH as C
-from engines.deepseek_v4_1_flash.kernels.indexer import (ds_index_score_chunk, ds_index_score_decode,
-                                                        ds_index_select_decode)
+from engines.deepseek_v4_1_flash.kernels.indexer import (
+    ds_index_score_chunk,
+    ds_index_score_decode,
+    ds_index_select_decode,
+)
 from engines.deepseek_v4_1_flash.model import _rope_attrs
 from usmith.kernels.registry import get
 

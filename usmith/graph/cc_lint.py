@@ -20,8 +20,8 @@ from __future__ import annotations
 
 import argparse
 import importlib
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Callable, Iterable, Sequence
 
 
 @dataclass(frozen=True)

@@ -9,6 +9,7 @@ that is the expected end of a CPU compile. Shapes are the LNC2 TP64 per-rank sha
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import resource
@@ -39,6 +40,7 @@ def _router(n):
 
 def _experts(n):
     import ml_dtypes
+
     from engines.deepseek_v4_1_flash.kernels.experts import ds_experts_decode
     rng = np.random.default_rng(0)
     I = 2304 // 64
@@ -57,13 +59,13 @@ def _hc_mix(n):
 
 CASES = {}
 for _n in (1, 8, 32):
-    CASES[f"experts_b{_n}"] = (lambda n: lambda: _experts(n))(_n)
+    CASES[f"experts_b{_n}"] = functools.partial(_experts, _n)
 for _n in (1, 8, 32, 128, 1024, 2048):
-    CASES[f"hc_mix_n{_n}"] = (lambda n: lambda: _hc_mix(n))(_n)
+    CASES[f"hc_mix_n{_n}"] = functools.partial(_hc_mix, _n)
 for _n in (1, 8, 32, 128, 1024, 2048):
-    CASES[f"rmsnorm_n{_n}"] = (lambda n: lambda: _rmsnorm(n))(_n)
+    CASES[f"rmsnorm_n{_n}"] = functools.partial(_rmsnorm, _n)
 for _n in (1, 8, 32, 128):
-    CASES[f"router_n{_n}"] = (lambda n: lambda: _router(n))(_n)
+    CASES[f"router_n{_n}"] = functools.partial(_router, _n)
 
 
 def main():

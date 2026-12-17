@@ -8,7 +8,10 @@ import ml_dtypes
 
 from engines.deepseek_v4_1_flash import ref_kernels  # noqa: F401  (registers the ds_* refs)
 from engines.deepseek_v4_1_flash.config import DSV41_FLASH as C
-from engines.deepseek_v4_1_flash.kernels.sparse_attn import ds_sparse_attn_chunk, ds_sparse_attn_decode
+from engines.deepseek_v4_1_flash.kernels.sparse_attn import (
+    ds_sparse_attn_chunk,
+    ds_sparse_attn_decode,
+)
 from usmith.kernels.registry import get
 
 BF = ml_dtypes.bfloat16
@@ -23,7 +26,7 @@ def _case(rng, n, ratio, short=False):
     kv = (rng.standard_normal((n, D)) * 0.5).astype(BF)
     ring = (rng.standard_normal((S, W, D)) * 0.5).astype(BF)
     sink = np.array([0.3], np.float32)
-    ins = dict(q=q, kv_new=kv, ring=ring, sink=sink, pos=pos, slots=slots)
+    ins = {"q": q, "kv_new": kv, "ring": ring, "sink": sink, "pos": pos, "slots": slots}
     if ratio:
         ckv = (rng.standard_normal((S, CMAX, D)) * 0.5).astype(BF)
         idx = np.full((n, K), -1, np.int32)
@@ -74,7 +77,7 @@ def test_sparse_attn_chunk(ratio, n, nvalid, p0):
             m = min(K, L)
             if m:
                 sel[r, rng.choice(L, m, replace=False)] = 1
-        kw = dict(ckv=ckv, sel=sel)
+        kw = {"ckv": ckv, "sel": sel}
         reads_c = [np.asarray(ckv, np.float32), sel]
     y = np.asarray(nki.simulate(ds_sparse_attn_chunk)(q, kv, ring, sink, pos, slots, nv, **kw), np.float32)
     f = lambda a: np.asarray(a, np.float32)

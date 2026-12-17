@@ -235,7 +235,7 @@ def test_candidate_blocks_and_reader_indexer(gb):
     x = gb.randn(1, n, cfg.dim)
     q2, q3 = a2.q_norm(a2.wq_a(x)), a3.q_norm(a3.wq_a(x))
     _, idx2_ref = a2._compress_kv(x, q2, 0, n)
-    cand_ref = G.shared_attn.candidates[0].numpy()
+    cand_ref = G.shared_attn.candidates[0].numpy()  # ty: ignore[not-subscriptable]
     _, idx3_ref = a3._compress_kv(x, q3, 0, n)
     pos, sl, nv = _rows(n)
     _us_compress(gb, 2, _np(x[0]), pos, sl, nv, st)
@@ -286,7 +286,7 @@ def test_sparse_attn_prefill_and_decode(ga, ratio):
     sel = np.zeros((SEQ, ckv.shape[1]), np.int32) if ratio else None  # a chunk reads the selection as a mask
     if ratio:
         for r in range(SEQ):
-            sel[r, idx[r][idx[r] >= 0]] = 1
+            sel[r, idx[r][idx[r] >= 0]] = 1  # ty: ignore[invalid-assignment]
     ins = [q, kv_hist[:SEQ], np.zeros((S, W, d), F32)] + ([ckv, sel] if ratio else []) + [sink, pos, sl, nv]
     (o,) = run("ds_sparse_attn", {**a, "chunk": True}, ins)
     kvg = torch.from_numpy(kv_hist[:SEQ])[None]

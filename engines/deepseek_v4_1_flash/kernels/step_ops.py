@@ -15,15 +15,29 @@ from __future__ import annotations
 
 import os
 
-import numpy as np
-
 import nki
 import nki.isa as nisa
 import nki.language as nl
+import numpy as np
 
-from engines.deepseek_v4_1_flash.kernels import attn_rows, collectives, engram, experts, experts_prefill, hc_apply, hc_mix, linear
-from engines.deepseek_v4_1_flash.kernels import indexer, norm_router, sparse_attn
-from engines.deepseek_v4_1_flash.kernels.compressor import ds_compress_chunk, ds_compress_decode, ds_ring_write_decode
+from engines.deepseek_v4_1_flash.kernels import (
+    attn_rows,
+    collectives,
+    engram,
+    experts,
+    experts_prefill,
+    hc_apply,
+    hc_mix,
+    indexer,
+    linear,
+    norm_router,
+    sparse_attn,
+)
+from engines.deepseek_v4_1_flash.kernels.compressor import (
+    ds_compress_chunk,
+    ds_compress_decode,
+    ds_ring_write_decode,
+)
 from engines.deepseek_v4_1_flash.kernels.scope import into, nm, scope
 
 P = 128
@@ -134,7 +148,7 @@ def _cs(positions, freqs, tag, shift=0):
 def ds_embed_hc(tokens, embed, hc: int = 4, out=None):
     """tokens [n] int32, embed [V, D] -> [n, hc, D] bf16 (the row repeated hc times)."""
     n = tokens.shape[0]
-    V, D = embed.shape
+    _V, D = embed.shape
     out = into(out, (n, hc, D), nl.bfloat16)
     o2 = out.reshape((n, hc * D))
     for r0 in range(0, n, P):

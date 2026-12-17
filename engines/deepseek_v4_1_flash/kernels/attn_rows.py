@@ -12,9 +12,8 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
-from engines.deepseek_v4_1_flash.kernels.scope import into, nm
-
 from engines.deepseek_v4_1_flash.kernels.quant import qdq
+from engines.deepseek_v4_1_flash.kernels.scope import into, nm
 
 P = 128
 

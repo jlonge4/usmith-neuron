@@ -198,20 +198,20 @@ def _compress_ref(a, ins, outs):
         if ratio == 1:
             lat = kv_all[r]
         else:
-            cst_kv[s, p % ratio] = kv_all[r]
-            cst_sc[s, p % ratio] = sc_all[r]
+            cst_kv[s, p % ratio] = kv_all[r]  # ty: ignore[invalid-assignment]
+            cst_sc[s, p % ratio] = sc_all[r]  # ty: ignore[invalid-assignment, not-subscriptable]
             if (p + 1) % ratio:
                 continue
-            sc = cst_sc[s]
+            sc = cst_sc[s]  # ty: ignore[not-subscriptable]
             e = np.exp(sc - sc.max(0, keepdims=True))
-            lat = (cst_kv[s] * (e / e.sum(0, keepdims=True))).sum(0)
+            lat = (cst_kv[s] * (e / e.sum(0, keepdims=True))).sum(0)  # ty: ignore[not-subscriptable]
         lat = M.rms(lat[None], norm, eps)  # [1, 512], pre-rope
         j = (p + 1) // ratio - 1
         c, sn = M.rope_cos_sin(freqs, np.array([p + 1 - ratio]))
         if owns:
             kk = M.rms(lat @ np.asarray(wk, F32), knorm, eps)
             kk[:, -rd:] = M.rope_pairs(kk[:, None, -rd:], c, sn)[:, 0]
-            idxk[s, j] = M.fp4_qdq(kk, 32, "e8m0")[0]
+            idxk[s, j] = M.fp4_qdq(kk, 32, "e8m0")[0]  # ty: ignore[invalid-assignment]
         lk = lat.copy()
         lk[:, -rd:] = M.rope_pairs(lk[:, None, -rd:], c, sn)[:, 0]
         ckv[s, j] = M.fp4_qdq(lk, 16, "e4m3")[0]
@@ -283,7 +283,7 @@ def _index_score_cost(a, ins, outs):
     ql, F = ins[2][0]
     ih, d, ratio = a["ih"], a["d"], a["ratio"]
     L = max(1, (a.get("kv_len", 1) if not a.get("chunk") else a.get("prefix", 0) + n) // ratio)
-    keys = L if not a.get("chunk") else L
+    keys = L
     rows = n
     return rl.OpCost("ds_index_score", 2.0 * n * ql * F + 2.0 * n * D * ih + 2.0 * rows * ih * keys * d, [
         rl.Transfer("x, qr", B[dt] * n * (D + ql)),
@@ -368,7 +368,7 @@ def _attn_ref(a, ins, outs):
             continue  # a chunk's padded rows: 0 (nothing reads them)
         keys = _window_keys(ring, kv_new, pos, slots, nvalid, r, W)
         if ckv is not None:
-            sel = np.nonzero(idx[r])[0] if a.get("chunk") else idx[r][idx[r] >= 0]  # chunk: a selection mask
+            sel = np.nonzero(idx[r])[0] if a.get("chunk") else idx[r][idx[r] >= 0]  # ty: ignore[not-subscriptable]  # chunk: a selection mask
             keys = np.concatenate([keys, np.asarray(ckv[int(slots[r]), sel], F32)], 0)
         out[r] = M.sparse_attn_rows(q[r], keys, np.ones(keys.shape[0], bool), sink, scale)
     return [out]
@@ -602,7 +602,7 @@ def _hc_part_ref(a, ins, outs):
 
 
 def _hc_part_cost(a, ins, outs):
-    (n, hc, D), dt = ins[0]
+    (n, _hc, _D), dt = ins[0]
     mix, k = ins[1][0]
     return rl.OpCost("ds_hc_mix_part", 2.0 * n * mix * k, [
         rl.Transfer("x slice", B[dt] * n * k), rl.Transfer("hc_fn slice", _wbytes(ins[1]), mandatory=True),

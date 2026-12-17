@@ -18,7 +18,7 @@ SRC = ROOT / "rust/usmith-serve/src"
 
 def _rust_names(path, const):
     s = (SRC / path).read_text()
-    body = re.search(rf"pub const {const}: \[&str; \d+\] = \[(.*?)\];", s, re.DOTALL).group(1)
+    body = re.search(rf"pub const {const}: \[&str; \d+\] = \[(.*?)\];", s, re.DOTALL).group(1)  # ty: ignore[missing-union-attribute]
     names = re.findall(r'"([^"]+)"', body)
     if "ENGRAM_IDS" in body:
         names.append("engram_ids")

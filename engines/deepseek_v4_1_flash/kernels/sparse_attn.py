@@ -43,7 +43,7 @@ def ds_sparse_attn_decode(q, kv_new, ring, sink, pos, slots, ckv=None, idx=None,
     S, W, _ = ring.shape
     assert hq == 1 and W == P
     comp = ckv is not None
-    K = idx.shape[1] if comp else 0
+    K = idx.shape[1] if comp else 0  # ty: ignore[missing-union-attribute]
     C = ckv.shape[1] if comp else 0
     NT = 1 + K // P  # key tiles: ring, then compressed
     scale = float(d) ** -0.5
@@ -92,7 +92,7 @@ def ds_sparse_attn_decode(q, kv_new, ring, sink, pos, slots, ckv=None, idx=None,
         KT = K // P
         if KT:  # compressed layer
             ixa = nl.ndarray((P, KT), dtype=nl.int32, buffer=nl.sbuf, name=nm(f"{g}_ixa"))
-            nisa.dma_copy(dst=ixa, src=idx.ap(pattern=[[KT, P], [1, KT]], offset=r * K))  # dma-lint: budget=32 (one per row)
+            nisa.dma_copy(dst=ixa, src=idx.ap(pattern=[[KT, P], [1, KT]], offset=r * K))  # ty: ignore[missing-union-attribute]  # dma-lint: budget=32 (one per row)
             sf = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf, name=nm(f"{g}_sf"))
             nisa.dma_copy(dst=sf, src=slots.ap(pattern=[[0, P], [1, 1]], offset=r))
             sff = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_sff"))
@@ -106,7 +106,7 @@ def ds_sparse_attn_decode(q, kv_new, ring, sink, pos, slots, ckv=None, idx=None,
             nisa.scalar_tensor_tensor(dst=xf, data=sff, op0=nl.multiply, operand0=float(C), op1=nl.add, operand1=xf)
             gi = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf, name=nm(f"{g}_gi{t}"))
             nisa.tensor_copy(dst=gi, src=xf)
-            kc = nl.ndarray((P, d), dtype=ckv.dtype, buffer=nl.sbuf, name=nm(f"{g}_kc{t}"))
+            kc = nl.ndarray((P, d), dtype=ckv.dtype, buffer=nl.sbuf, name=nm(f"{g}_kc{t}"))  # ty: ignore[missing-union-attribute]
             nisa.dma_copy(dst=kc, src=ckv_flat.ap(pattern=[[d, P], [1, d]], offset=0, vector_offset=gi,
                                                   indirect_dim=0), dge_mode=nisa.dge_mode.swdge)
             kcf = nl.ndarray((P, d), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_kcf{t}"))
@@ -181,7 +181,7 @@ def ds_sparse_attn_chunk(q, kv_new, ring, sink, pos, slots, nvalid, ckv=None, se
     All of a row tile's keys go in one softmax row [128, W + 256 + Lc] (fp32); scores q K^T on the PE in
     bf16 (inputs are bf16) with K^T built once per kernel; P V in fp32 with P^T by PE transposes."""
     n, hq, d = q.shape
-    S, W, _ = ring.shape
+    _S, W, _ = ring.shape
     assert hq == 1 and W == P and d % P == 0
     comp = ckv is not None
     Lc = ckv.shape[1] if comp else 0
@@ -276,7 +276,7 @@ def ds_sparse_attn_chunk(q, kv_new, ring, sink, pos, slots, nvalid, ckv=None, se
                 nisa.tensor_tensor(ok, ok, lo, nl.multiply)
             else:
                 mi = nl.ndarray((tt, wdt), dtype=nl.int32, buffer=nl.sbuf, name=nm(f"{g}_mi{si}"))
-                nisa.dma_copy(dst=mi, src=sel[r0:r0 + tt, k0:k0 + wdt])
+                nisa.dma_copy(dst=mi, src=sel[r0:r0 + tt, k0:k0 + wdt])  # ty: ignore[not-subscriptable]
                 nisa.tensor_copy(dst=ok, src=mi)
             # masked = score * scale + (ok - 1) * 30000
             nisa.tensor_scalar(ok, ok, op0=nl.subtract, operand0=1.0, op1=nl.multiply, operand1=-NEG)
@@ -308,7 +308,7 @@ def ds_sparse_attn_chunk(q, kv_new, ring, sink, pos, slots, nvalid, ckv=None, se
                 else:
                     kn = nl.ndarray((bw, d), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_kn{si}_{b0}"))
                     src = kv_new[k0 + b0:k0 + b0 + bw, 0:d] if kind == "rows" else \
-                        ckv.ap(pattern=[[d, bw], [1, d]], offset=(k0 + b0) * d, scalar_offset=sl[0:1, 0:1])
+                        ckv.ap(pattern=[[d, bw], [1, d]], offset=(k0 + b0) * d, scalar_offset=sl[0:1, 0:1])  # ty: ignore[missing-union-attribute]
                     nisa.dma_copy(dst=kn, src=src)
                 pt = nl.ndarray((bw, tt), dtype=nl.float32, buffer=nl.psum, name=nm(f"{g}_pt{si}_{b0}"))
                 nisa.nc_transpose(dst=pt, data=row[0:tt, c0 + b0:c0 + b0 + bw])

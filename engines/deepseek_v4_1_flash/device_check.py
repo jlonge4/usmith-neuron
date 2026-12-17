@@ -80,7 +80,7 @@ def _engram_ids(ckpt_dir, tokens):
     known = set(G.ModelArgs.__dataclass_fields__)
     args = G.ModelArgs(**{k: v for k, v in cfgj.items() if k in known}, max_batch_size=1,
                        max_seq_len=len(tokens) + 8)
-    h = E.NgramHashState(args, E.EngramLayout.from_args(args), AutoTokenizer.from_pretrained(str(ckpt_dir)))
+    h = E.NgramHashState(args, E.EngramLayout.from_args(args), AutoTokenizer.from_pretrained(str(ckpt_dir)))  # ty: ignore[invalid-argument-type]
     with torch.inference_mode():
         return h(torch.as_tensor(tokens[None].astype(np.int64)), 0)[0].numpy().astype(np.int32)
 
@@ -219,7 +219,7 @@ def compare(a):
                 continue
             d = np.fromfile(fp, _np_dtype(t.dtype)).astype(F32).reshape(-1)
             e = np.asarray(envs[0][name], F32).reshape(-1)
-            row.setdefault("exposed", {})[name] = {
+            row.setdefault("exposed", {})[name] = {  # ty: ignore[no-matching-overload]
                 "rel_l2": float(np.linalg.norm(d - e) / max(np.linalg.norm(e), 1e-30)),
                 "dev_nonzero": int(np.count_nonzero(d)), "dev_l2": float(np.linalg.norm(d))}
         rows.append(row)
@@ -231,7 +231,7 @@ def compare(a):
             "dev_logits_zero_steps": int(sum(r["dev_logits_nonzero"] == 0 for r in rows))}
     ex = {}
     for r in rows:  # per exposed tensor: first step and count of steps with rel_l2 > 0.05
-        for n, v in r.get("exposed", {}).items():
+        for n, v in r.get("exposed", {}).items():  # ty: ignore[missing-union-attribute]
             q = ex.setdefault(n, {"bad_steps": 0, "first_bad": None, "zero_steps": 0})
             if v["rel_l2"] > 0.05:
                 q["bad_steps"] += 1

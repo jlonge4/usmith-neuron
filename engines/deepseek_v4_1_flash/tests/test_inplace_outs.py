@@ -15,7 +15,8 @@ from engines.deepseek_v4_1_flash.kernels.hc_mix import ds_hc_mix
 from engines.deepseek_v4_1_flash.kernels.linear import ds_linear
 from engines.deepseek_v4_1_flash.kernels.norm_router import ds_rmsnorm, ds_router
 from engines.deepseek_v4_1_flash.kernels.sparse_attn import ds_sparse_attn_decode
-from engines.deepseek_v4_1_flash.tests.test_nki_experts import E, K as EK, _weights
+from engines.deepseek_v4_1_flash.tests.test_nki_experts import E, _weights
+from engines.deepseek_v4_1_flash.tests.test_nki_experts import K as EK
 from engines.deepseek_v4_1_flash.tests.test_nki_sparse_attn import _case
 
 BF = ml_dtypes.bfloat16

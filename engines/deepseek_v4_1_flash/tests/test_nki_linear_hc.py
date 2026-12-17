@@ -23,7 +23,7 @@ SHAPES = {
 }
 
 
-@pytest.mark.parametrize("name", [k for k, v in SHAPES.items() if v])
+@pytest.mark.parametrize("name", [k for k, v in SHAPES.items() if v])  # ty: ignore[redundant-condition]
 @pytest.mark.parametrize("n", [1, 32, 200])
 def test_linear(name, n):
     K, N, wd = SHAPES[name]
@@ -36,7 +36,7 @@ def test_linear(name, n):
     assert rel < 5e-3, rel
 
 
-@pytest.mark.parametrize("name", [k for k, v in SHAPES.items() if v])
+@pytest.mark.parametrize("name", [k for k, v in SHAPES.items() if v])  # ty: ignore[redundant-condition]
 @pytest.mark.parametrize("n", [1, 32])
 def test_linear_two_core_grid(name, n, monkeypatch):
     """Launched as a 2-program grid (one per LNC2 physical core) with USMITH_CORE_SPLIT=1 the decode linear

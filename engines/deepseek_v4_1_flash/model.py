@@ -17,6 +17,8 @@ fp32 for the hc projections and the compressor pooling of ratio > 1 (as the refe
 """
 from __future__ import annotations
 
+from typing import Any
+
 from usmith.graph.ir import Program
 
 from . import ref_kernels  # noqa: F401  (registers the kernels)
@@ -29,7 +31,7 @@ from .ref_math import layer_rope
 #     wo_b (all-reduce of z inside the o-group, then the rank's rows of wo_b)
 #   attn_dp: attention data parallel over this many groups (attention TP = tp / attn_dp)
 #   hc_dtype: fp32 (reference) or bf16
-DEFAULT_OPTS = {"shard": frozenset(), "attn_dp": 1, "hc_dtype": "fp32", "cache_dtype": None, "ar_wire": None,
+DEFAULT_OPTS: dict[str, Any] = {"shard": frozenset(), "attn_dp": 1, "hc_dtype": "fp32", "cache_dtype": None, "ar_wire": None,
                 "lin_dtype": "fp8", "engram_dtype": "fp8", "expert_scale": False}
 # the checkpoint's dense fp8 linears (128 x 128 block scales); lin_dtype=bf16 holds them dequantized
 FP8_LINEARS = ("wq_a", "wq_b", "wkv", "wo_b", "i_wq", "s_w13", "s_w2", "e_wkv")
@@ -52,9 +54,9 @@ def _lin(p, x, w: str, name: str, label: str, **kw):
     return p.call("linear", [x, w], name=name, label=label, **kw)
 
 
-def opts_from(s: str | None) -> dict:
+def opts_from(s: str | None) -> dict[str, Any]:
     """``"shard=hc+wq_a+wkv,attn_dp=8,hc_dtype=bf16"`` -> options dict."""
-    o = dict(DEFAULT_OPTS)
+    o: dict[str, Any] = dict(DEFAULT_OPTS)
     for part in (s or "").split(","):
         if not part.strip():
             continue
@@ -181,12 +183,12 @@ def declare(p: Program, cfg: DSV41Config, lay, slots: int, rank: int = 0, o=None
     return sh
 
 
-def _rope_attrs(cfg, i):
+def _rope_attrs(cfg, i) -> dict[str, Any]:
     return {"freqs": tuple(float(f) for f in layer_rope(cfg, i)), "rd": cfg.rope_dim}
 
 
 def _hc_mix(p, cfg, lay, o, h, L, which, N, rank):
-    hcm = {"iters": cfg.hc_iters, "hc_eps": cfg.hc_eps, "eps": cfg.eps}
+    hcm: dict[str, Any] = {"iters": cfg.hc_iters, "hc_eps": cfg.hc_eps, "eps": cfg.eps}
     fn, sc, base = f"{L}.hc_{which}_fn", f"{L}.hc_{which}_scale", f"{L}.hc_{which}_base"
     if "hc" in o["shard"] and lay.tp > 1:
         k = cfg.hc * cfg.dim // lay.tp
@@ -217,7 +219,7 @@ def _layer(p: Program, cfg: DSV41Config, lay, i: int, h: str, pre: str, n: int, 
     def N(s):
         return f"{L}.{tag}{s}"
 
-    ctx = {"chunk": chunk}
+    ctx: dict[str, Any] = {"chunk": chunk}
     # ---- engram (before the block)
     if i in cfg.engram_layers:
         k = cfg.engram_layers.index(i)
@@ -262,7 +264,7 @@ def _layer(p: Program, cfg: DSV41Config, lay, i: int, h: str, pre: str, n: int, 
                 ws = [f"{L}.c_wkv"] + ([f"{L}.c_wgate"] if r > 1 else [])
                 projs = [_col_linear(p, x, w, N(f"c_proj{j}"), "compress_proj", at, True) for j, w in enumerate(ws)]
                 reads = projs + [f"{L}.c_norm"]
-                pa = {"proj_in": True}
+                pa: dict[str, Any] = {"proj_in": True}
             else:
                 reads = [x, f"{L}.c_wkv"] + ([f"{L}.c_wgate"] if r > 1 else []) + [f"{L}.c_norm"]
                 pa = {}
@@ -280,7 +282,7 @@ def _layer(p: Program, cfg: DSV41Config, lay, i: int, h: str, pre: str, n: int, 
                 (sc,) = p.call("all_reduce", [sc], name=N("i_ar"), world=at)
             sel_in = [sc, aio["pos"]]
             # a chunk selects into a mask [n, Lc] (1 = attend), which chunk sparse attention reads densely
-            sa_ = {"ratio": r, "topk": cfg.index_topk, **({"chunk": True} if chunk else {})}
+            sa_: dict[str, Any] = {"ratio": r, "topk": cfg.index_topk, **({"chunk": True} if chunk else {})}
             if cfg.uses_candidates(i):
                 sel_in.append(shared["cand"])
                 sa_["uses_cand"] = True

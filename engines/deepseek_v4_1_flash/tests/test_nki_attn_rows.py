@@ -8,11 +8,15 @@ import ml_dtypes
 from engines.deepseek_v4_1_flash import ref_kernels  # noqa: F401  (registers the ds_* refs)
 from engines.deepseek_v4_1_flash import ref_math as M
 from engines.deepseek_v4_1_flash.config import DSV41_FLASH as C
-from engines.deepseek_v4_1_flash.kernels.attn_rows import ds_kv_new, ds_o_post, ds_rope_heads
+from engines.deepseek_v4_1_flash.kernels.attn_rows import (
+    ds_kv_new,
+    ds_o_post,
+    ds_rope_heads,
+)
 from usmith.kernels.registry import get
 
 BF = ml_dtypes.bfloat16
-D, RD = C.head_dim, C.rope_dim
+D = C.head_dim
 LAYER = 2  # a compressed layer (YaRN rotary frequencies)
 
 

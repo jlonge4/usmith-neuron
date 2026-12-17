@@ -129,8 +129,8 @@ def attribute(profile_dir, prog, ent, which=None, top=3):
 
 
 def report(res) -> str:
-    L = [f"execution {res['execution']}: device {res['device_us']:.1f} us, entitled {res['floor_us']:.1f} us "
-         f"({res['device_us'] / res['floor_us']:.1f}x); start barrier {res['barrier_us']:.1f} us", "",
+    L = [(f"execution {res['execution']}: device {res['device_us']:.1f} us, entitled {res['floor_us']:.1f} us "
+         f"({res['device_us'] / res['floor_us']:.1f}x); start barrier {res['barrier_us']:.1f} us"), "",
          f"{'region':58} {'span us':>9} {'floor us':>9} {'x':>6}  busiest (file engine: busy us)"]
     for r in res["regions"]:
         x = r["span_us"] / r["floor_us"] if r["floor_us"] else float("nan")

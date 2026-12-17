@@ -69,7 +69,7 @@ class Worker:
                 raise ValueError(f"row {k}{sfx}: slot {slots[k]} at position {pos[k]} holds {len(h)} tokens")
             h.append(int(toks[k]))
             if self.n_e:
-                eid[k] = L.engram_ids(self.model, h)[pos[k]]
+                eid[k] = L.engram_ids(self.model, h)[pos[k]]  # ty: ignore[not-subscriptable]
         nvalid = max((k + 1 for k in range(n) if real[k]), default=0)
         return {f"tokens{sfx}": toks, f"positions{sfx}": pos, f"slots{sfx}": np.asarray(slots, np.int32),
                 f"nvalid{sfx}": np.array([nvalid], np.int32), f"engram_ids{sfx}": eid,

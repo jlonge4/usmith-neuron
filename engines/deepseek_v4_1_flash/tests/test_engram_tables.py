@@ -16,8 +16,8 @@ VEC = ROOT / "rust/usmith-serve/tests/engram"
 
 def _gen():
     spec = importlib.util.spec_from_file_location("gen_vectors", VEC / "gen_vectors.py")
-    m = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(m)
+    m = importlib.util.module_from_spec(spec)  # ty: ignore[invalid-argument-type]
+    spec.loader.exec_module(m)  # ty: ignore[missing-union-attribute]
     return m
 
 

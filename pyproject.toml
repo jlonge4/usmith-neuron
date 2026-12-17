@@ -36,6 +36,7 @@ allowed-unresolved-imports = [
     "ml_dtypes",
     "torch", "torch.**", "tokenizers", "safetensors", "safetensors.**",
     "transformers", "transformers.**", "tiktoken", "tiktoken.**", "PIL", "PIL.**", "torchvision", "torchvision.**", "datasets", "matplotlib", "matplotlib.**",
+    "sympy", "pandas", "pyarrow", "pyarrow.**",
 ]
 
 [tool.ty.rules]

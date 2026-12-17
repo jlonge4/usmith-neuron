@@ -89,7 +89,7 @@ def _compile_only():
     def compile_neff(bir, compile_opts, inputs, executor=None):
         d._compile_bir_to_neff(bir, compile_opts, d._tensor_inputs(inputs))
 
-    ex.run_from_bir = compile_neff
+    ex.run_from_bir = compile_neff  # ty: ignore[missing-attribute]
 
 
 def main(argv=None):
@@ -131,9 +131,9 @@ def main(argv=None):
         os.environ.setdefault("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
         os.environ["NKI_ARTIFACTS_DIR"] = str(out.resolve())
         spec = importlib.util.spec_from_file_location(f"dsv41_{fn}", out / "step.py")
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = mod
-        spec.loader.exec_module(mod)
+        mod = importlib.util.module_from_spec(spec)  # ty: ignore[invalid-argument-type]
+        sys.modules[spec.name] = mod  # ty: ignore[missing-union-attribute]
+        spec.loader.exec_module(mod)  # ty: ignore[missing-union-attribute]
         params = [t for t in p.tensors.values() if t.kind in ("input", "weight", "state")]
         args = {ident(t.name): _array(t) for t in params}
         import nki

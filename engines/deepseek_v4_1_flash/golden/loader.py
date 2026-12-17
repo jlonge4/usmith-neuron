@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 from contextlib import contextmanager
+from typing import Any
 
 import numpy as np
 import torch
@@ -40,7 +41,7 @@ def _fake_token_map(n_vocab: int, n_compressed: int):
 def golden_args(cfg: DSV41Config, max_seq_len: int, max_batch_size: int = 1, engram_vocab_size: int = 50,
                 compressed_vocab: int | None = None):
     """ModelArgs for ``cfg`` and the cfg with ``engram_rows`` set to the golden's table sizes."""
-    extra = {"max_batch_size": max_batch_size, "max_seq_len": max_seq_len, "temperature": 0.0, "vision_n_layers": 0,
+    extra: dict[str, Any] = {"max_batch_size": max_batch_size, "max_seq_len": max_seq_len, "temperature": 0.0, "vision_n_layers": 0,
              "engram_vocab_size": engram_vocab_size,
              "engram_compressed_vocab_size": compressed_vocab or max(3, cfg.vocab // 2), "engram_pad_id": 2}
     args = G.ModelArgs(**{**cfg.to_args(), **extra})

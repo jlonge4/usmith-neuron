@@ -26,7 +26,7 @@ def _compile_instead_of_simulate(request, monkeypatch):
     def compile_kernel(kernel):
         def run(*args, **kwargs):
             name = tid
-            art = os.path.join(COMPILE_DIR, name)
+            art = os.path.join(COMPILE_DIR, name)  # ty: ignore[no-matching-overload]
             os.makedirs(art, exist_ok=True)
             os.environ["NKI_ARTIFACTS_DIR"] = art
             t0, result = time.time(), "executed"
@@ -40,7 +40,7 @@ def _compile_instead_of_simulate(request, monkeypatch):
             rec = {"case": name, "kernel": getattr(kernel, "__name__", str(kernel)), "result": result,
                    "wall_s": round(time.time() - t0, 2),
                    "neff_bytes": os.path.getsize(neff) if os.path.exists(neff) else None}
-            with open(os.path.join(COMPILE_DIR, name + ".json"), "w") as f:
+            with open(os.path.join(COMPILE_DIR, name + ".json"), "w") as f:  # ty: ignore[no-matching-overload]
                 json.dump(rec, f, indent=2)
             if rec["neff_bytes"]:
                 pytest.skip(f"compiled ({rec['neff_bytes']} B NEFF)")

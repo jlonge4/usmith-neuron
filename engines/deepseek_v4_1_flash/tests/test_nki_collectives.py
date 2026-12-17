@@ -7,9 +7,16 @@ import numpy as np
 import pytest
 
 nki = pytest.importorskip("nki", reason="needs NKI (the Neuron SDK, or the NKI CPU simulator)")
+if not hasattr(nki, "multi_rank_simulate"):
+    pytest.skip("this NKI build has no multi_rank_simulate (run on a Neuron host)", allow_module_level=True)
 import ml_dtypes
 
-from engines.deepseek_v4_1_flash.kernels.collectives import ds_all_gather, ds_all_gather_sb, ds_all_reduce, ds_reduce_scatter
+from engines.deepseek_v4_1_flash.kernels.collectives import (
+    ds_all_gather,
+    ds_all_gather_sb,
+    ds_all_reduce,
+    ds_reduce_scatter,
+)
 
 BF = ml_dtypes.bfloat16
 TP = 64

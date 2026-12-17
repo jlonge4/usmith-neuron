@@ -42,14 +42,14 @@ def test_dense_block_dequant():
     rng = np.random.default_rng(1)
 
     class CK(dict):
-        def get(self, k):
+        def get(self, k):  # ty: ignore[incompatible-method-override]
             return self[k]
 
     w = torch.from_numpy(rng.standard_normal((64, 96)).astype(np.float32) * 8).to(torch.float8_e4m3fn)
     s = _e8m0(rng, (2, 3))
     ck = CK({"a.weight": w, "a.scale": s})
     ref = w.float() * s.float().repeat_interleave(32, 0).repeat_interleave(32, 1)
-    np.testing.assert_array_equal(X.dense(ck, "a"), ref.numpy())
+    np.testing.assert_array_equal(X.dense(ck, "a"), ref.numpy())  # ty: ignore[invalid-argument-type]
     bf = ref.to(torch.bfloat16).float().numpy()
     np.testing.assert_array_equal(bf, ref.numpy())  # e4m3fn times 2^k is exact in bf16
 

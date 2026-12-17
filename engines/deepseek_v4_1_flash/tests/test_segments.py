@@ -113,7 +113,7 @@ def test_bind_renames_onto_each_segment():
 
 
 def test_segment_of_unknown_layer_fails():
-    model, _, cfg = L.build_golden(H.CFG_A, 0)
+    _model, _, cfg = L.build_golden(H.CFG_A, 0)
     p = H.programs(cfg, H.env_opts())[("decode", 1)]
     with pytest.raises(ValueError):
         S.split(p, [[0], [1]])
