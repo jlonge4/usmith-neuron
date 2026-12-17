@@ -43,6 +43,48 @@ pub const ENGINE_INPUTS: [&str; 9] = [
 /// The step input a program reads for engine input `name`: a prefill step's `block_table` and
 /// `state_slot` go to the decode program's `block_tables` / `state_slots` when the program has only
 /// those (prefill:1 runs the decode NEFF).
+/// The bytes last written to each step input of one program. Step inputs are written only by the host
+/// (a NEFF output never binds to one), so an input whose new bytes equal the last write can be skipped.
+/// `USMITH_INPUT_CACHE=0` writes every input every step.
+#[derive(Default)]
+pub struct InputCache {
+    last: HashMap<String, Vec<u8>>,
+    off: bool,
+}
+
+impl InputCache {
+    pub fn new() -> Self {
+        InputCache {
+            last: HashMap::new(),
+            off: std::env::var("USMITH_INPUT_CACHE").as_deref() == Ok("0"),
+        }
+    }
+
+    /// True (and remembered) when `bytes` differ from the last write of `key`.
+    pub fn changed(&mut self, key: &str, bytes: &[u8]) -> bool {
+        if self.off {
+            return true;
+        }
+        match self.last.get_mut(key) {
+            Some(v) if v.as_slice() == bytes => false,
+            Some(v) => {
+                v.clear();
+                v.extend_from_slice(bytes);
+                true
+            }
+            None => {
+                self.last.insert(key.to_string(), bytes.to_vec());
+                true
+            }
+        }
+    }
+
+    /// Forget every write (after a failed write: the device may hold neither the old nor the new bytes).
+    pub fn clear(&mut self) {
+        self.last.clear();
+    }
+}
+
 pub fn input_key(name: &str, has: impl Fn(&str) -> bool) -> &str {
     match name {
         "block_table" if !has("block_table") => "block_tables",
@@ -444,6 +486,23 @@ pub fn step_input_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_cache_skips_repeated_bytes_and_clears() {
+        let mut c = InputCache::default();
+        assert!(c.changed("slots", &[1, 0, 0, 0]));
+        assert!(!c.changed("slots", &[1, 0, 0, 0]));
+        assert!(c.changed("slots", &[2, 0, 0, 0]));
+        assert!(!c.changed("slots", &[2, 0, 0, 0]));
+        assert!(c.changed("nvalid", &[2, 0, 0, 0]));
+        c.clear();
+        assert!(c.changed("slots", &[2, 0, 0, 0]));
+        let mut off = InputCache {
+            off: true,
+            ..Default::default()
+        };
+        assert!(off.changed("x", &[0]) && off.changed("x", &[0]));
+    }
 
     #[test]
     fn state_slot_inputs_and_slot_count() {

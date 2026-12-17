@@ -49,7 +49,10 @@
 //! from one thread instead; `USMITH_SCOPED_THREADS=1` restores a scoped thread per
 //! rank per call),
 //! synchronous `nrt_execute` (nrt_async.h next), and host-written inputs every
-//! step (device-side token feedback next).
+//! step (device-side token feedback next). Each rank writes its own step inputs, and zeroes its own
+//! `seq_state` rows on admission, on its pool thread; an input whose bytes equal the program's last write
+//! is skipped (`staged::InputCache`, `USMITH_INPUT_CACHE=0` writes all). `USMITH_STEP_TRACE=1` prints the
+//! write / execute / read split of every step to stderr.
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
@@ -60,9 +63,9 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use super::mm_io::{self, MM_INPUTS, RopeTables};
-use super::pool::{Job, RankPool};
+use super::pool::{Job, RankPool, each_rank, first_error};
 use super::slot_rows::{NEXT_TOKENS_DEC, SLOT_ROW_INPUTS, SlotRows};
-use super::staged::{self, NEXT_TOKENS, Plan, ProgramSpec, Target};
+use super::staged::{self, InputCache, NEXT_TOKENS, Plan, ProgramSpec, Target};
 use super::{Executor, Phase, StepInputs};
 use crate::config::{Layout, MmSpec, ModelInfo};
 use crate::mm::EncoderInputs;
@@ -522,6 +525,8 @@ struct Program {
     inputs: Vec<HashMap<String, DevTensor>>,
     acts: Vec<HashMap<String, DevTensor>>,
     paged_kv: Option<staged::PagedKv>,
+    /// The last bytes written to each step input (the same on every rank); unchanged inputs are skipped.
+    cache: InputCache,
 }
 
 pub struct NrtExecutor {
@@ -542,6 +547,8 @@ pub struct NrtExecutor {
     vision: Option<Vision>,
     /// State-slot step inputs (manifest `slot_rows`).
     slot_rows: Option<SlotRows>,
+    /// USMITH_STEP_TRACE=1: one stderr line per step with the input-write, execute and read times.
+    trace: bool,
     _resident: Vec<HashMap<String, DevTensor>>,
 }
 
@@ -562,6 +569,7 @@ fn load_program(
         inputs: (0..tp).map(|_| HashMap::new()).collect(),
         acts: (0..tp).map(|_| HashMap::new()).collect(),
         paged_kv: plan.paged_kv.clone(),
+        cache: InputCache::new(),
     };
     for (ci, call) in plan.calls.iter().enumerate() {
         let what = || format!("{key} call {ci} ({})", call.neff);
@@ -831,6 +839,7 @@ impl NrtExecutor {
                 enc_cache,
                 vision,
                 slot_rows,
+                trace: std::env::var("USMITH_STEP_TRACE").as_deref() == Ok("1"),
                 _resident: resident,
             },
             info,
@@ -848,12 +857,23 @@ impl Executor for NrtExecutor {
             if slot < 0 || slot as usize >= self.state_slots {
                 bail!("state slot {slot} out of range (manifest has {})", self.state_slots);
             }
-            for res in &self._resident {
-                for (name, row) in &self.seq_state {
-                    res[name].write(&self.zeros[..*row], slot as usize * row)?;
+        }
+        // Every rank zeroes its own rows on its pool thread (DeepSeek-V4.1: 54 tensors, 31 MB per slot per
+        // rank, 2 GB over 64 ranks; one thread wrote them all, one rank after another).
+        let (res, seq, zeros) = (&self._resident, &self.seq_state, &self.zeros);
+        let zero_rank = |r: usize| -> Result<()> {
+            for &slot in slots {
+                for (name, row) in seq {
+                    res[r][name]
+                        .write(&zeros[..*row], slot as usize * row)
+                        .with_context(|| format!("zero {name} slot {slot}"))?;
                 }
             }
-            if let Some(sr) = &mut self.slot_rows {
+            Ok(())
+        };
+        first_error(each_rank(self.pool.as_ref(), res.len(), &zero_rank))?;
+        if let Some(sr) = &mut self.slot_rows {
+            for &slot in slots {
                 sr.reset(slot);
             }
         }
@@ -918,7 +938,8 @@ impl Executor for NrtExecutor {
                 .map(|(n, b)| (n.to_string(), b))
                 .collect(),
         };
-        let p = &self.programs[i];
+        let t_w = std::time::Instant::now();
+        let p = &mut self.programs[i];
         let mm_bytes = if MM_INPUTS.iter().any(|n| p.inputs[0].contains_key(*n)) {
             let what = || format!("{}:{bucket} reads the image inputs", phase.as_str());
             let rope_pos = inputs
@@ -929,41 +950,67 @@ impl Executor for NrtExecutor {
         } else {
             Vec::new()
         };
-        for ins in &p.inputs {
-            for (name, b) in &bytes {
-                let key = staged::input_key(name, |n| ins.contains_key(n));
-                if let Some(t) = ins.get(key) {
-                    if t.size() != b.len() {
-                        bail!("step input {key}: {} bytes, NEFF expects {}", b.len(), t.size());
-                    }
-                    t.write(b, 0)?;
-                }
-            }
-            for (name, b) in &mm_bytes {
-                if let Some(t) = ins.get(*name) {
-                    if t.size() != b.len() {
-                        bail!("step input {name}: {} bytes, NEFF expects {}", b.len(), t.size());
-                    }
-                    t.write(b, 0)?;
-                }
-            }
-            for n in MM_INPUTS {
-                if ins.contains_key(n) && !mm_bytes.iter().any(|(k, _)| *k == n) {
-                    bail!("{}:{bucket} reads {n}, the step has none", phase.as_str());
-                }
-            }
-            if let Some(t) = ins.get(PLE_ROWS) {
-                let rows = inputs
-                    .ple_rows
-                    .with_context(|| format!("{}:{bucket} reads {PLE_ROWS}, the step has none", phase.as_str()))?;
-                // bf16 bits as little-endian bytes (the host is little-endian, as the i32 inputs)
-                let b = unsafe { std::slice::from_raw_parts(rows.as_ptr().cast::<u8>(), rows.len() * 2) };
+        // The writes of this step: (input name, bytes), the same on every rank (every rank's program has
+        // the same inputs).
+        let ins = &p.inputs[0];
+        let mut writes: Vec<(String, &[u8])> = Vec::new();
+        for (name, b) in &bytes {
+            let key = staged::input_key(name, |n| ins.contains_key(n));
+            if let Some(t) = ins.get(key) {
                 if t.size() != b.len() {
-                    bail!("step input {PLE_ROWS}: {} bytes, NEFF expects {}", b.len(), t.size());
+                    bail!("step input {key}: {} bytes, NEFF expects {}", b.len(), t.size());
                 }
-                t.write(b, 0)?;
+                writes.push((key.to_string(), b));
             }
         }
+        for (name, b) in &mm_bytes {
+            if let Some(t) = ins.get(*name) {
+                if t.size() != b.len() {
+                    bail!("step input {name}: {} bytes, NEFF expects {}", b.len(), t.size());
+                }
+                writes.push((name.to_string(), b));
+            }
+        }
+        for n in MM_INPUTS {
+            if ins.contains_key(n) && !mm_bytes.iter().any(|(k, _)| *k == n) {
+                bail!("{}:{bucket} reads {n}, the step has none", phase.as_str());
+            }
+        }
+        if let Some(t) = ins.get(PLE_ROWS) {
+            let rows = inputs
+                .ple_rows
+                .with_context(|| format!("{}:{bucket} reads {PLE_ROWS}, the step has none", phase.as_str()))?;
+            // bf16 bits as little-endian bytes (the host is little-endian, as the i32 inputs)
+            let b = unsafe { std::slice::from_raw_parts(rows.as_ptr().cast::<u8>(), rows.len() * 2) };
+            if t.size() != b.len() {
+                bail!("step input {PLE_ROWS}: {} bytes, NEFF expects {}", b.len(), t.size());
+            }
+            writes.push((PLE_ROWS.to_string(), b));
+        }
+        let n_all = writes.len();
+        writes.retain(|(k, b)| p.cache.changed(k, b));
+        // Each rank writes its own inputs on its pool thread (one thread wrote ranks x inputs in turn).
+        let (per_rank_ins, w) = (&p.inputs, &writes);
+        let write_rank = |r: usize| -> Result<()> {
+            for (k, b) in w {
+                per_rank_ins[r]
+                    .get(k)
+                    .with_context(|| format!("rank {r} has no step input {k}"))?
+                    .write(b, 0)
+                    .with_context(|| format!("step input {k}"))?;
+            }
+            Ok(())
+        };
+        if !writes.is_empty()
+            && let Err(e) = first_error(each_rank(self.pool.as_ref(), per_rank_ins.len(), &write_rank))
+        {
+            p.cache.clear();
+            return Err(e);
+        }
+        let n_written = writes.len();
+        drop(writes);
+        let p = &self.programs[i];
+        let t_x = std::time::Instant::now();
         for (ci, ranks) in p.calls.iter().enumerate() {
             self.exec_ranks(ranks)
                 .with_context(|| format!("{}:{bucket} call {ci}", phase.as_str()))?;
@@ -976,14 +1023,31 @@ impl Executor for NrtExecutor {
             t.read(buf, 0)?;
             Ok(v)
         };
+        let t_r = std::time::Instant::now();
         let out = &p.acts[0][NEXT_TOKENS];
-        if let Some(dec) = p.acts[0].get(NEXT_TOKENS_DEC) {
+        let v = if let Some(dec) = p.acts[0].get(NEXT_TOKENS_DEC) {
             // state-slot mixed program: the chunk's token, then one per decode row
             let mut v = read(out, 1)?;
             v.extend(read(dec, (dec.size / 4).min(bucket))?);
-            return Ok(v);
+            v
+        } else {
+            read(out, (out.size / 4).min(bucket))?
+        };
+        if self.trace {
+            let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1e6;
+            let end = std::time::Instant::now();
+            eprintln!(
+                "step {}:{bucket}: write {n_written}/{n_all} inputs x {} ranks {:.0} us, execute {} calls {:.0} us, \
+                 read {:.0} us",
+                phase.as_str(),
+                p.inputs.len(),
+                us(t_w, t_x),
+                p.calls.len(),
+                us(t_x, t_r),
+                us(t_r, end)
+            );
         }
-        read(out, (out.size / 4).min(bucket))
+        Ok(v)
     }
 }
 
