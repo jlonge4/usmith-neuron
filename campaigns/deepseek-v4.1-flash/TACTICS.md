@@ -183,3 +183,123 @@ Optimization log. Append with `usmith tactic add`; never edit past entries.
 - predicted: 22.8 ms vs floor 3.463 ms (6.58x the floor); basis: 40-layer profile (bc2b1d5): ds_rope_cs (step_ops.py:63-104) 0.72 ms wall over 132 calls (4224 one-column memsets 0.35 ms, sin activations, DMAs); decode_1_Lall has 3 distinct (freqs, shift) keys: about -0.7 ms at B1 and B8.
 - lesson: Exact (same values reused). Simulate: three rope calls with two frequency sets compute cos / sin twice and are bit-equal to separate calls; a new trace with other positions recomputes.
 - evidence: `engines/deepseek_v4_1_flash/kernels/step_ops.py`, `engines/deepseek_v4_1_flash/tests/test_inplace_outs.py`
+
+## T026 [kernel] T026 collectives in SBUF by default: every all_gather as SBUF column blocks (ds_all_gather_sb) and every all_reduce as SBUF tiles of <= 128 rows and <= 16 KB per partition (l20.i_ar [1024, 8192] fp32 -> 16 x [128, 4096]); the HBM-to-HBM forms (T009, 788a083) only with USMITH_AG=hbm / USMITH_AR=hbm -- **kept**
+- when: 2026-12-17T03:29:28+00:00, commit `d1c6730`
+- decode_1_L0 device rollout logits rel L2 median (64 steps): 1.0 -> 0.0088 (-99.1%)
+- correctness only (no step-time change): fixes wrong results: with the HBM all_gather rank 0 read all-zero logits and token 0 on every step while every exposed layer-0 intermediate matched (USMITH_EXPOSE=all, step 63: experts rel L2 0.039). A/B at ac838bb: USMITH_AG=sb passes (rel L2 0.0088, argmax 59/64), USMITH_EXPERTS=v1 alone fails (1.0, 1/64). The d1c6730 B8 gate is the first rollout through the multi-row SBUF all-reduce tiles. Step-time cost: with the fp32 decode wire the 16 KB tiles split every [n, 5120] fp32 all-reduce in two (decode 103 -> 188 collectives); d1c6730 timings on a loaded host: B1 28.7, B8 59.8, B32 129.9 ms vs 25.0 / 46.9 / 111.0 at ac838bb + USMITH_AG=sb, retime pending
+- gate: `campaigns/deepseek-v4.1-flash/gates/2026-12-17T032923+0000.json`
+- lesson: HBM-to-HBM collectives inside a step NEFF are not device-proven on LNC2 TP64: multi_rank_simulate passed them. Keep collectives in the forms a device rollout has passed; usmith cclint --flag-hbm checks every program. 256-step gate with the SBUF gather: decode_1_L0 device rollout at ac838bb + USMITH_AG=sb and again at d1c6730, 256 steps vs the reference: logits rel L2 median 0.0079, max 0.0987, argmax and next_tokens 242/256; decode_8_L0 at d1c6730, 1624 row-steps (about 203 of 256 steps before the 900 s compare timeout): rel L2 median 0.0081, max 0.1296, argmax and next_tokens 1551/1624.
+- evidence: `campaigns/deepseek-v4.1-flash/bench/README.md`, `campaigns/deepseek-v4.1-flash/bench/coherence_tp64_pvd_sb.json`, `campaigns/deepseek-v4.1-flash/CHANGELOG.md`, `methodology/hw/trn2.md`, `engines/deepseek_v4_1_flash/kernels/collectives.py`
+
+## T027 [kernel] T011 kept: experts decode h-major down projection with s2 after the matmul (see T011) -- **kept**
+- when: 2026-12-17T03:29:28+00:00
+- decode_32_Lall pool-mode median per step (nrt_time_tp, ms): 173.66 -> 111.0 (-36.1%)
+- predicted: 130.0 ms vs floor 9.98 ms (13.03x the floor); basis: original prediction (T011)
+- gate: `campaigns/deepseek-v4.1-flash/gates/2026-12-17T032923+0000.json`
+- lesson: Re-recorded after the stop rule fired. In the ac838bb build, which passes the B1 gate (decode_1_L0 device rollout at ac838bb + USMITH_AG=sb and again at d1c6730, 256 steps vs the reference: logits rel L2 median 0.0079, max 0.0987, argmax and next_tokens 242/256; decode_8_L0 at d1c6730, 1624 row-steps (about 203 of 256 steps before the 900 s compare timeout): rel L2 median 0.0081, max 0.1296, argmax and next_tokens 1551/1624). Experts on layer 0 match in the exposed rollout (rel L2 0.039). Before / after is the joint measurement of every change from a759614 to ac838bb + USMITH_AG=sb at B32; no B32 rollout gate yet.
+- evidence: `campaigns/deepseek-v4.1-flash/bench/README.md`, `campaigns/deepseek-v4.1-flash/bench/coherence_tp64_pvd_sb.json`, `campaigns/deepseek-v4.1-flash/CHANGELOG.md`
+
+## T028 [kernel] T012 kept: hc_pre / hc_post with D on partitions for decode rows (see T012) -- **kept**
+- when: 2026-12-17T03:29:28+00:00
+- decode_1_Lall pool-mode median per step (nrt_time_tp, ms): 55.2 -> 43.07 (-22.0%)
+- predicted: 35.2 ms vs floor 3.463 ms (10.16x the floor); basis: original prediction: about -20 ms on decode_1_Lall
+- gate: `campaigns/deepseek-v4.1-flash/gates/2026-12-17T032923+0000.json`
+- lesson: Re-recorded after the stop rule fired (14 non-kept in a row). In the ac838bb build, which passes the B1 gate (decode_1_L0 device rollout at ac838bb + USMITH_AG=sb and again at d1c6730, 256 steps vs the reference: logits rel L2 median 0.0079, max 0.0987, argmax and next_tokens 242/256; decode_8_L0 at d1c6730, 1624 row-steps (about 203 of 256 steps before the 900 s compare timeout): rel L2 median 0.0081, max 0.1296, argmax and next_tokens 1551/1624); the 40-layer build serves coherent text. Before / after: joint measurement: T011 + T012 (966ed07).
+- evidence: `campaigns/deepseek-v4.1-flash/bench/README.md`, `campaigns/deepseek-v4.1-flash/bench/coherence_tp64_pvd_sb.json`, `campaigns/deepseek-v4.1-flash/CHANGELOG.md`
+
+## T029 [kernel] T013 kept: sharded greedy sample, argmax per rank's logits shard plus an all_gather of (max, index) pairs (see T013) -- **kept**
+- when: 2026-12-17T03:29:29+00:00
+- decode_1_Lall pool-mode median per step (nrt_time_tp, ms): 43.07 -> 38.41 (-10.8%)
+- predicted: 42.8 ms vs floor 3.463 ms (12.36x the floor); basis: original prediction: decode_1_L0 2.01 -> 1.75 ms (-0.26 ms per step)
+- gate: `campaigns/deepseek-v4.1-flash/gates/2026-12-17T032923+0000.json`
+- lesson: Re-recorded after the stop rule fired (14 non-kept in a row). In the ac838bb build, which passes the B1 gate (decode_1_L0 device rollout at ac838bb + USMITH_AG=sb and again at d1c6730, 256 steps vs the reference: logits rel L2 median 0.0079, max 0.0987, argmax and next_tokens 242/256; decode_8_L0 at d1c6730, 1624 row-steps (about 203 of 256 steps before the 900 s compare timeout): rel L2 median 0.0081, max 0.1296, argmax and next_tokens 1551/1624); the 40-layer build serves coherent text. Before / after: joint measurement: T013 + T014 (bc2b1d5). next_tokens agree 242/256 in the gate.
+- evidence: `campaigns/deepseek-v4.1-flash/bench/README.md`, `campaigns/deepseek-v4.1-flash/bench/coherence_tp64_pvd_sb.json`, `campaigns/deepseek-v4.1-flash/CHANGELOG.md`
+
+## T030 [kernel] T014 kept: hc_mix decode tiles in blocks, vector Sinkhorn (see T014) -- **kept**
+- when: 2026-12-17T03:29:29+00:00
+- decode_1_Lall pool-mode median per step (nrt_time_tp, ms): 43.07 -> 38.41 (-10.8%)
+- predicted: 22.0 ms vs floor 3.463 ms (6.35x the floor); basis: original prediction: decode_1_Lall about 22 ms
+- gate: `campaigns/deepseek-v4.1-flash/gates/2026-12-17T032923+0000.json`
+- lesson: Re-recorded after the stop rule fired (14 non-kept in a row). In the ac838bb build, which passes the B1 gate (decode_1_L0 device rollout at ac838bb + USMITH_AG=sb and again at d1c6730, 256 steps vs the reference: logits rel L2 median 0.0079, max 0.0987, argmax and next_tokens 242/256; decode_8_L0 at d1c6730, 1624 row-steps (about 203 of 256 steps before the 900 s compare timeout): rel L2 median 0.0081, max 0.1296, argmax and next_tokens 1551/1624); the 40-layer build serves coherent text. Before / after: joint measurement: T013 + T014 (bc2b1d5).
+- evidence: `campaigns/deepseek-v4.1-flash/bench/README.md`, `campaigns/deepseek-v4.1-flash/bench/coherence_tp64_pvd_sb.json`, `campaigns/deepseek-v4.1-flash/CHANGELOG.md`
+
+## T031 [kernel] T015 kept: fp8 / fp4 qdq on the whole tile (see T015) -- **kept**
+- when: 2026-12-17T03:29:29+00:00
+- decode_1_Lall pool-mode median per step (nrt_time_tp, ms): 38.41 -> 25.0 (-34.9%)
+- predicted: 19.6 ms vs floor 3.463 ms (5.66x the floor); basis: original prediction (T015)
+- gate: `campaigns/deepseek-v4.1-flash/gates/2026-12-17T032923+0000.json`
+- lesson: Re-recorded after the stop rule fired (14 non-kept in a row). In the ac838bb build, which passes the B1 gate (decode_1_L0 device rollout at ac838bb + USMITH_AG=sb and again at d1c6730, 256 steps vs the reference: logits rel L2 median 0.0079, max 0.0987, argmax and next_tokens 242/256; decode_8_L0 at d1c6730, 1624 row-steps (about 203 of 256 steps before the 900 s compare timeout): rel L2 median 0.0081, max 0.1296, argmax and next_tokens 1551/1624); the 40-layer build serves coherent text. Before / after: joint measurement: T015-T018, T021-T025 and the SBUF gathers (ac838bb + USMITH_AG=sb, 40 layers); per-layer d1: L0 1512 -> 1210 us (T016 + T017), L2 2323 -> 1629 and L20 2783 -> 1474 us (T018).
+- evidence: `campaigns/deepseek-v4.1-flash/bench/README.md`, `campaigns/deepseek-v4.1-flash/bench/coherence_tp64_pvd_sb.json`, `campaigns/deepseek-v4.1-flash/CHANGELOG.md`
+
+## T032 [kernel] T016 kept: step-op output copy HBM to HBM in one DMA per 128 rows (see T016) -- **kept**
+- when: 2026-12-17T03:29:29+00:00
+- decode_1_Lall pool-mode median per step (nrt_time_tp, ms): 38.41 -> 25.0 (-34.9%)
+- predicted: 18.2 ms vs floor 3.463 ms (5.26x the floor); basis: original prediction (T016)
+- gate: `campaigns/deepseek-v4.1-flash/gates/2026-12-17T032923+0000.json`
+- lesson: Re-recorded after the stop rule fired (14 non-kept in a row). In the ac838bb build, which passes the B1 gate (decode_1_L0 device rollout at ac838bb + USMITH_AG=sb and again at d1c6730, 256 steps vs the reference: logits rel L2 median 0.0079, max 0.0987, argmax and next_tokens 242/256; decode_8_L0 at d1c6730, 1624 row-steps (about 203 of 256 steps before the 900 s compare timeout): rel L2 median 0.0081, max 0.1296, argmax and next_tokens 1551/1624); the 40-layer build serves coherent text. Before / after: joint measurement: T015-T018, T021-T025 and the SBUF gathers (ac838bb + USMITH_AG=sb, 40 layers); per-layer d1: L0 1512 -> 1210 us (T016 + T017), L2 2323 -> 1629 and L20 2783 -> 1474 us (T018).
+- evidence: `campaigns/deepseek-v4.1-flash/bench/README.md`, `campaigns/deepseek-v4.1-flash/bench/coherence_tp64_pvd_sb.json`, `campaigns/deepseek-v4.1-flash/CHANGELOG.md`
+
+## T033 [kernel] T017 kept: decode linear with x^T loaded once and shared stationary columns (see T017) -- **kept**
+- when: 2026-12-17T03:29:30+00:00
+- decode_1_Lall pool-mode median per step (nrt_time_tp, ms): 38.41 -> 25.0 (-34.9%)
+- predicted: 33.6 ms vs floor 3.463 ms (9.70x the floor); basis: original prediction (T017)
+- gate: `campaigns/deepseek-v4.1-flash/gates/2026-12-17T032923+0000.json`
+- lesson: Re-recorded after the stop rule fired (14 non-kept in a row). In the ac838bb build, which passes the B1 gate (decode_1_L0 device rollout at ac838bb + USMITH_AG=sb and again at d1c6730, 256 steps vs the reference: logits rel L2 median 0.0079, max 0.0987, argmax and next_tokens 242/256; decode_8_L0 at d1c6730, 1624 row-steps (about 203 of 256 steps before the 900 s compare timeout): rel L2 median 0.0081, max 0.1296, argmax and next_tokens 1551/1624); the 40-layer build serves coherent text. Before / after: joint measurement: T015-T018, T021-T025 and the SBUF gathers (ac838bb + USMITH_AG=sb, 40 layers); per-layer d1: L0 1512 -> 1210 us (T016 + T017), L2 2323 -> 1629 and L20 2783 -> 1474 us (T018).
+- evidence: `campaigns/deepseek-v4.1-flash/bench/README.md`, `campaigns/deepseek-v4.1-flash/bench/coherence_tp64_pvd_sb.json`, `campaigns/deepseek-v4.1-flash/CHANGELOG.md`
+
+## T034 [kernel] T022 kept: hc_mix one/zero matmul hints (see T022) -- **kept**
+- when: 2026-12-17T03:29:30+00:00
+- decode_1_Lall pool-mode median per step (nrt_time_tp, ms): 38.41 -> 25.0 (-34.9%)
+- predicted: 22.9 ms vs floor 3.463 ms (6.61x the floor); basis: original prediction (T022, from 23.52 ms)
+- gate: `campaigns/deepseek-v4.1-flash/gates/2026-12-17T032923+0000.json`
+- lesson: Re-recorded after the stop rule fired (14 non-kept in a row). In the ac838bb build, which passes the B1 gate (decode_1_L0 device rollout at ac838bb + USMITH_AG=sb and again at d1c6730, 256 steps vs the reference: logits rel L2 median 0.0079, max 0.0987, argmax and next_tokens 242/256; decode_8_L0 at d1c6730, 1624 row-steps (about 203 of 256 steps before the 900 s compare timeout): rel L2 median 0.0081, max 0.1296, argmax and next_tokens 1551/1624); the 40-layer build serves coherent text. Before / after: joint measurement: T015-T018, T021-T025 and the SBUF gathers (ac838bb + USMITH_AG=sb, 40 layers); per-layer d1: L0 1512 -> 1210 us (T016 + T017), L2 2323 -> 1629 and L20 2783 -> 1474 us (T018).
+- evidence: `campaigns/deepseek-v4.1-flash/bench/README.md`, `campaigns/deepseek-v4.1-flash/bench/coherence_tp64_pvd_sb.json`, `campaigns/deepseek-v4.1-flash/CHANGELOG.md`
+
+## T035 [kernel] T023 kept: kernels write the program tensors in place (see T023) -- **kept**
+- when: 2026-12-17T03:29:30+00:00
+- decode_1_Lall pool-mode median per step (nrt_time_tp, ms): 38.41 -> 25.0 (-34.9%)
+- predicted: 21.5 ms vs floor 3.463 ms (6.21x the floor); basis: original prediction (T023, from 23.52 ms)
+- gate: `campaigns/deepseek-v4.1-flash/gates/2026-12-17T032923+0000.json`
+- lesson: Re-recorded after the stop rule fired (14 non-kept in a row). In the ac838bb build, which passes the B1 gate (decode_1_L0 device rollout at ac838bb + USMITH_AG=sb and again at d1c6730, 256 steps vs the reference: logits rel L2 median 0.0079, max 0.0987, argmax and next_tokens 242/256; decode_8_L0 at d1c6730, 1624 row-steps (about 203 of 256 steps before the 900 s compare timeout): rel L2 median 0.0081, max 0.1296, argmax and next_tokens 1551/1624); the 40-layer build serves coherent text. Before / after: joint measurement: T015-T018, T021-T025 and the SBUF gathers (ac838bb + USMITH_AG=sb, 40 layers); per-layer d1: L0 1512 -> 1210 us (T016 + T017), L2 2323 -> 1629 and L20 2783 -> 1474 us (T018).
+- evidence: `campaigns/deepseek-v4.1-flash/bench/README.md`, `campaigns/deepseek-v4.1-flash/bench/coherence_tp64_pvd_sb.json`, `campaigns/deepseek-v4.1-flash/CHANGELOG.md`
+
+## T036 [kernel] T024 kept: rmsnorm D-major for decode rows (see T024) -- **kept**
+- when: 2026-12-17T03:29:30+00:00
+- decode_1_Lall pool-mode median per step (nrt_time_tp, ms): 38.41 -> 25.0 (-34.9%)
+- predicted: 22.5 ms vs floor 3.463 ms (6.50x the floor); basis: original prediction (T024, from 23.52 ms)
+- gate: `campaigns/deepseek-v4.1-flash/gates/2026-12-17T032923+0000.json`
+- lesson: Re-recorded after the stop rule fired (14 non-kept in a row). In the ac838bb build, which passes the B1 gate (decode_1_L0 device rollout at ac838bb + USMITH_AG=sb and again at d1c6730, 256 steps vs the reference: logits rel L2 median 0.0079, max 0.0987, argmax and next_tokens 242/256; decode_8_L0 at d1c6730, 1624 row-steps (about 203 of 256 steps before the 900 s compare timeout): rel L2 median 0.0081, max 0.1296, argmax and next_tokens 1551/1624); the 40-layer build serves coherent text. Before / after: joint measurement: T015-T018, T021-T025 and the SBUF gathers (ac838bb + USMITH_AG=sb, 40 layers); per-layer d1: L0 1512 -> 1210 us (T016 + T017), L2 2323 -> 1629 and L20 2783 -> 1474 us (T018).
+- evidence: `campaigns/deepseek-v4.1-flash/bench/README.md`, `campaigns/deepseek-v4.1-flash/bench/coherence_tp64_pvd_sb.json`, `campaigns/deepseek-v4.1-flash/CHANGELOG.md`
+
+## T037 [kernel] T025 kept: rope cos / sin once per step (see T025) -- **kept**
+- when: 2026-12-17T03:29:30+00:00
+- decode_1_Lall pool-mode median per step (nrt_time_tp, ms): 38.41 -> 25.0 (-34.9%)
+- predicted: 22.8 ms vs floor 3.463 ms (6.58x the floor); basis: original prediction (T025, from 23.52 ms)
+- gate: `campaigns/deepseek-v4.1-flash/gates/2026-12-17T032923+0000.json`
+- lesson: Re-recorded after the stop rule fired (14 non-kept in a row). In the ac838bb build, which passes the B1 gate (decode_1_L0 device rollout at ac838bb + USMITH_AG=sb and again at d1c6730, 256 steps vs the reference: logits rel L2 median 0.0079, max 0.0987, argmax and next_tokens 242/256; decode_8_L0 at d1c6730, 1624 row-steps (about 203 of 256 steps before the 900 s compare timeout): rel L2 median 0.0081, max 0.1296, argmax and next_tokens 1551/1624); the 40-layer build serves coherent text. Before / after: joint measurement: T015-T018, T021-T025 and the SBUF gathers (ac838bb + USMITH_AG=sb, 40 layers); per-layer d1: L0 1512 -> 1210 us (T016 + T017), L2 2323 -> 1629 and L20 2783 -> 1474 us (T018).
+- evidence: `campaigns/deepseek-v4.1-flash/bench/README.md`, `campaigns/deepseek-v4.1-flash/bench/coherence_tp64_pvd_sb.json`, `campaigns/deepseek-v4.1-flash/CHANGELOG.md`
+
+## T038 [kernel] T018 not kept yet: indexer top-512 for decode rows n <= 4 (see T018) -- **inconclusive**
+- when: 2026-12-17T03:29:31+00:00
+- decode_1_Lall pool-mode median per step (nrt_time_tp, ms): 38.41 -> None
+- lesson: In the ac838bb build, but layer 0 has no indexer (ratio 0), so the B1 L0 gate does not cover it. Per-layer d1 L2 2323 -> 1629 us and L20 2783 -> 1474 us. Needs an L2 or L20 rollout gate.
+- evidence: `campaigns/deepseek-v4.1-flash/bench/README.md`, `campaigns/deepseek-v4.1-flash/bench/coherence_tp64_pvd_sb.json`, `campaigns/deepseek-v4.1-flash/CHANGELOG.md`
+
+## T039 [kernel] T021 not kept yet: indexer top-512 for 4 < n <= 32 decode rows (see T021) -- **inconclusive**
+- when: 2026-12-17T03:29:31+00:00
+- decode_8_Lall pool-mode median per step (nrt_time_tp, ms): 85.7 -> 46.9 (-45.3%)
+- lesson: Only on decode:8 / decode:32 indexer layers; no B8 rollout gate yet (decode_8_L0 has no indexer either). Needs a B8 L2 or L20 rollout.
+- evidence: `campaigns/deepseek-v4.1-flash/bench/README.md`, `campaigns/deepseek-v4.1-flash/bench/coherence_tp64_pvd_sb.json`, `campaigns/deepseek-v4.1-flash/CHANGELOG.md`
+
+## T040 [kernel] T019 dropped: LNC2 core split as a 2-program grid (see T019) -- **dropped**
+- when: 2026-12-17T03:29:31+00:00
+- decode_1_L0 nrt_time_tp pool median (us): 1210.5 -> 1249.9 (+3.3%)
+- lesson: Device: g1 1210.5 vs g2 1249.9 us, no gain. Also live by accident in every LNC2 build (device num_programs returns 2); 35cba9a gates it on USMITH_CORE_SPLIT=1, off by default.
+- evidence: `campaigns/deepseek-v4.1-flash/bench/README.md`, `campaigns/deepseek-v4.1-flash/bench/coherence_tp64_pvd_sb.json`, `campaigns/deepseek-v4.1-flash/CHANGELOG.md`
+
+## T041 [kernel] T020 not kept: lin_dtype=fp8dr dense linears (see T020) -- **inconclusive**
+- when: 2026-12-17T03:29:31+00:00
+- decode_1_Lall pool-mode median per step (nrt_time_tp, ms): 25.0 -> None
+- lesson: Not in the gated build (opt-in lin_dtype=fp8dr). The device compile failed with NCC_INLA001 before 35cba9a; not compiled or gated since.
+- evidence: `campaigns/deepseek-v4.1-flash/bench/README.md`, `campaigns/deepseek-v4.1-flash/bench/coherence_tp64_pvd_sb.json`, `campaigns/deepseek-v4.1-flash/CHANGELOG.md`
