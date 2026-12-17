@@ -1,0 +1,5 @@
+{
+  "hardware": "trn2-lnc2",
+  "link_bw": 3.29e11,
+  "note": "link_bw: nccom-test all_reduce over 64 LNC2 ranks (contiguous, trn2.48xlarge), 1 GiB p50 6422 us = 329 GB/s per-rank bus bandwidth (2(n-1)/n bytes), nightly perf suite 2026-10-14, from neuron-agentic-development parallelism-planner references/trn2_collectives_lnc2.json. Replaces the 1.28 TB/s spec link, which priced a 21 MB prefill all-reduce at 36 us against 263-658 us measured. Small-message latencies per group size are the built-in TRN2_LNC2 table (usmith/hw.py), same source. Not yet measured on this campaign's own host."
+}

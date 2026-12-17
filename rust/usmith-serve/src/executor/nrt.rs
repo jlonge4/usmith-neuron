@@ -23,6 +23,10 @@
 //! * PLE (manifest `ple`): a NEFF input named `ple_rows` gets the step's `StepInputs::ple_rows`
 //!   (bf16 `[rows, ple_embed_dim]`, host-gathered n-gram table rows) every step, on every rank.
 //!   A program that reads `ple_rows` with no manifest `ple` is a load error.
+//! * State-slot programs (manifest `slot_rows`, DeepSeek-V4.1): the step inputs come from
+//!   `super::slot_rows` (state slot per row, `nvalid`, engram n-gram ids, `_chunk` / `_dec` row sets of
+//!   mixed steps) instead of the paged-KV view; a mixed program writes `next_tokens` (the chunk's token)
+//!   and `next_tokens_dec`, returned as `[chunk, decode rows...]`.
 //! * Images (manifest `mm`, Qwen4 with `vision=True` step programs): the host gathers the step's
 //!   rotary rows (`rope_cos` / `rope_sin`, and the `_c` / `_d` halves of mixed steps) from rank 0's
 //!   `cos_table` / `sin_table` files at `StepInputs::rope_pos`, and writes `image_slots`
@@ -35,13 +39,20 @@
 //!   `nrt_load_collectives` (device id r of tp) when tp > 1. libnrt then needs
 //!   `NEURON_RT_ROOT_COMM_ID` (single node: `127.0.0.1:62182`, loopback only). Every rank executes
 //!   each step concurrently; rank 0's `next_tokens` is the result.
+//! * Load: the resident tensors and each call's NEFF load on one scoped thread per rank (results kept in
+//!   rank order; every rank finishes call c before any loads call c + 1). `nrt_load_collectives` does not
+//!   wait for its peers: the rollout / timing tools load rank by rank on one thread. `USMITH_SERIAL_LOAD=1`
+//!   restores that serial load. A progress line goes to stderr after the weights and after each program.
 //!
 //! v0 runtime choices that are optimization directions, not settled design:
 //! persistent per-rank threads (`pool::RankPool`; `USMITH_NRTA=1` queues every rank with `nrta_execute_schedule`
 //! from one thread instead; `USMITH_SCOPED_THREADS=1` restores a scoped thread per
 //! rank per call),
 //! synchronous `nrt_execute` (nrt_async.h next), and host-written inputs every
-//! step (device-side token feedback next).
+//! step (device-side token feedback next). Each rank writes its own step inputs, and zeroes its own
+//! `seq_state` rows on admission, on its pool thread; an input whose bytes equal the program's last write
+//! is skipped (`staged::InputCache`, `USMITH_INPUT_CACHE=0` writes all). `USMITH_STEP_TRACE=1` prints the
+//! write / execute / read split of every step to stderr.
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
@@ -52,8 +63,9 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use super::mm_io::{self, MM_INPUTS, RopeTables};
-use super::pool::{Job, RankPool};
-use super::staged::{self, NEXT_TOKENS, Plan, ProgramSpec, Target};
+use super::pool::{Job, RankPool, each_rank, first_error};
+use super::slot_rows::{NEXT_TOKENS_DEC, SLOT_ROW_INPUTS, SlotRows};
+use super::staged::{self, InputCache, NEXT_TOKENS, Plan, ProgramSpec, Target};
 use super::{Executor, Phase, StepInputs};
 use crate::config::{Layout, MmSpec, ModelInfo};
 use crate::mm::EncoderInputs;
@@ -201,6 +213,11 @@ impl DevTensor {
     }
 }
 
+// SAFETY: a DevTensor is a libnrt tensor handle; libnrt's tensor API is thread safe, and the parallel
+// loaders give each rank thread its own rank's tensors (shared resident maps are only read).
+unsafe impl Send for DevTensor {}
+unsafe impl Sync for DevTensor {}
+
 impl Drop for DevTensor {
     fn drop(&mut self) {
         unsafe { nrt_tensor_free(&mut self.ptr) }
@@ -223,6 +240,9 @@ impl TensorSet {
         )
     }
 }
+
+// SAFETY: a tensor set handle is only used by the thread that owns its LoadedNeff at the time.
+unsafe impl Send for TensorSet {}
 
 impl Drop for TensorSet {
     fn drop(&mut self) {
@@ -247,6 +267,30 @@ pub struct LoadedNeff {
     pub owned: HashMap<String, DevTensor>,
     in_set: TensorSet,
     out_set: TensorSet,
+}
+
+// SAFETY: a loaded model is moved from the rank thread that loaded it to the engine; it is executed
+// from one thread at a time (pool / scoped rank threads, see `SendPtr`).
+unsafe impl Send for LoadedNeff {}
+
+/// Run `f(r, items[r])` for every rank, one scoped thread per rank (`USMITH_SERIAL_LOAD=1`: in order on
+/// this thread), and return the results in rank order; the first rank's error wins.
+fn per_rank<I: Send, T: Send>(items: Vec<I>, f: impl Fn(usize, I) -> Result<T> + Sync) -> Result<Vec<T>> {
+    if std::env::var_os("USMITH_SERIAL_LOAD").is_some_and(|v| v == "1") {
+        return items.into_iter().enumerate().map(|(r, it)| f(r, it)).collect();
+    }
+    let f = &f;
+    std::thread::scope(|s| {
+        let hs: Vec<_> = items
+            .into_iter()
+            .enumerate()
+            .map(|(r, it)| s.spawn(move || f(r, it)))
+            .collect();
+        hs.into_iter()
+            .enumerate()
+            .map(|(r, h)| h.join().unwrap_or_else(|_| bail!("rank {r} load thread panicked")))
+            .collect()
+    })
 }
 
 impl LoadedNeff {
@@ -326,8 +370,12 @@ impl LoadedNeff {
         )
     }
 
-    /// Queue this NEFF (nrt_async.h). `ret` must stay valid until the returned sequence completes.
-    fn schedule(&self, ret: *mut NrtStatus) -> Result<u64> {
+    /// Queue this NEFF (nrt_async.h). The runtime writes the final status into `ret` when the returned
+    /// sequence completes.
+    ///
+    /// # Safety
+    /// `ret` must stay valid until the returned sequence completes.
+    pub unsafe fn schedule(&self, ret: *mut NrtStatus) -> Result<u64> {
         let mut seq = 0u64;
         ck(
             unsafe { nrta_execute_schedule(self.model, self.in_set.0, self.out_set.0, 0, ret, &mut seq) },
@@ -414,8 +462,18 @@ struct Manifest {
     mm: Option<MmSpec>,
     #[serde(default)]
     vision: Option<VisionSection>,
+    #[serde(default)]
+    slot_rows: Option<SlotRowsSection>,
     programs: HashMap<String, ProgramSpec>,
     resident: Vec<ResidentSpec>,
+}
+
+/// Manifest `slot_rows` (`engines/deepseek_v4_1_flash/serve_manifest.py`): the programs take state-slot
+/// step inputs (`super::slot_rows`); `engram` is the n-gram hash tables file, relative to the manifest.
+#[derive(Deserialize)]
+struct SlotRowsSection {
+    #[serde(default)]
+    engram: Option<String>,
 }
 
 /// Manifest `vision` (`engines/qwen4_35b_a3b/vision_export.py`).
@@ -467,6 +525,8 @@ struct Program {
     inputs: Vec<HashMap<String, DevTensor>>,
     acts: Vec<HashMap<String, DevTensor>>,
     paged_kv: Option<staged::PagedKv>,
+    /// The last bytes written to each step input (the same on every rank); unchanged inputs are skipped.
+    cache: InputCache,
 }
 
 pub struct NrtExecutor {
@@ -485,6 +545,10 @@ pub struct NrtExecutor {
     rope: Option<RopeTables>,
     enc_cache: Option<EncCache>,
     vision: Option<Vision>,
+    /// State-slot step inputs (manifest `slot_rows`).
+    slot_rows: Option<SlotRows>,
+    /// USMITH_STEP_TRACE=1: one stderr line per step with the input-write, execute and read times.
+    trace: bool,
     _resident: Vec<HashMap<String, DevTensor>>,
 }
 
@@ -505,6 +569,7 @@ fn load_program(
         inputs: (0..tp).map(|_| HashMap::new()).collect(),
         acts: (0..tp).map(|_| HashMap::new()).collect(),
         paged_kv: plan.paged_kv.clone(),
+        cache: InputCache::new(),
     };
     for (ci, call) in plan.calls.iter().enumerate() {
         let what = || format!("{key} call {ci} ({})", call.neff);
@@ -519,10 +584,16 @@ fn load_program(
                 tp
             );
         }
-        let mut ranks = Vec::with_capacity(tp);
-        for (r, res) in resident.iter().enumerate() {
+        let neff = &neffs[&call.neff];
+        let items: Vec<_> = resident
+            .iter()
+            .zip(p.inputs.iter_mut())
+            .zip(p.acts.iter_mut())
+            .map(|((res, inp), act)| (res, inp, act))
+            .collect();
+        let ranks = per_rank(items, |r, (res, inputs, acts)| -> Result<LoadedNeff> {
             let vnc = start_core + r as i32;
-            let mut ln = LoadedNeff::open(&neffs[&call.neff], vnc, r, call_tp).with_context(what)?;
+            let mut ln = LoadedNeff::open(neff, vnc, r, call_tp).with_context(what)?;
             let target = |t: &TensorInfo| {
                 let base = t.name.strip_suffix(MUST_ALIAS_SUFFIX).unwrap_or(&t.name);
                 staged::resolve(call, base, |n| res.contains_key(n), paged)
@@ -531,12 +602,12 @@ fn load_program(
             for t in ln.tensors.iter().filter(|t| t.is_input) {
                 match target(t) {
                     Target::Input(n) => {
-                        if !p.inputs[r].contains_key(&n) {
-                            p.inputs[r].insert(n.clone(), DevTensor::alloc(vnc, t.size, &n)?);
+                        if !inputs.contains_key(&n) {
+                            inputs.insert(n.clone(), DevTensor::alloc(vnc, t.size, &n)?);
                         }
                     }
                     Target::Activation(n) => {
-                        if !p.acts[r].contains_key(&n) {
+                        if !acts.contains_key(&n) {
                             bail!(
                                 "{}: NEFF input {} reads {n}, which no earlier call writes",
                                 what(),
@@ -555,22 +626,22 @@ fn load_program(
                         if reads.contains(&n) {
                             bail!("{}: {n} is both read and written by one call (not aliased)", what());
                         }
-                        if !p.acts[r].contains_key(&n) {
-                            p.acts[r].insert(n.clone(), DevTensor::alloc(vnc, t.size, &n)?);
+                        if !acts.contains_key(&n) {
+                            acts.insert(n.clone(), DevTensor::alloc(vnc, t.size, &n)?);
                         }
                     }
                     Target::Resident(_) => {}
                 }
             }
-            let (inputs, acts) = (&p.inputs[r], &p.acts[r]);
+            let (inputs, acts) = (&*inputs, &*acts);
             ln.bind(vnc, |t, _| match target(t) {
                 Target::Resident(n) => res.get(&n),
                 Target::Input(n) => inputs.get(&n),
                 Target::Activation(n) => acts.get(&n),
             })
             .with_context(what)?;
-            ranks.push(ln);
-        }
+            Ok(ln)
+        })?;
         p.calls.push(ranks);
     }
     if !p.acts[0].contains_key(NEXT_TOKENS) {
@@ -612,8 +683,8 @@ impl NrtExecutor {
         }
         init()?;
 
-        let mut resident = Vec::with_capacity(m.tp);
-        for r in 0..m.tp {
+        let t0 = std::time::Instant::now();
+        let resident = per_rank((0..m.tp).collect(), |r, _| -> Result<HashMap<String, DevTensor>> {
             let vnc = start_core + r as i32;
             let mut ts = HashMap::new();
             for spec in &m.resident {
@@ -633,8 +704,14 @@ impl NrtExecutor {
                 }
                 ts.insert(spec.name.clone(), t);
             }
-            resident.push(ts);
-        }
+            Ok(ts)
+        })?;
+        let gb = m.resident.iter().map(|s| s.bytes).sum::<usize>() as f64 * m.tp as f64 / 1e9;
+        eprintln!(
+            "usmith-serve: resident tensors on {} ranks in {:.1}s ({gb:.1} GB)",
+            m.tp,
+            t0.elapsed().as_secs_f64()
+        );
 
         let mut names: HashMap<usize, String> = HashMap::new();
         for (k, v) in &index {
@@ -644,7 +721,14 @@ impl NrtExecutor {
         }
         let mut programs = Vec::with_capacity(plans.len());
         for (i, plan) in plans.iter().enumerate() {
+            let t0 = std::time::Instant::now();
             programs.push(load_program(&names[&i], plan, &neffs, &resident, start_core)?);
+            eprintln!(
+                "usmith-serve: loaded {} on {} ranks in {:.1}s",
+                names[&i],
+                m.tp,
+                t0.elapsed().as_secs_f64()
+            );
         }
         let reads_ple = programs.iter().any(|p| p.inputs[0].contains_key(PLE_ROWS));
         match (&m.ple, reads_ple) {
@@ -652,6 +736,32 @@ impl NrtExecutor {
             (Some(_), false) => eprintln!("usmith-serve: manifest has `ple` but no program reads {PLE_ROWS}"),
             _ => {}
         }
+        let reads_slot_rows = programs
+            .iter()
+            .any(|p| SLOT_ROW_INPUTS.iter().any(|n| p.inputs[0].contains_key(*n)));
+        let slot_rows = match &m.slot_rows {
+            Some(sec) => {
+                let engram = match &sec.engram {
+                    Some(f) => Some(crate::engram::EngramHash::from_file(&root.join(f))?),
+                    None => None,
+                };
+                let reads_engram = programs
+                    .iter()
+                    .any(|p| p.inputs[0].keys().any(|n| n.starts_with(crate::engram::ENGRAM_IDS)));
+                if reads_engram != engram.is_some() {
+                    bail!(
+                        "slot_rows: programs read engram ids: {reads_engram}, manifest has engram tables: {}",
+                        engram.is_some()
+                    );
+                }
+                let n = state_slots.context("slot_rows programs need seq_state tensors (state slots)")?;
+                Some(SlotRows::new(engram, n))
+            }
+            None if reads_slot_rows => {
+                bail!("a program reads state-slot inputs ({SLOT_ROW_INPUTS:?}) but the manifest has no `slot_rows`")
+            }
+            None => None,
+        };
         let reads_mm = programs
             .iter()
             .any(|p| MM_INPUTS.iter().any(|n| p.inputs[0].contains_key(*n)));
@@ -728,6 +838,8 @@ impl NrtExecutor {
                 rope,
                 enc_cache,
                 vision,
+                slot_rows,
+                trace: std::env::var("USMITH_STEP_TRACE").as_deref() == Ok("1"),
                 _resident: resident,
             },
             info,
@@ -745,10 +857,24 @@ impl Executor for NrtExecutor {
             if slot < 0 || slot as usize >= self.state_slots {
                 bail!("state slot {slot} out of range (manifest has {})", self.state_slots);
             }
-            for res in &self._resident {
-                for (name, row) in &self.seq_state {
-                    res[name].write(&self.zeros[..*row], slot as usize * row)?;
+        }
+        // Every rank zeroes its own rows on its pool thread (DeepSeek-V4.1: 54 tensors, 31 MB per slot per
+        // rank, 2 GB over 64 ranks; one thread wrote them all, one rank after another).
+        let (res, seq, zeros) = (&self._resident, &self.seq_state, &self.zeros);
+        let zero_rank = |r: usize| -> Result<()> {
+            for &slot in slots {
+                for (name, row) in seq {
+                    res[r][name]
+                        .write(&zeros[..*row], slot as usize * row)
+                        .with_context(|| format!("zero {name} slot {slot}"))?;
                 }
+            }
+            Ok(())
+        };
+        first_error(each_rank(self.pool.as_ref(), res.len(), &zero_rank))?;
+        if let Some(sr) = &mut self.slot_rows {
+            for &slot in slots {
+                sr.reset(slot);
             }
         }
         Ok(())
@@ -805,8 +931,15 @@ impl Executor for NrtExecutor {
             };
             staged::pick(variants, fits)
         };
-        let p = &self.programs[i];
-        let bytes = staged::step_input_bytes(&inputs.named(phase), bucket, p.paged_kv.as_ref())?;
+        let bytes: Vec<(String, Vec<u8>)> = match &mut self.slot_rows {
+            Some(sr) => sr.step_bytes(phase, bucket, inputs)?,
+            None => staged::step_input_bytes(&inputs.named(phase), bucket, self.programs[i].paged_kv.as_ref())?
+                .into_iter()
+                .map(|(n, b)| (n.to_string(), b))
+                .collect(),
+        };
+        let t_w = std::time::Instant::now();
+        let p = &mut self.programs[i];
         let mm_bytes = if MM_INPUTS.iter().any(|n| p.inputs[0].contains_key(*n)) {
             let what = || format!("{}:{bucket} reads the image inputs", phase.as_str());
             let rope_pos = inputs
@@ -817,52 +950,103 @@ impl Executor for NrtExecutor {
         } else {
             Vec::new()
         };
-        for ins in &p.inputs {
-            for (name, b) in &bytes {
-                let key = staged::input_key(name, |n| ins.contains_key(n));
-                if let Some(t) = ins.get(key) {
-                    if t.size() != b.len() {
-                        bail!("step input {key}: {} bytes, NEFF expects {}", b.len(), t.size());
-                    }
-                    t.write(b, 0)?;
-                }
-            }
-            for (name, b) in &mm_bytes {
-                if let Some(t) = ins.get(*name) {
-                    if t.size() != b.len() {
-                        bail!("step input {name}: {} bytes, NEFF expects {}", b.len(), t.size());
-                    }
-                    t.write(b, 0)?;
-                }
-            }
-            for n in MM_INPUTS {
-                if ins.contains_key(n) && !mm_bytes.iter().any(|(k, _)| *k == n) {
-                    bail!("{}:{bucket} reads {n}, the step has none", phase.as_str());
-                }
-            }
-            if let Some(t) = ins.get(PLE_ROWS) {
-                let rows = inputs
-                    .ple_rows
-                    .with_context(|| format!("{}:{bucket} reads {PLE_ROWS}, the step has none", phase.as_str()))?;
-                // bf16 bits as little-endian bytes (the host is little-endian, as the i32 inputs)
-                let b = unsafe { std::slice::from_raw_parts(rows.as_ptr().cast::<u8>(), rows.len() * 2) };
+        // The writes of this step: (input name, bytes), the same on every rank (every rank's program has
+        // the same inputs).
+        let ins = &p.inputs[0];
+        let mut writes: Vec<(String, &[u8])> = Vec::new();
+        for (name, b) in &bytes {
+            let key = staged::input_key(name, |n| ins.contains_key(n));
+            if let Some(t) = ins.get(key) {
                 if t.size() != b.len() {
-                    bail!("step input {PLE_ROWS}: {} bytes, NEFF expects {}", b.len(), t.size());
+                    bail!("step input {key}: {} bytes, NEFF expects {}", b.len(), t.size());
                 }
-                t.write(b, 0)?;
+                writes.push((key.to_string(), b));
             }
         }
+        for (name, b) in &mm_bytes {
+            if let Some(t) = ins.get(*name) {
+                if t.size() != b.len() {
+                    bail!("step input {name}: {} bytes, NEFF expects {}", b.len(), t.size());
+                }
+                writes.push((name.to_string(), b));
+            }
+        }
+        for n in MM_INPUTS {
+            if ins.contains_key(n) && !mm_bytes.iter().any(|(k, _)| *k == n) {
+                bail!("{}:{bucket} reads {n}, the step has none", phase.as_str());
+            }
+        }
+        if let Some(t) = ins.get(PLE_ROWS) {
+            let rows = inputs
+                .ple_rows
+                .with_context(|| format!("{}:{bucket} reads {PLE_ROWS}, the step has none", phase.as_str()))?;
+            // bf16 bits as little-endian bytes (the host is little-endian, as the i32 inputs)
+            let b = unsafe { std::slice::from_raw_parts(rows.as_ptr().cast::<u8>(), rows.len() * 2) };
+            if t.size() != b.len() {
+                bail!("step input {PLE_ROWS}: {} bytes, NEFF expects {}", b.len(), t.size());
+            }
+            writes.push((PLE_ROWS.to_string(), b));
+        }
+        let n_all = writes.len();
+        writes.retain(|(k, b)| p.cache.changed(k, b));
+        // Each rank writes its own inputs on its pool thread (one thread wrote ranks x inputs in turn).
+        let (per_rank_ins, w) = (&p.inputs, &writes);
+        let write_rank = |r: usize| -> Result<()> {
+            for (k, b) in w {
+                per_rank_ins[r]
+                    .get(k)
+                    .with_context(|| format!("rank {r} has no step input {k}"))?
+                    .write(b, 0)
+                    .with_context(|| format!("step input {k}"))?;
+            }
+            Ok(())
+        };
+        if !writes.is_empty()
+            && let Err(e) = first_error(each_rank(self.pool.as_ref(), per_rank_ins.len(), &write_rank))
+        {
+            p.cache.clear();
+            return Err(e);
+        }
+        let n_written = writes.len();
+        drop(writes);
+        let p = &self.programs[i];
+        let t_x = std::time::Instant::now();
         for (ci, ranks) in p.calls.iter().enumerate() {
             self.exec_ranks(ranks)
                 .with_context(|| format!("{}:{bucket} call {ci}", phase.as_str()))?;
         }
         // Decode writes one token per row; a prefill NEFF may write only the last row's token (the engine
         // uses out[0] for prefill), so read what the tensor holds, up to one token per row.
+        let read = |t: &DevTensor, n: usize| -> Result<Vec<i32>> {
+            let mut v = vec![0i32; n];
+            let buf = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), n * 4) };
+            t.read(buf, 0)?;
+            Ok(v)
+        };
+        let t_r = std::time::Instant::now();
         let out = &p.acts[0][NEXT_TOKENS];
-        let n = (out.size / 4).min(bucket);
-        let mut v = vec![0i32; n];
-        let buf = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), n * 4) };
-        out.read(buf, 0)?;
+        let v = if let Some(dec) = p.acts[0].get(NEXT_TOKENS_DEC) {
+            // state-slot mixed program: the chunk's token, then one per decode row
+            let mut v = read(out, 1)?;
+            v.extend(read(dec, (dec.size / 4).min(bucket))?);
+            v
+        } else {
+            read(out, (out.size / 4).min(bucket))?
+        };
+        if self.trace {
+            let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1e6;
+            let end = std::time::Instant::now();
+            eprintln!(
+                "step {}:{bucket}: write {n_written}/{n_all} inputs x {} ranks {:.0} us, execute {} calls {:.0} us, \
+                 read {:.0} us",
+                phase.as_str(),
+                p.inputs.len(),
+                us(t_w, t_x),
+                p.calls.len(),
+                us(t_x, t_r),
+                us(t_r, end)
+            );
+        }
         Ok(v)
     }
 }
@@ -1046,12 +1230,24 @@ fn load_vision(sec: &VisionSection, root: &Path, tp: usize, start_core: i32, ec:
 }
 
 /// Queue one call on every rank, then spin until all complete; each rank's completion status is checked.
-fn schedule_and_wait(ranks: &[LoadedNeff]) -> Result<()> {
+/// Whether queued sequence `seq` (`LoadedNeff::schedule`) has completed.
+pub fn is_completed(seq: u64) -> Result<bool> {
+    let mut done = false;
+    let st = unsafe { nrta_is_completed(seq, &mut done) };
+    if !done && st == 2 {
+        bail!("nrta_is_completed: sequence {seq} is not valid");
+    }
+    Ok(done)
+}
+
+/// Queue every rank with `nrta_execute_schedule` from this thread, then wait for all of them.
+pub fn schedule_and_wait(ranks: &[LoadedNeff]) -> Result<()> {
     const PENDING: NrtStatus = -1;
     let mut rets = vec![PENDING; ranks.len()];
     let mut seqs = Vec::with_capacity(ranks.len());
     for (r, ln) in ranks.iter().enumerate() {
-        match ln.schedule(&mut rets[r]) {
+        // SAFETY: rets outlives wait_all below, which waits for every queued sequence
+        match unsafe { ln.schedule(&mut rets[r]) } {
             Ok(s) => seqs.push(s),
             Err(e) => {
                 let _ = wait_all(&seqs);

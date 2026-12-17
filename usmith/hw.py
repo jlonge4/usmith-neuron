@@ -48,11 +48,25 @@ class Hardware:
     # per-collective fixed latency (s) at small message sizes, keyed by op.
     # Small decode collectives are latency-bound, not bandwidth-bound.
     collective_latency: dict = field(default_factory=dict)
+    # Group size the plain-keyed latencies were measured at (None: not recorded, applied to any world).
+    # A latency keyed "op@W" applies to world W only. A plain key measured at another group size is not
+    # applied (the floor falls back to link bandwidth and entitle warns): latency grows with the ring.
+    collective_group: int | None = None
     # Static DMA lint cutoffs for this chip/LNC (methodology/hw/<chip>.md):
     # short contiguous rows below min_dma_row_bytes hurt HBM efficiency on bulk transfers >= min_dma_bulk_bytes.
     min_dma_row_bytes: int = 512
     min_dma_bulk_bytes: int = 64 * 1024
     max_static_dmas: int = 128
+
+    def collective_alpha(self, key: str | None, world: int | None) -> Roof | None:
+        """The fixed latency of collective ``key`` over ``world`` ranks, or None when none applies."""
+        if key is None:
+            return None
+        if world is not None and f"{key}@{world}" in self.collective_latency:
+            return self.collective_latency[f"{key}@{world}"]
+        if key in self.collective_latency and (world is None or self.collective_group in (None, world)):
+            return self.collective_latency[key]
+        return None
 
     def peak(self, dtype: str) -> float:
         try:
@@ -100,9 +114,12 @@ class Hardware:
             hw = replace(hw, link_bw=Roof(cfg.link_bw, "measured", note))
         if cfg.collective_latency:
             lat = dict(hw.collective_latency)
+            for op in cfg.collective_latency:
+                if "@" not in op:  # a campaign measurement of an op replaces the built-in per-group table
+                    lat = {k: v for k, v in lat.items() if k.split("@")[0] != op}
             for op, v in cfg.collective_latency.items():
                 lat[op] = Roof(v, "measured", note)
-            hw = replace(hw, collective_latency=lat)
+            hw = replace(hw, collective_latency=lat, collective_group=cfg.collective_group)
         return hw
 
     def describe(self) -> str:
@@ -157,7 +174,14 @@ TRN2_LNC2 = Hardware(
         "all_reduce": Roof(8.0e-6, "measured", "nccom-test all_reduce g=4 on_chip, 256 B"),
         "all_gather": Roof(3.3e-6, "measured", "nccom-test all_gather g=4 on_chip, 256 B"),
         "reduce_scatter": Roof(8.5e-6, "measured", "nccom-test reduce_scatter g=4 on_chip, 256 B"),
+        # Same source, larger groups (contiguous ranks across chips, 256 B, p50, nightly 2026-10-14/19).
+        # Lower bounds: at 4-16 KB the measured time is up to 2x these (see methodology/hw/trn2.md).
+        **{f"{op}@{g}": Roof(us * 1e-6, "measured", f"nccom-test {op} g={g} contiguous, 256 B")
+           for op, row in (("all_reduce", (8.0, 8.7, 9.8, 10.4)), ("all_gather", (7.5, 6.5, 8.7, 12.5)),
+                           ("reduce_scatter", (11.6, 11.7, 12.2, 14.6)), ("all_to_all", (7.4, 13.6, 19.05, 33.57)))
+           for g, us in zip((8, 16, 32, 64), row)},
     },
+    collective_group=4,
     min_dma_row_bytes=512,
     min_dma_bulk_bytes=64 * 1024,
     max_static_dmas=128,
@@ -178,6 +202,7 @@ TRN3_LNC1 = Hardware(
         "all_reduce": Roof(3.7e-6, "measured", "nccom-test all_reduce g=8 on_chip, 256 B"),
         "all_gather": Roof(3.7e-6, "spec", "assumed = all_reduce; no record"),
     },
+    collective_group=8,
     min_dma_row_bytes=512,
     min_dma_bulk_bytes=64 * 1024,
     max_static_dmas=128,

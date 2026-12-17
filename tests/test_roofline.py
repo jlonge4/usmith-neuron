@@ -208,3 +208,46 @@ def test_attribute_prefill_compute_bound_roofline():
     assert r["pct_of_roof"] == pytest.approx(80.0, rel=1e-3)
     assert r["hbm_write_MB"] > 0
     assert "compute-bound" in r["diagnosis"]
+
+
+def test_collective_latency_applies_only_at_its_group_size(tmp_path):
+    from usmith.hw import TRN2_LNC2, get_hardware
+    from usmith.kernels import reference  # noqa: F401
+    from usmith.kernels.registry import get
+    ar = get("all_reduce").cost
+    assert ar is not None
+    at4 = ar({"world": 4}, [((1, 1024), "bf16")], [])
+    at64 = ar({"world": 64}, [((1, 1024), "bf16")], [])
+    at128 = ar({"world": 128}, [((1, 1024), "bf16")], [])
+    # the TP4 nccom latency prices a 4-rank all-reduce, not a 64-rank one
+    a4, a64 = TRN2_LNC2.collective_alpha("all_reduce", 4), TRN2_LNC2.collective_alpha("all_reduce", 64)
+    assert a4 is not None and a4.value == pytest.approx(8e-6)
+    assert a64 is not None and a64.value == pytest.approx(10.4e-6)  # nccom-test g=64
+    assert TRN2_LNC2.collective_alpha("all_reduce", 128) is None  # no record at 128 ranks
+    assert at4.t_memory(TRN2_LNC2) > 8e-6
+    assert at128.t_memory(TRN2_LNC2) < 1e-6
+    # an "op@world" roof applies to that world only; a roofs file without a group applies to any world
+    p = tmp_path / "roofs.json"
+    p.write_text('{"hardware": "trn2-lnc2", "collective_latency": {"all_reduce@64": 3.1e-5}}')
+    hw = get_hardware("trn2-lnc2", p)
+    assert at64.t_memory(hw) == pytest.approx(3.1e-5, rel=0.05)
+    p.write_text('{"hardware": "trn2-lnc2", "collective_latency": {"all_reduce": 2e-5}}')
+    hw = get_hardware("trn2-lnc2", p)
+    a = hw.collective_alpha("all_reduce", 64)
+    assert a is not None and a.value == pytest.approx(2e-5)
+    p.write_text('{"hardware": "trn2-lnc2", "collective_latency": {"all_reduce": 2e-5}, "collective_group": 8}')
+    hw = get_hardware("trn2-lnc2", p)
+    a = hw.collective_alpha("all_reduce", 8)
+    assert a is not None and a.value == pytest.approx(2e-5)
+    assert hw.collective_alpha("all_reduce", 64) is None
+
+
+def test_collective_wire_dtype_prices_the_wire_bytes():
+    from usmith.kernels import reference  # noqa: F401  registers the factory kernels
+    from usmith.kernels.registry import get
+    ar = get("all_reduce").cost
+    assert ar is not None
+    bf = ar({"world": 64}, [((32, 5120), "bf16")], None)
+    f32 = ar({"world": 64, "wire_dtype": "fp32"}, [((32, 5120), "bf16")], None)
+    b = lambda c: sum(t.bytes_each * t.count for t in c.transfers)
+    assert b(f32) == pytest.approx(2 * b(bf))

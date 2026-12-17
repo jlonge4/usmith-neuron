@@ -17,7 +17,9 @@ from dataclasses import dataclass, field
 
 from .hw import Hardware
 
-DTYPE_BYTES = {"bf16": 2, "fp16": 2, "fp32": 4, "fp8": 1, "int8": 1, "int32": 4}
+# fp4: two values per byte (block scales are separate tensors, e.g. one e8m0 byte per 32 values).
+DTYPE_BYTES = {"bf16": 2, "fp16": 2, "fp32": 4, "fp8": 1, "fp4": 0.5, "e8m0": 1, "int8": 1, "int32": 4,
+               "int64": 8}
 
 
 @dataclass(frozen=True)
@@ -52,7 +54,8 @@ class OpCost:
     dtype: str = "bf16"
     engine: str = "te"  # the engine the compute roof belongs to
     note: str = ""
-    latency_key: str | None = None  # collectives: add hw.collective_latency[key]
+    latency_key: str | None = None  # collectives: add hw.collective_alpha(key, world)
+    world: int | None = None  # collectives: ranks in the group
 
     def q_bytes(self, lnc: int = 1) -> float:
         return sum(t.total(lnc) for t in self.transfers)
@@ -68,7 +71,8 @@ class OpCost:
         if self.engine == "cc":  # collective: bytes cross the link, not HBM->SBUF
             if hw.link_bw is None:
                 raise ValueError(f"{hw.name} has no link roof; add one to price collectives")
-            alpha = hw.collective_latency[self.latency_key].value if self.latency_key in hw.collective_latency else 0.0
+            roof = hw.collective_alpha(self.latency_key, self.world)
+            alpha = roof.value if roof else 0.0
             return alpha + self.q_bytes(1) / hw.link_bw.value
         return self.q_bytes(hw.lnc) / hw.hbm_bw.value
 

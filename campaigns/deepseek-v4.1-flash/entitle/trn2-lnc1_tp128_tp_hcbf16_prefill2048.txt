@@ -1,0 +1,28 @@
+trn2-lnc1 (LNC=1, per logical core)
+  P[bf16] = 78.60 TFLOP/s (spec) ridge=210
+  P[fp8] = 158.00 TFLOP/s (spec) ridge=421
+  P[fp32] = 20.00 TFLOP/s (spec) ridge=53
+  BW = 375.0 GB/s (spec)
+  link = 640 GB/s (spec)
+Entitlement of dsv41.prefill.C2048 on trn2-lnc1  context={'prefix': 0}
+  WARNING: no measured all_reduce latency at world 64 on trn2-lnc1: collective floors are link bandwidth only
+  WARNING: no measured all_reduce latency at world 128 on trn2-lnc1: collective floors are link bandwidth only
+  WARNING: no measured all_gather latency at world 128 on trn2-lnc1: collective floors are link bandwidth only
+  roofs: {'P[bf16]': '78.60T spec', 'P[fp8]': '158.00T spec', 'P[fp32]': '20.00T spec', 'BW': '375G spec'}
+  floor_ideal          52262.9 us   (W=3557.283 GFLOP, mandatory Q=5.270 GB, collectives 7004.9 us)
+  floor_as_written    169818.8 us   (sum of node floors, no cross-node overlap)
+  structure headroom  117555.8 us   (fix Q: fuse / keep resident)
+  by kernel (sum of node floors):
+    ds_hc_post          40265.3 us   23.7%
+    linear              36119.7 us   21.3%
+    ds_hc_pre           22649.2 us   13.3%
+    ds_hc_mix           18147.4 us   10.7%
+    ds_experts          15798.5 us    9.3%
+    rmsnorm             10071.4 us    5.9%
+    add                  6710.9 us    4.0%
+    all_reduce           6679.3 us    3.9%
+    ds_router            4098.3 us    2.4%
+    ds_engram_gate       1454.5 us    0.9%
+    ds_sparse_attn       1320.5 us    0.8%
+    ds_index_select      1252.7 us    0.7%
+

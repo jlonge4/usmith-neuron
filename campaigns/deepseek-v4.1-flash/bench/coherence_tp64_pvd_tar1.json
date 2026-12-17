@@ -1,0 +1,29 @@
+{
+ "date": "2026-12-16",
+ "server": "usmith-serve --executor nrt, 127.0.0.1",
+ "code": "serve_manifest b532439 (--prefill-via-decode), loader 8006ddb",
+ "neffs": "tar 1 decode_1/8/32_Lall (a759614, T008 opts, ar_wire=fp32)",
+ "layout": "trn2.48xlarge LNC2 TP64",
+ "temperature": 0,
+ "load": "resident tensors on 64 ranks in 81.1 s (1214.9 GB); programs 5.2 s",
+ "completions": [
+  {
+   "prompt": "The capital of France is",
+   "max_tokens": 32,
+   "text": " Paris.\nThe\nThe\nThe\nThe\nThe\nThe\nThe\nThe\nThe\nThe\nThe\nThe\nThe\nThe\n",
+   "wall_ms": 2734
+  },
+  {
+   "prompt": "def fibonacci(n):",
+   "max_tokens": 48,
+   "text": " if n <= 1: return n else: return(fibonacci(n-1) + fibonacci(n-2)) nterms = int(input(\"Enter a number?\")) if nterms <= 0: print(\"Please enter a positive",
+   "wall_ms": 3015
+  },
+  {
+   "prompt": "Q: What is 17 + 25?\nA:",
+   "max_tokens": 16,
+   "text": " 42\nQ: What is 17 + 25?\nA: ",
+   "wall_ms": 1680
+  }
+ ]
+}

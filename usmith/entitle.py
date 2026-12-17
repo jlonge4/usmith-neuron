@@ -128,8 +128,9 @@ def entitle(prog: Program, hw: Hardware, ctx: dict | None = None) -> Entitlement
         times[n.name] = tb
         if c.engine == "cc":
             ent.t_collectives += tb
-            if c.latency_key not in hw.collective_latency:
-                w = f"no measured {c.latency_key} latency on {hw.name}: collective floors are link bandwidth only"
+            if hw.collective_alpha(c.latency_key, c.world) is None:
+                at = f" at world {c.world}" if c.world else ""
+                w = f"no measured {c.latency_key} latency{at} on {hw.name}: collective floors are link bandwidth only"
                 if w not in ent.warnings:
                     ent.warnings.append(w)
         else:

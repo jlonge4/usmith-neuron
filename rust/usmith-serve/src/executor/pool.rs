@@ -86,6 +86,32 @@ impl Drop for RankPool {
     }
 }
 
+struct FnPtr(*const (dyn Fn(usize) -> Result<()> + Sync));
+// SAFETY: the pointee is Sync and `each_rank` blocks until every job using it has finished.
+unsafe impl Send for FnPtr {}
+
+/// Run `f(r)` for every rank `r < n` concurrently: on the pool's threads when there is one (job 0 on this
+/// thread), else in order on this thread. Returns only after every call finished; results in rank order.
+pub fn each_rank(pool: Option<&RankPool>, n: usize, f: &(dyn Fn(usize) -> Result<()> + Sync)) -> Vec<Result<()>> {
+    match pool {
+        Some(pool) if n > 1 => {
+            // SAFETY (lifetime erased): `run` returns only after every job finished, while `f` is borrowed
+            let f: &'static (dyn Fn(usize) -> Result<()> + Sync) = unsafe { std::mem::transmute(f) };
+            let jobs: Vec<Job> = (0..n)
+                .map(|r| {
+                    let p = FnPtr(f as *const _);
+                    Box::new(move || {
+                        let p = p;
+                        unsafe { (*p.0)(r) }
+                    }) as Job
+                })
+                .collect();
+            pool.run(jobs)
+        }
+        _ => (0..n).map(f).collect(),
+    }
+}
+
 /// Collect per-rank results into one error naming the first failing rank.
 pub fn first_error(results: Vec<Result<()>>) -> Result<()> {
     for (r, res) in results.into_iter().enumerate() {
@@ -131,6 +157,28 @@ mod tests {
         // the panicked worker keeps serving
         let jobs: Vec<Job> = (0..4).map(|_| Box::new(|| Ok(())) as Job).collect();
         assert!(first_error(pool.run(jobs)).is_ok());
+    }
+
+    #[test]
+    fn each_rank_runs_every_rank_concurrently_and_inline_without_a_pool() {
+        let pool = RankPool::new(4);
+        let b = std::sync::Barrier::new(4);
+        let hits = AtomicUsize::new(0);
+        let f = |r: usize| {
+            b.wait(); // deadlocks unless all four run at once
+            hits.fetch_add(r + 1, Ordering::SeqCst);
+            if r == 2 { bail!("boom") } else { Ok(()) }
+        };
+        let res = each_rank(Some(&pool), 4, &f);
+        assert_eq!(hits.load(Ordering::SeqCst), 10);
+        assert!(res[2].is_err() && res[0].is_ok() && res[3].is_ok());
+        let seen = std::sync::Mutex::new(Vec::new());
+        let g = |r: usize| {
+            seen.lock().unwrap().push(r);
+            Ok(())
+        };
+        assert!(first_error(each_rank(None, 3, &g)).is_ok());
+        assert_eq!(*seen.lock().unwrap(), vec![0, 1, 2]);
     }
 
     #[test]

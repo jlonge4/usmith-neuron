@@ -13,6 +13,7 @@
 
 pub mod config;
 pub mod engine;
+pub mod engram;
 pub mod executor;
 pub mod mm;
 pub mod mrope;

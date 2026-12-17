@@ -1,0 +1,106 @@
+T001 sweep (tool: usmith.entitle over engines.deepseek_v4_1_flash programs, USMITH_DSV41_OPTS per row).
+Each cell: floor_ideal ms / the same floor with every collective at its nccom-measured time for its message size
+(log-size interpolation of trn2_collectives_lnc2.json, 64 ranks and below). trn2-lnc2: link 329 GB/s (roofs.json) and
+small-message latency per group size (usmith/hw.py). trn2-lnc1 has no measured collective: its floor_ideal prices
+collectives at the spec link only, and its measured column uses the LNC2 record at the nearest group at or above
+(proxy=True; optimistic for 128 ranks). REF = reference row. Experts fp8. ALL = hc+wq_a+wkv+wo_b+router+comp.
+
+hw          tp moe  opts                         | dec B1 kv1536 | dec B32 kv1536 | dec B32 kv8192 | prefill C2048 | coll(B1) proxy
+trn2-lnc2   64 tp   hc_dtype=bf16                |  2.576/ 3.408 |  8.942/10.847 |  9.074/10.979 |  39.14/ 57.15 | 93 False
+trn2-lnc2   64 tp   -                            |  2.686/ 3.518 |  9.052/10.957 |  9.184/11.089 |  39.14/ 57.15 | 93 False
+trn2-lnc2   64 ep16 hc_dtype=bf16                |  2.885/ 3.717 |  8.942/10.847 |  9.074/10.979 |  39.14/ 57.15 | 93 False
+trn2-lnc2   64 tp   hc_dtype=bf16,attn_dp=8      |  3.417/ 3.788 |  9.376/10.817 |  9.392/10.834 |  51.54/ 75.95 | 133 False
+trn2-lnc2   64 ep16 -                            |  2.995/ 3.826 |  9.052/10.957 |  9.184/11.089 |  39.14/ 57.15 | 93 False
+trn2-lnc2   64 tp   attn_dp=8                    |  3.527/ 3.898 |  9.486/10.927 |  9.502/10.943 |  51.54/ 75.95 | 133 False
+trn2-lnc2   64 ep16 hc_dtype=bf16,attn_dp=8      |  3.726/ 4.097 |  9.376/10.817 |  9.392/10.834 |  51.54/ 75.95 | 133 False
+trn2-lnc2   64 ep16 attn_dp=8                    |  3.836/ 4.207 |  9.486/10.927 |  9.502/10.943 |  51.54/ 75.95 | 133 False
+trn2-lnc2   64 tp   shard=ALL,hc_dtype=bf16      |  4.138/ 4.613 | 10.536/12.515 | 10.667/12.646 |  31.54/ 54.96 | 340 False
+trn2-lnc2   64 tp   shard=ALL                    |  4.140/ 4.615 | 10.537/12.516 | 10.669/12.648 |  31.54/ 54.96 | 340 False
+trn2-lnc1  128 tp   hc_dtype=bf16                |  2.810/ 4.618 |  9.159/12.152 |  9.410/12.403 |  52.26/ 77.82 | 93 True
+trn2-lnc1  128 tp   shard=ALL,hc_dtype=bf16      |  0.553/ 4.756 |  6.918/12.740 |  7.169/12.991 |  19.87/ 54.53 | 340 True
+trn2-lnc1  128 tp   shard=ALL                    |  0.554/ 4.758 |  6.920/12.742 |  7.171/12.993 |  19.87/ 54.53 | 340 True
+trn2-lnc2   64 tp   shard=ALL,attn_dp=8          |  4.537/ 4.813 | 10.501/11.989 | 10.518/12.005 |  42.80/ 70.83 | 340 False
+trn2-lnc1  128 tp   -                            |  3.019/ 4.828 |  9.369/12.362 |  9.620/12.613 |  52.26/ 77.82 | 93 True
+trn2-lnc1  128 tp   hc_dtype=bf16,attn_dp=8      |  3.333/ 4.898 |  8.999/11.739 |  9.031/11.770 |  63.55/ 87.18 | 133 True
+trn2-lnc1  128 ep16 hc_dtype=bf16                |  3.105/ 4.913 |  9.159/12.152 |  9.410/12.403 |  52.26/ 77.82 | 93 True
+trn2-lnc2   64 ep16 shard=ALL,hc_dtype=bf16      |  4.447/ 4.922 | 10.536/12.515 | 10.667/12.646 |  31.54/ 54.96 | 340 False
+trn2-lnc2   64 ep16 shard=ALL                    |  4.449/ 4.924 | 10.537/12.516 | 10.669/12.648 |  31.54/ 54.96 | 340 False
+trn2-lnc1  128 tp   shard=ALL,attn_dp=8          |  1.333/ 5.020 |  7.003/12.007 |  7.034/12.039 |  33.95/ 65.05 | 380 True
+trn2-lnc1  128 ep16 shard=ALL,hc_dtype=bf16      |  0.848/ 5.051 |  6.918/12.740 |  7.169/12.991 |  19.87/ 54.53 | 340 True
+trn2-lnc1  128 ep16 shard=ALL                    |  0.849/ 5.052 |  6.920/12.742 |  7.171/12.993 |  19.87/ 54.53 | 340 True
+trn2-lnc1  128 tp   attn_dp=8                    |  3.542/ 5.107 |  9.209/11.948 |  9.240/11.980 |  63.55/ 87.18 | 133 True
+trn2-lnc2   64 ep16 shard=ALL,attn_dp=8          |  4.846/ 5.122 | 10.501/11.989 | 10.518/12.005 |  42.80/ 70.83 | 340 False
+trn2-lnc1  128 ep16 -                            |  3.314/ 5.123 |  9.369/12.362 |  9.620/12.613 |  52.26/ 77.82 | 93 True
+trn2-lnc1  128 ep16 hc_dtype=bf16,attn_dp=8      |  3.628/ 5.193 |  8.999/11.739 |  9.031/11.770 |  63.55/ 87.18 | 133 True
+trn2-lnc2   64 ep   hc_dtype=bf16                |  4.368/ 5.199 |  8.942/10.847 |  9.074/10.979 |  39.14/ 57.15 | 93 False
+trn2-lnc2   64 ep   -                            |  4.478/ 5.309 |  9.052/10.957 |  9.184/11.089 |  39.14/ 57.15 | 93 False
+trn2-lnc1  128 ep16 shard=ALL,attn_dp=8          |  1.627/ 5.315 |  7.003/12.007 |  7.034/12.039 |  33.95/ 65.05 | 380 True
+trn2-lnc1  128 ep16 attn_dp=8                    |  3.837/ 5.402 |  9.209/11.948 |  9.240/11.980 |  63.55/ 87.18 | 133 True
+trn2-lnc2   64 ep   hc_dtype=bf16,attn_dp=8      |  5.209/ 5.580 |  9.376/10.817 |  9.392/10.834 |  51.54/ 75.95 | 133 False
+trn2-lnc2   64 ep   attn_dp=8                    |  5.319/ 5.690 |  9.486/10.927 |  9.502/10.943 |  51.54/ 75.95 | 133 False
+trn2-lnc2   64 ep   shard=ALL,hc_dtype=bf16      |  5.930/ 6.405 | 10.536/12.515 | 10.667/12.646 |  31.54/ 54.96 | 340 False
+trn2-lnc2   64 ep   shard=ALL                    |  5.931/ 6.407 | 10.537/12.516 | 10.669/12.648 |  31.54/ 54.96 | 340 False
+trn2-lnc2   64 ep   shard=ALL,attn_dp=8          |  6.329/ 6.605 | 10.501/11.989 | 10.518/12.005 |  42.80/ 70.83 | 340 False
+trn2-lnc1  128 ep   hc_dtype=bf16                |  6.408/ 8.216 | 11.046/14.040 | 11.297/14.291 |  52.26/ 77.82 | 93 True
+trn2-lnc1  128 ep   shard=ALL,hc_dtype=bf16      |  4.151/ 8.354 |  8.806/14.628 |  9.057/14.879 |  19.87/ 54.53 | 340 True
+trn2-lnc1  128 ep   shard=ALL                    |  4.152/ 8.355 |  8.807/14.629 |  9.058/14.880 |  19.87/ 54.53 | 340 True
+trn2-lnc1  128 ep   -                            |  6.617/ 8.426 | 11.256/14.249 | 11.507/14.500 |  52.26/ 77.82 | 93 True
+trn2-lnc1  128 ep   hc_dtype=bf16,attn_dp=8      |  6.931/ 8.496 | 10.887/13.626 | 10.918/13.658 |  63.55/ 87.18 | 133 True
+trn2-lnc1  128 ep   shard=ALL,attn_dp=8          |  4.931/ 8.618 |  8.890/13.895 |  8.922/13.926 |  33.95/ 65.05 | 380 True
+trn2-lnc1  128 ep   attn_dp=8                    |  7.140/ 8.705 | 11.096/13.836 | 11.128/13.867 |  63.55/ 87.18 | 133 True
+trn2-lnc2   32 tp   hc_dtype=bf16                |  2.858/ 3.390 | 14.966/16.985 | 15.098/17.116 |  44.87/ 64.79 | 93 False REF
+trn2-lnc2   32 tp   -                            |  2.968/ 3.500 | 15.076/17.094 | 15.207/17.226 |  44.87/ 64.79 | 93 False REF
+trn2-lnc2   32 ep16 hc_dtype=bf16                |  3.476/ 4.008 | 14.966/16.985 | 15.098/17.116 |  44.87/ 64.79 | 93 False REF
+trn2-lnc2   32 ep16 -                            |  3.586/ 4.118 | 15.076/17.094 | 15.207/17.226 |  44.87/ 64.79 | 93 False REF
+trn2-lnc2   32 tp   shard=ALL,hc_dtype=bf16      |  3.940/ 4.291 | 16.078/18.083 | 16.209/18.214 |  42.66/ 69.12 | 340 False REF
+trn2-lnc2   32 tp   shard=ALL                    |  3.944/ 4.295 | 16.081/18.086 | 16.213/18.218 |  42.66/ 69.13 | 340 False REF
+trn2-lnc1   64 tp   hc_dtype=bf16                |  3.050/ 4.859 | 14.884/17.878 | 15.135/18.129 |  56.40/ 81.98 | 93 False REF
+trn2-lnc2   32 ep16 shard=ALL,hc_dtype=bf16      |  4.558/ 4.909 | 16.078/18.083 | 16.209/18.214 |  42.66/ 69.12 | 340 False REF
+trn2-lnc2   32 ep16 shard=ALL                    |  4.561/ 4.913 | 16.081/18.086 | 16.213/18.218 |  42.66/ 69.13 | 340 False REF
+trn2-lnc2   32 tp   hc_dtype=bf16,attn_dp=8      |  4.695/ 4.931 | 16.396/17.617 | 16.412/17.633 |  75.34/ 89.74 | 133 False REF
+trn2-lnc1   64 tp   shard=ALL,hc_dtype=bf16      |  0.800/ 4.992 | 12.650/18.473 | 12.901/18.724 |  31.25/ 66.00 | 340 False REF
+trn2-lnc1   64 tp   shard=ALL                    |  0.803/ 4.996 | 12.653/18.477 | 12.905/18.728 |  31.25/ 66.01 | 340 False REF
+trn2-lnc2   32 ep   hc_dtype=bf16                |  4.464/ 4.997 | 14.966/16.985 | 15.098/17.116 |  44.87/ 64.79 | 93 False REF
+trn2-lnc2   32 tp   attn_dp=8                    |  4.805/ 5.041 | 16.505/17.727 | 16.522/17.743 |  75.34/ 89.74 | 133 False REF
+trn2-lnc1   64 tp   -                            |  3.260/ 5.068 | 15.094/18.088 | 15.345/18.339 |  56.40/ 81.98 | 93 False REF
+trn2-lnc2   32 ep   -                            |  4.574/ 5.106 | 15.076/17.094 | 15.207/17.226 |  44.87/ 64.79 | 93 False REF
+trn2-lnc1   64 ep16 hc_dtype=bf16                |  3.640/ 5.448 | 14.884/17.878 | 15.135/18.129 |  56.40/ 81.98 | 93 False REF
+trn2-lnc2   32 tp   shard=ALL,attn_dp=8          |  5.321/ 5.510 | 17.028/18.280 | 17.044/18.297 |  67.16/ 84.55 | 340 False REF
+trn2-lnc2   32 ep16 hc_dtype=bf16,attn_dp=8      |  5.313/ 5.549 | 16.396/17.617 | 16.412/17.633 |  75.34/ 89.74 | 133 False REF
+trn2-lnc1   64 ep16 shard=ALL,hc_dtype=bf16      |  1.389/ 5.582 | 12.650/18.473 | 12.901/18.724 |  31.25/ 66.00 | 340 False REF
+trn2-lnc1   64 ep16 shard=ALL                    |  1.393/ 5.585 | 12.653/18.477 | 12.905/18.728 |  31.25/ 66.01 | 340 False REF
+trn2-lnc1   64 ep16 -                            |  3.850/ 5.658 | 15.094/18.088 | 15.345/18.339 |  56.40/ 81.98 | 93 False REF
+trn2-lnc2   32 ep16 attn_dp=8                    |  5.422/ 5.659 | 16.505/17.727 | 16.522/17.743 |  75.34/ 89.74 | 133 False REF
+trn2-lnc1   64 tp   hc_dtype=bf16,attn_dp=8      |  4.308/ 5.839 | 15.459/18.139 | 15.490/18.170 |  82.84/114.29 | 133 False REF
+trn2-lnc2   32 ep   shard=ALL,hc_dtype=bf16      |  5.547/ 5.898 | 16.078/18.083 | 16.209/18.214 |  42.66/ 69.12 | 340 False REF
+trn2-lnc2   32 ep   shard=ALL                    |  5.550/ 5.901 | 16.081/18.086 | 16.213/18.218 |  42.66/ 69.13 | 340 False REF
+trn2-lnc1   64 tp   attn_dp=8                    |  4.517/ 6.049 | 15.668/18.349 | 15.700/18.380 |  82.84/114.29 | 133 False REF
+trn2-lnc1   64 tp   shard=ALL,attn_dp=8          |  2.656/ 6.077 | 13.810/18.524 | 13.842/18.555 |  59.66/ 97.25 | 340 False REF
+trn2-lnc2   32 ep16 shard=ALL,attn_dp=8          |  5.939/ 6.128 | 17.028/18.280 | 17.044/18.297 |  67.16/ 84.55 | 340 False REF
+trn2-lnc1   64 ep16 hc_dtype=bf16,attn_dp=8      |  4.898/ 6.429 | 15.459/18.139 | 15.490/18.170 |  82.84/114.29 | 133 False REF
+trn2-lnc2   32 ep   hc_dtype=bf16,attn_dp=8      |  6.301/ 6.537 | 16.396/17.617 | 16.412/17.633 |  75.34/ 89.74 | 133 False REF
+trn2-lnc1   64 ep16 attn_dp=8                    |  5.107/ 6.639 | 15.668/18.349 | 15.700/18.380 |  82.84/114.29 | 133 False REF
+trn2-lnc2   32 ep   attn_dp=8                    |  6.411/ 6.647 | 16.505/17.727 | 16.522/17.743 |  75.34/ 89.74 | 133 False REF
+trn2-lnc1   64 ep16 shard=ALL,attn_dp=8          |  3.246/ 6.667 | 13.810/18.524 | 13.842/18.555 |  59.66/ 97.25 | 340 False REF
+trn2-lnc2   32 ep   shard=ALL,attn_dp=8          |  6.928/ 7.116 | 17.028/18.280 | 17.044/18.297 |  67.16/ 84.55 | 340 False REF
+trn2-lnc1   64 ep   hc_dtype=bf16                |  6.471/ 8.280 | 14.884/17.878 | 15.135/18.129 |  56.40/ 81.98 | 93 False REF
+trn2-lnc1   64 ep   shard=ALL,hc_dtype=bf16      |  4.221/ 8.413 | 12.650/18.473 | 12.901/18.724 |  31.25/ 66.00 | 340 False REF
+trn2-lnc1   64 ep   shard=ALL                    |  4.224/ 8.417 | 12.653/18.477 | 12.905/18.728 |  31.25/ 66.01 | 340 False REF
+trn2-lnc1   64 ep   -                            |  6.681/ 8.489 | 15.094/18.088 | 15.345/18.339 |  56.40/ 81.98 | 93 False REF
+trn2-lnc1   64 ep   hc_dtype=bf16,attn_dp=8      |  7.729/ 9.260 | 15.459/18.139 | 15.490/18.170 |  82.84/114.29 | 133 False REF
+trn2-lnc1   64 ep   attn_dp=8                    |  7.938/ 9.470 | 15.668/18.349 | 15.700/18.380 |  82.84/114.29 | 133 False REF
+trn2-lnc1   64 ep   shard=ALL,attn_dp=8          |  6.077/ 9.498 | 13.810/18.524 | 13.842/18.555 |  59.66/ 97.25 | 340 False REF
+
+Single replicated-weight shards, trn2-lnc2 TP64 experts TP hc_dtype=bf16 (floor_ideal ms):
+  shard=-            decode B1 2.571  B32 8.766  prefill C2048 29.05  (spec link; see the *_shard_* files for the measured link)
+  shard=wq_a         decode B1 2.711  B32 8.908  prefill C2048 23.02  (spec link; see the *_shard_* files for the measured link)
+  shard=wkv          decode B1 2.927  B32 9.123  prefill C2048 26.94  (spec link; see the *_shard_* files for the measured link)
+  shard=wo_b         decode B1 2.635  B32 8.834  prefill C2048 24.84  (spec link; see the *_shard_* files for the measured link)
+  shard=router       decode B1 2.855  B32 9.051  prefill C2048 27.59  (spec link; see the *_shard_* files for the measured link)
+  shard=hc           decode B1 3.295  B32 9.491  prefill C2048 28.90  (spec link; see the *_shard_* files for the measured link)
+  shard=comp         decode B1 2.565  B32 8.760  prefill C2048 28.68  (spec link; see the *_shard_* files for the measured link)
+  shard=wq_a+wo_b    decode B1 2.774  B32 8.976  prefill C2048 18.81  (spec link; see the *_shard_* files for the measured link)
+
+Mixed programs, trn2-lnc2 TP64 experts TP, measured link (kv 1536, prefix 0):
+  hc_dtype=bf16                 B8+C1024 25.07 ms, B32+C1024 30.00 ms
+  hc_dtype=bf16,shard=wq_a+wo_b B8+C1024 26.25 ms, B32+C1024 31.19 ms  (shard applies to the decode rows too)

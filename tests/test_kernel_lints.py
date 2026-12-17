@@ -262,3 +262,76 @@ def test_lint_dims_files_stop_at_repo_root(tmp_path):
     (repo / ".git").mkdir(parents=True)
     (repo / "k").mkdir()
     assert dma_lint.dims_from_files(repo / "k" / "x.py") == {}
+
+
+def test_isa_lint_flags_float_tensor_tensor_divide():
+    from usmith.graph import isa_lint
+
+    bad = """
+import nki.isa as nisa
+import nki.language as nl
+def k(a, b, c):
+    nisa.tensor_tensor(a, b, c, nl.divide)
+    nisa.tensor_tensor(dst=a, data1=b, data2=c, op=nl.divide)
+"""
+    assert len(isa_lint.violations(bad)) == 2
+    good = """
+import nki.isa as nisa
+import nki.language as nl
+def k(a, b, c, i):
+    nisa.reciprocal(dst=c, data=c)
+    nisa.tensor_tensor(a, b, c, nl.multiply)
+    nisa.tensor_scalar(a, b, op0=nl.divide, operand0=2.0)
+    nisa.tensor_tensor(i, i, i, nl.divide)  # isa-lint: allowed (int32 tiles)
+"""
+    assert isa_lint.violations(good) == []
+
+
+def test_isa_lint_runs_in_usmith_lint(tmp_path):
+    f = tmp_path / "k.py"
+    f.write_text("import nki.isa as nisa\nimport nki.language as nl\n"
+                 "def k(a, b, c):\n    nisa.tensor_tensor(a, b, c, op=nl.divide)\n")
+    errs, _ = dma_lint.inspect_paths([f])
+    assert any("op=divide" in e for e in errs)
+
+
+def test_isa_lint_flags_bf16_tensor_scalar_operand():
+    from usmith.graph import isa_lint
+
+    src = """
+import nki.isa as nisa
+import nki.language as nl
+bf = nl.bfloat16
+
+def k(x):
+    a = nl.ndarray((128, 1), dtype=bf, buffer=nl.sbuf)
+    b = nl.ndarray((128, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(x, x, op0=nl.add, operand0=a)
+    nisa.tensor_scalar(x, x, nl.add, a[0:128, 0:1])
+    nisa.scalar_tensor_tensor(dst=x, data=x, op0=nl.multiply, operand0=b, op1=nl.add, operand1=x)
+    nisa.tensor_scalar(x, x, op0=nl.add, operand0=b)
+    nisa.tensor_scalar(x, x, op0=nl.add, operand0=a)  # isa-lint: allowed
+    a = nl.ndarray((128, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(x, x, op0=nl.add, operand0=a)
+
+def other(x):
+    b = nl.ndarray((128, 1), dtype=nl.bfloat16, buffer=nl.sbuf)
+    nisa.tensor_scalar_reduce(dst=x, data=x, op0=nl.greater_equal, operand0=b, reduce_op=nl.add)
+"""
+    v = isa_lint.violations(src)
+    assert [int(s.split(":")[1]) for s in v] == [9, 10, 19], v
+
+
+def test_isa_lint_flags_implicit_accumulate_into_psum_slice():
+    from usmith.graph import isa_lint
+    src = """
+import nki.isa as nisa
+def k(ps, a, b):
+    nisa.nc_matmul(dst=ps[0:128, 0:3], stationary=a, moving=b)
+    nisa.nc_matmul(dst=ps.ap(pattern=[[3, 128], [1, 3]], offset=3), stationary=a, moving=b)
+    nisa.nc_matmul(dst=ps[0:128, 0:3], stationary=a, moving=b, accumulate=False)
+    nisa.nc_matmul(dst=ps, stationary=a, moving=b)
+    nisa.nc_matmul(ps[0:128, 3:6], a, b)
+"""
+    v = isa_lint.violations(src, "k.py")
+    assert [int(x.split(":")[1]) for x in v] == [4, 5, 8], v

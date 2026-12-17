@@ -86,6 +86,7 @@ class Layout:
     dtype: str = "bf16"
     kv_dtype: str = "bf16"
     moe_layout: str = "tp"  # MoE models: "tp" (every expert split) or "ep" (whole experts per rank)
+    weight_dtype: str | None = None  # HBM weight format (schemas.WeightFormat); None means ``dtype``
 
     @property
     def num_slots(self) -> int:

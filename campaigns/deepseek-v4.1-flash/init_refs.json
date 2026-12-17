@@ -1,0 +1,9 @@
+{
+  "reviewed": {
+    "transformers:models/deepseek_v41": "2026-12-16T15:54:08+00:00 (inspected on CPU host; findings in campaigns/deepseek-v4.1-flash/REFERENCES.md)",
+    "engines/qwen3_6_35b_a3b": "2026-12-16T15:54:08+00:00 (inspected on CPU host; findings in campaigns/deepseek-v4.1-flash/REFERENCES.md)",
+    "nkilib": "2026-12-16T15:54:08+00:00 (inspected on CPU host; findings in campaigns/deepseek-v4.1-flash/REFERENCES.md)",
+    "neuronx-distributed-inference:models/deepseek": "2026-12-16T15:54:08+00:00 (inspected on CPU host; findings in campaigns/deepseek-v4.1-flash/REFERENCES.md)",
+    "vllm-neuron:docs/model-recipes": "2026-12-16T15:54:08+00:00 (inspected on CPU host; findings in campaigns/deepseek-v4.1-flash/REFERENCES.md)"
+  }
+}

@@ -39,6 +39,52 @@ def test_campaign_schema_rejects_extra_keys_and_bad_values(tmp_path):
         CampaignConfig.from_yaml(p)
 
 
+def test_layout_weight_dtype_is_optional_and_checked(tmp_path):
+    from usmith.campaign import load
+    raw = yaml.safe_load((CAMP / "campaign.yaml").read_text())
+    p = tmp_path / "campaign.yaml"
+    for fmt in ("fp8", "bf16", "fp4-in-hbm"):
+        raw["layout"]["weight_dtype"] = fmt
+        p.write_text(yaml.safe_dump(raw))
+        assert CampaignConfig.from_yaml(p).layout.weight_dtype == fmt
+        assert load(tmp_path).layout.weight_dtype == fmt
+    raw["layout"]["weight_dtype"] = "int3"
+    p.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValidationError):
+        CampaignConfig.from_yaml(p)
+    del raw["layout"]["weight_dtype"]
+    p.write_text(yaml.safe_dump(raw))
+    assert load(tmp_path).layout.weight_dtype is None
+
+
+def test_moe_layout_accepts_hybrid_ep_groups(tmp_path):
+    raw = yaml.safe_load((CAMP / "campaign.yaml").read_text())
+    p = tmp_path / "campaign.yaml"
+    for v in ("tp", "ep", "ep16"):
+        raw["layout"]["moe_layout"] = v
+        p.write_text(yaml.safe_dump(raw))
+        assert CampaignConfig.from_yaml(p).layout.moe_layout == v
+    for bad in ("ep0", "dp", "ep-4"):
+        raw["layout"]["moe_layout"] = bad
+        p.write_text(yaml.safe_dump(raw))
+        with pytest.raises(ValidationError):
+            CampaignConfig.from_yaml(p)
+    from usmith.cli import _moe_layout
+    assert _moe_layout("ep8") == "ep8"
+    import argparse
+    with pytest.raises(argparse.ArgumentTypeError):
+        _moe_layout("ep0")
+
+
+def test_fp4_tensors_pack_two_values_per_byte():
+    from usmith import roofline as rl
+    from usmith.graph.ir import Tensor
+    assert Tensor("w", (3, 5), "fp4", "weight").nbytes() == 8  # 15 values -> 7.5 bytes, rounded up
+    assert Tensor("s", (4, 2), "e8m0", "weight").nbytes() == 8
+    op = rl.linear(1, 64, 32, "bf16", weight_dtype="fp4")
+    assert op.transfers[1].bytes_each == 64 * 32 / 2
+
+
 def test_audit_catches_roof_hardware_mismatch_and_status_bloat(tmp_path):
     cfg = yaml.safe_load((CAMP / "campaign.yaml").read_text())
     (tmp_path / "campaign.yaml").write_text(yaml.safe_dump(cfg))
