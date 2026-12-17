@@ -7,9 +7,14 @@ them in program order, prints src/dst memory, shape and dtype, and flags the for
 * sbuf-to-sbuf with more than ``sb_max_rows`` rows (trn2 runtime: "Unsupported algorithm for two-dimensional
   (sb2sb) input" on a [128, 8192] fp32 all-reduce);
 * sbuf-to-sbuf with a dtype outside ``sb_dtypes`` (one-row tiles may also use ``sb_row1_dtypes``);
-* a source and destination in different memories.
+* sbuf-to-sbuf with a source tile above ``sb_max_bytes`` per partition (``--sb-max-bytes``; a [128, 4096] fp32
+  all-reduce, 16 KB per partition, posts);
+* a source and destination in different memories;
+* with ``--flag-hbm``, any HBM collective (no device rollout has passed with one).
 
-  usmith cclint --ops engines.<e>.ccops:program_ccops --phase prefill --bucket 1024 [--opts ...]
+  usmith cclint --ops engines.<e>.ccops:program_ccops --phase prefill --bucket 1024 [--opts ...] [--flag-hbm]
+
+The CLI defaults are the device-proven sb2sb envelope (<= 128 rows, bf16/fp32, <= 16 KB per partition).
 """
 from __future__ import annotations
 
@@ -31,16 +36,22 @@ class CcOp:
 
 
 def flags(op: CcOp, sb_max_rows: int = 1, sb_dtypes: Sequence[str] = ("bf16",),
-          sb_row1_dtypes: Sequence[str] = ("bf16", "fp32")) -> list[str]:
+          sb_row1_dtypes: Sequence[str] = ("bf16", "fp32"), sb_max_bytes: int | None = None,
+          flag_hbm: bool = False) -> list[str]:
     out = []
     if op.src_mem != op.dst_mem:
         out.append(f"src {op.src_mem} != dst {op.dst_mem}")
+    if flag_hbm and "hbm" in (op.src_mem, op.dst_mem):
+        out.append("hbm collective (not device-proven)")
     if op.src_mem == "sbuf" and op.dst_mem == "sbuf":
         if op.rows > sb_max_rows:
             out.append(f"sb2sb with {op.rows} rows > {sb_max_rows}")
         ok = sb_row1_dtypes if op.rows <= 1 else sb_dtypes
         if op.dtype not in ok:
             out.append(f"sb2sb dtype {op.dtype} not in {tuple(ok)}")
+        nb = op.cols * (4 if op.dtype in ("fp32", "float32") else 2)
+        if sb_max_bytes is not None and nb > sb_max_bytes:
+            out.append(f"sb2sb {nb} B per partition > {sb_max_bytes}")
     return out
 
 
@@ -61,15 +72,18 @@ def main(argv=None) -> int:
     ap.add_argument("--phase", default="decode")
     ap.add_argument("--bucket", default="1")
     ap.add_argument("--opts", default=None)
-    ap.add_argument("--sb-max-rows", type=int, default=1)
-    ap.add_argument("--sb-dtypes", default="bf16")
+    ap.add_argument("--sb-max-rows", type=int, default=128)
+    ap.add_argument("--sb-dtypes", default="bf16,fp32")
     ap.add_argument("--sb-row1-dtypes", default="bf16,fp32")
+    ap.add_argument("--sb-max-bytes", type=int, default=16384)
+    ap.add_argument("--flag-hbm", action="store_true")
     ap.add_argument("--flagged-only", action="store_true")
     a = ap.parse_args(argv)
     kw = {} if a.opts is None else {"opts": a.opts}
     ops = _hook(a.ops)(a.phase, a.bucket, **kw)
     res = check(ops, sb_max_rows=a.sb_max_rows, sb_dtypes=tuple(a.sb_dtypes.split(",")),
-                sb_row1_dtypes=tuple(a.sb_row1_dtypes.split(",")))
+                sb_row1_dtypes=tuple(a.sb_row1_dtypes.split(",")), sb_max_bytes=a.sb_max_bytes,
+                flag_hbm=a.flag_hbm)
     bad = 0
     for i, op, why in res:
         bad += bool(why)

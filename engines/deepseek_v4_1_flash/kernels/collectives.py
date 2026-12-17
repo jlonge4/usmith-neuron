@@ -24,40 +24,65 @@ def _group(world: int):
     return ncc.ReplicaGroup([list(range(world))])
 
 
-# Rows that may use one SBUF-to-SBUF all-reduce. Only the decode B1 row form ([1, F], bf16 or fp32, F <= 8192) is
-# proven on device for every shape the step uses. A prefill [128, 8192] fp32 sb2sb tile failed to post (runtime:
-# "Unsupported algorithm for two-dimensional (sb2sb) input", op 362 = l20.i_ar at 966ed07), so every multi-row
-# all-reduce goes HBM to HBM. USMITH_AR_SB_ROWS=32 restores the T008 decode B8/B32 form (posted on device).
-AR_SB_ROWS = int(os.environ.get("USMITH_AR_SB_ROWS", "1"))
+# Collective forms. "sb": SBUF-to-SBUF tiles only (the a759614 / T008 forms, the only ones a device rollout has
+# passed): the all-reduce in [<= 128 rows, <= AR_SB_BYTES per partition] tiles (a [128, 8192] fp32 tile, 32 KB
+# per partition, failed to post at 966ed07; [128, 4096] fp32 and [128, 6144] bf16 posted), the all-gather in SBUF
+# column blocks (ds_all_gather_sb). "hbm": one private-HBM collective per tensor (2b334c4 / 6624203 / 788a083;
+# the decode_1_L0 rollout at ac838bb gave all-zero logits through the HBM gather, and passed with USMITH_AG=sb).
+# Default "sb"; USMITH_AR=hbm / USMITH_AG=hbm select the HBM forms; USMITH_AR_SB_ROWS (hbm form only) keeps
+# tiles of up to that many rows in SBUF.
+AR_SB_BYTES = 16384
 
 
-def ar_plan(n: int, F: int, dtype: str, sb_rows: int | None = None):
-    """The collectives ds_all_reduce issues for x [n, F]: [(src_mem, dst_mem, rows, cols, dtype)]. ds_all_reduce
-    follows this list, so a static check of the plan is a check of the kernel."""
-    sb_rows = AR_SB_ROWS if sb_rows is None else sb_rows
+def _form(kind: str) -> str:
+    return os.environ.get(f"USMITH_{kind}", "sb")
+
+
+def _isz(dtype) -> int:
+    return 4 if str(dtype) in ("fp32", "float32") or dtype == nl.float32 else 2
+
+
+def ar_plan(n: int, F: int, dtype, sb_rows: int | None = None):
+    """The collectives ds_all_reduce issues for x [n, F]: [(src_mem, dst_mem, rows, cols, dtype)] in order.
+    ds_all_reduce follows this list, so a static check of the plan is a check of the kernel."""
+    if _form("AR") == "sb":
+        CB = max(1, min(F, AR_SB_BYTES // _isz(dtype)))
+        return [("sbuf", "sbuf", min(P, n - r0), min(CB, F - c0), dtype)
+                for r0 in range(0, n, P) for c0 in range(0, F, CB)]
+    sb_rows = int(os.environ.get("USMITH_AR_SB_ROWS", "1")) if sb_rows is None else sb_rows
     if n <= sb_rows:
         return [("sbuf", "sbuf", n, F, dtype)]
     return [("hbm", "hbm", n, F, dtype)]
 
 
-def ag_plan(n: int, F: int, dtype: str, world: int = 64):
-    """The collectives ds_all_gather issues: one HBM all-gather of [n, F] into [world * n, F]."""
+def ag_plan(n: int, F: int, dtype, world: int = 64):
+    """The collectives ds_all_gather issues: one HBM all-gather of [n, F] into [world * n, F], or (USMITH_AG=sb)
+    the SBUF column blocks of ds_all_gather_sb."""
+    if _form("AG") == "sb":
+        CB = max(1, min(F, GB // (world * _isz(dtype))))
+        return [("sbuf", "sbuf", min(P, n - r0), min(CB, F - c0), dtype)
+                for r0 in range(0, n, P) for c0 in range(0, F, CB)]
     return [("hbm", "hbm", n, F, dtype)]
 
 
 @nki.jit
 def ds_all_reduce(x, world: int = 64, out=None):
-    """n <= AR_SB_ROWS: one SBUF all-reduce of [n, F]. Otherwise one HBM all-reduce of the whole [n, F] (private
-    HBM source and destination, as in ds_all_gather), which is also 1 collective instead of ceil(n / 128)."""
+    """Follows ar_plan: SBUF tiles (each DMA'd in, reduced, DMA'd out to its place in out) or one HBM all-reduce
+    of the whole [n, F] (private HBM source and destination, as in ds_all_gather)."""
     n, F = x.shape
     out = into(out, (n, F), x.dtype)
-    ((src_mem, _, _, _, _),) = ar_plan(n, F, "x")
-    if src_mem == "sbuf":
-        src = nl.ndarray((n, F), dtype=x.dtype, buffer=nl.sbuf, name=nm("ar_src"))
-        nisa.dma_copy(dst=src, src=x)
-        dst = nl.ndarray((n, F), dtype=x.dtype, buffer=nl.sbuf, name=nm("ar_dst"))
-        ncc.all_reduce(srcs=[src], dsts=[dst], replica_group=_group(world), op=nl.add)
-        nisa.dma_copy(dst=out, src=dst)
+    plan = ar_plan(n, F, x.dtype)
+    if plan[0][0] == "sbuf":
+        r0 = c0 = 0
+        for i, (_, _, tt, cb, _) in enumerate(plan):
+            src = nl.ndarray((tt, cb), dtype=x.dtype, buffer=nl.sbuf, name=nm(f"ar_src{i}"))
+            nisa.dma_copy(dst=src, src=x[r0:r0 + tt, c0:c0 + cb])
+            dst = nl.ndarray((tt, cb), dtype=x.dtype, buffer=nl.sbuf, name=nm(f"ar_dst{i}"))
+            ncc.all_reduce(srcs=[src], dsts=[dst], replica_group=_group(world), op=nl.add)
+            nisa.dma_copy(dst=out[r0:r0 + tt, c0:c0 + cb], src=dst)
+            c0 += cb
+            if c0 >= F:
+                r0, c0 = r0 + tt, 0
         return out
     xs = nl.ndarray((n, F), dtype=x.dtype, buffer=nl.hbm, name=nm("ar_src"))  # hbm-lint: allowed (collective source)
     for r0 in range(0, n, P):  # HBM -> HBM DMAs of <= 128 rows, as step_ops._copy

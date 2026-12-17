@@ -20,6 +20,14 @@ def test_sb2sb_rows_and_dtype_flags():
     assert flags(_op("hbm", "sbuf", 1, "bf16")) == ["src hbm != dst sbuf"]
 
 
+def test_sb2sb_bytes_and_hbm_flags():
+    kw = dict(sb_max_rows=128, sb_dtypes=("bf16", "fp32"), sb_max_bytes=16384)
+    assert flags(_op("sbuf", "sbuf", 128, "fp32", 4096), **kw) == []          # posted on device
+    assert flags(_op("sbuf", "sbuf", 128, "bf16", 8192), **kw) == []
+    assert flags(_op("sbuf", "sbuf", 128, "fp32", 8192), **kw) == ["sb2sb 32768 B per partition > 16384"]
+    assert flags(_op("hbm", "hbm", 1024, "fp32", 8192), flag_hbm=True) == ["hbm collective (not device-proven)"]
+
+
 def test_check_numbers_ops_in_order():
     res = check([_op("hbm", "hbm", 8, "bf16"), _op("sbuf", "sbuf", 8, "bf16")])
     assert [(i, bool(w)) for i, _, w in res] == [(0, False), (1, True)]
@@ -31,5 +39,6 @@ def test_main_lists_and_exits_nonzero_on_flags(capsys, monkeypatch):
     monkeypatch.setitem(sys.modules, "_cc_hook", mod)
     assert main(["--ops", "_cc_hook:ops", "--phase", "prefill", "--bucket", "128"]) == 1
     out = capsys.readouterr().out
-    assert "hbm->hbm" in out and "FLAG: sb2sb with 128 rows > 1" in out and "2 collectives, 1 flagged" in out
-    assert main(["--ops", "_cc_hook:ops", "--bucket", "1"]) == 0
+    assert "hbm->hbm" in out and "FLAG: sb2sb 20480 B per partition > 16384" in out and "2 collectives, 1 flagged" in out
+    assert main(["--ops", "_cc_hook:ops", "--bucket", "1", "--sb-max-bytes", "32768"]) == 0
+    assert main(["--ops", "_cc_hook:ops", "--bucket", "1", "--sb-max-bytes", "32768", "--flag-hbm"]) == 1

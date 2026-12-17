@@ -378,7 +378,7 @@ def op_all_reduce(x, out, tag, world=64, wire_dtype=None):
 
 def op_all_gather(x, out, tag, world=64):
     with scope(tag):
-        if os.environ.get("USMITH_AG", "hbm") == "sb" or (
+        if collectives._form("AG") == "sb" or (
                 tag.startswith("head_ag") and os.environ.get("USMITH_HEAD_AG", "hbm") == "sb"):
             # the T008 SBUF column-block gather (the a759614 NEFFs that passed the rollout) instead of the one
             # HBM gather of 2b334c4 / 6624203: USMITH_AG=sb for every all-gather, USMITH_HEAD_AG=sb for the logits
