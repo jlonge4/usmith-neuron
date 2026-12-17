@@ -135,7 +135,7 @@ def ds_hc_mix(x, fnT, scale, base, iters: int = 20, hc_eps: float = 1e-6, norm_e
             ones = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_one"))
             nisa.memset(ones, 1.0)
             pss = nl.ndarray((tt, 1), dtype=nl.float32, buffer=nl.psum, name=nm(f"{g}_pss"))
-            nisa.nc_matmul(dst=pss, stationary=part, moving=ones, is_moving_onezero=True)
+            nisa.nc_matmul(dst=pss, stationary=part, moving=ones, is_moving_onezero=True, accumulate=False)
             nisa.activation(rs, op=nl.rsqrt, data=pss, scale=1.0 / KD, bias=norm_eps)
         else:  # rows on partitions
             xr = nl.ndarray((tt, KD), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_xr"))

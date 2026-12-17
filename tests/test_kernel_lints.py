@@ -320,3 +320,18 @@ def other(x):
 """
     v = isa_lint.violations(src)
     assert [int(s.split(":")[1]) for s in v] == [9, 10, 19], v
+
+
+def test_isa_lint_flags_implicit_accumulate_into_psum_slice():
+    from usmith.graph import isa_lint
+    src = """
+import nki.isa as nisa
+def k(ps, a, b):
+    nisa.nc_matmul(dst=ps[0:128, 0:3], stationary=a, moving=b)
+    nisa.nc_matmul(dst=ps.ap(pattern=[[3, 128], [1, 3]], offset=3), stationary=a, moving=b)
+    nisa.nc_matmul(dst=ps[0:128, 0:3], stationary=a, moving=b, accumulate=False)
+    nisa.nc_matmul(dst=ps, stationary=a, moving=b)
+    nisa.nc_matmul(ps[0:128, 3:6], a, b)
+"""
+    v = isa_lint.violations(src, "k.py")
+    assert [int(x.split(":")[1]) for x in v] == [4, 5, 8], v

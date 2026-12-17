@@ -229,8 +229,12 @@ def ds_experts_decode_hm(xn, idx, wt, w13, w2, o, limit: float = 10.0, tag: str 
             nisa.tensor_scalar(mv, masks[n], op0=nl.multiply, operand0=aT)  # expert k's activation in column k
             ps = nl.ndarray((P, J * n), dtype=nl.float32, buffer=nl.psum)
             for j in range(J):
+                # accumulate=False explicitly: each j writes its own columns of one PSUM tile; with the default
+                # (None) the compiler infers "first write overwrites, later writes accumulate" per tile, so
+                # j > 0 would add onto uninitialized PSUM (device only: the simulator's PSUM starts at zero)
                 nisa.nc_matmul(dst=ps[0:P, j * n:(j + 1) * n],
-                               stationary=wds[gi].ap(pattern=[[H, n * I], [J, P]], offset=j), moving=mv)
+                               stationary=wds[gi].ap(pattern=[[H, n * I], [J, P]], offset=j), moving=mv,
+                               accumulate=False)
             for k, q in enumerate(grp):
                 view = ps.ap(pattern=[[J * n, P], [n, J]], offset=k)  # expert q: [128, J], h = p*J + j
                 dst = acc[0:P, b * J:(b + 1) * J]

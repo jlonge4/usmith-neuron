@@ -106,7 +106,7 @@ def ds_index_score_chunk(x, qr, wq, wproj, idxk, cos, sin, pos, slots, ratio: in
         for c0 in range(0, Lc, NB):
             cb = min(NB, Lc - c0)
             ps = nl.ndarray((tt, cb), dtype=nl.float32, buffer=nl.psum, name=nm(f"{g}_ps{c0}"))
-            nisa.nc_matmul(dst=ps, stationary=qT, moving=kT[0:d, c0:c0 + cb])
+            nisa.nc_matmul(dst=ps, stationary=qT, moving=kT[0:d, c0:c0 + cb], accumulate=False)
             nisa.tensor_scalar(row[0:tt, c0:c0 + cb], ps, op0=nl.maximum, operand0=0.0, op1=nl.multiply, operand1=w)
         m = nl.ndarray((tt, Lc), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_m"))
         nisa.tensor_scalar(m, cf[0:tt, 0:Lc], op0=nl.less_equal, operand0=lim)

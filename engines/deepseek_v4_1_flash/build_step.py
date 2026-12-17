@@ -123,7 +123,8 @@ def main(argv=None):
     (out / "step.py").write_text(lower(p, NKI_KERNELS, func_name=fn))
     rec = {"phase": a.phase, "bucket": a.bucket, "layers": a.layers, "opts": a.opts, "rank": a.rank, "grid": a.grid,
            "nodes": len(p.nodes), "lower_s": round(time.time() - t0, 2),
-           "head_ag": os.environ.get("USMITH_HEAD_AG", "hbm"), "expose": os.environ.get("USMITH_EXPOSE", ""), **seg}
+           "head_ag": os.environ.get("USMITH_HEAD_AG", "hbm"), "expose": os.environ.get("USMITH_EXPOSE", ""),
+           "ag": os.environ.get("USMITH_AG", "hbm"), "experts": os.environ.get("USMITH_EXPERTS", "hm"), **seg}
     if not a.no_compile:
         os.environ.setdefault("NEURON_LOGICAL_NC_CONFIG", "2")
         os.environ["USMITH_CORE_SPLIT"] = "1" if a.grid > 1 else "0"  # T019 split only in a --grid 2 build

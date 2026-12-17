@@ -10,6 +10,12 @@ Rule ``ts-bf16-operand``: a tile ``operand0`` / ``operand1`` of ``nisa.tensor_sc
 of an arithmetic tensor_scalar must be float32, got bfloat16, because the engines compute it in float32");
 the simulator accepts bf16. Detected for operands whose tile (a name or ``obj.attr``) is allocated in the
 same file with ``nl.ndarray(..., dtype=<bf16>)``.
+
+Rule ``mm-implicit-accumulate``: ``nisa.nc_matmul`` whose ``dst`` is a slice or access pattern of a PSUM tile
+(``ps[0:P, a:b]``, ``ps.ap(...)``) must pass ``accumulate`` explicitly. With the default (None) the compiler infers
+"first write to the tile overwrites, later writes accumulate", so matmuls into separate column ranges of one
+tile add onto uninitialized PSUM on device; the simulator's PSUM starts at zero and hides it (dsv41 bf5609e:
+the decode rollout lost all accuracy).
 """
 from __future__ import annotations
 
@@ -94,6 +100,16 @@ def violations(source: str, filename: str = "<source>") -> list[str]:
                 out.append(f"{filename}:{node.lineno}: {_attr(node.func)} tile operand {bad[0]!r} is bf16: the device "
                            f"computes tensor_scalar operands in float32 and rejects it (the simulator accepts it); "
                            f"use a float32 tile, or annotate `# {ALLOW}`")
+            continue
+        if isinstance(node, ast.Call) and _attr(node.func) == "nc_matmul":
+            dst = next((kw.value for kw in node.keywords if kw.arg == "dst"), node.args[0] if node.args else None)
+            sliced = isinstance(dst, ast.Subscript) or (isinstance(dst, ast.Call) and _attr(dst.func) == "ap")
+            span = lines[node.lineno - 1:(node.end_lineno or node.lineno)]
+            if sliced and not any(kw.arg == "accumulate" for kw in node.keywords) and not any(ALLOW in ln for ln in span):
+                out.append(f"{filename}:{node.lineno}: nc_matmul into a slice of a PSUM tile without an explicit "
+                           f"accumulate: the compiler infers accumulate per tile, so a later write to other columns "
+                           f"adds onto uninitialized PSUM on device (the simulator starts PSUM at zero); pass "
+                           f"accumulate=..., or annotate `# {ALLOW}`")
             continue
         if not isinstance(node, ast.Call) or _attr(node.func) != "tensor_tensor":
             continue

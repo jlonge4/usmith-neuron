@@ -204,7 +204,7 @@ def _expert_tile(xT, wgu, wd, scale, I: int, H: int, limit: float, tag, sg=None,
     out = nl.ndarray((P, H), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_o"))
     for h0 in range(0, H, 512):
         ps = nl.ndarray((P, 512), dtype=nl.float32, buffer=nl.psum)
-        nisa.nc_matmul(dst=ps, stationary=actT, moving=wd[0:I, h0:h0 + 512])
+        nisa.nc_matmul(dst=ps, stationary=actT, moving=wd[0:I, h0:h0 + 512], accumulate=False)
         if sd is None:
             nisa.tensor_copy(dst=out[0:P, h0:h0 + 512], src=ps)
         else:

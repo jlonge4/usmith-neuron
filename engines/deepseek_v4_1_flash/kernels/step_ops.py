@@ -378,9 +378,10 @@ def op_all_reduce(x, out, tag, world=64, wire_dtype=None):
 
 def op_all_gather(x, out, tag, world=64):
     with scope(tag):
-        if tag.startswith("head_ag") and os.environ.get("USMITH_HEAD_AG", "hbm") == "sb":
-            # A/B probe for the logits output: the T008 SBUF column-block gather (8 collectives, the form of
-            # the a759614 NEFFs that passed the rollout) instead of the one HBM gather of 2b334c4 / 6624203
+        if os.environ.get("USMITH_AG", "hbm") == "sb" or (
+                tag.startswith("head_ag") and os.environ.get("USMITH_HEAD_AG", "hbm") == "sb"):
+            # the T008 SBUF column-block gather (the a759614 NEFFs that passed the rollout) instead of the one
+            # HBM gather of 2b334c4 / 6624203: USMITH_AG=sb for every all-gather, USMITH_HEAD_AG=sb for the logits
             _copy(out, collectives.ds_all_gather_sb(x, world=world), tag)
             return
         _put(out, collectives.ds_all_gather(x, world=world, out=out), tag)
@@ -403,7 +404,10 @@ def op_experts(*args, tag, e_first=0, limit=10.0, top_k=6, ep_groups=1, scale_pe
         if x.shape[0] > 32 and x.shape[0] % 128 == 0:  # a prefill chunk: 128-token blocks per expert
             _copy(out, experts_prefill.ds_experts_prefill(x, idx, wt, w13, w2, limit=limit, s13=s13, s2=s2), tag)
         else:
-            _put(out, experts.ds_experts_decode(x, idx, wt, w13, w2, limit=limit, s13=s13, s2=s2, out=out), tag)
+            if os.environ.get("USMITH_EXPERTS", "hm") == "v1":  # the T008 device form (pre-bf5609e)
+                _copy(out, experts.ds_experts_decode_v1(x, idx, wt, w13, w2, limit=limit, s13=s13, s2=s2), tag)
+            else:
+                _put(out, experts.ds_experts_decode(x, idx, wt, w13, w2, limit=limit, s13=s13, s2=s2, out=out), tag)
 
 
 def op_swiglu(gu, out, tag, limit=10.0):
