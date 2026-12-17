@@ -110,6 +110,14 @@ def requant_rows(w: np.ndarray):
     return q, s[..., 0]
 
 
+def put_fp8dr(out, name: str, arrays):
+    """lin_dtype=fp8dr: each rank's [K, N] weight as trn2 e4m3 with a power-of-two scale per column
+    (``<name>.qs`` [N] fp32), the format ds_linear_fp8dr reads."""
+    qs = [requant_rows(np.asarray(a, F32).T) for a in arrays]
+    out.put(name, "fp8", [np.ascontiguousarray(q.T) for q, _ in qs])
+    out.put(f"{name}.qs", "fp32", [sc for _, sc in qs])
+
+
 # ------------------------------------------------------------------ program weights per rank
 def _programs(layers, opts, tp):
     from engines.deepseek_v4_1_flash.build_step import build_program
@@ -165,9 +173,14 @@ def export_layer(ck, cfg, sh, tp, i: int, out: Out, decl):
         return decl[f"{P}.{f}"].dtype
 
     def rep(f, a):
+        if f"{P}.{f}.qs" in decl:  # lin_dtype=fp8dr: one copy per rank keeps the per-rank scale layout simple
+            return per(f, [a] * tp)
         out.put(f"{P}.{f}", dt(f), a, shared=True)
 
     def per(f, arrays):
+        if f"{P}.{f}.qs" in decl:
+            put_fp8dr(out, f"{P}.{f}", arrays)
+            return
         out.put(f"{P}.{f}", dt(f), arrays)
 
     for s in ("attn", "ffn"):
@@ -277,7 +290,11 @@ def _export_engram(ck, cfg, tp, i, out: Out, decl, chunk_rows=1 << 20):
                      "files": files})
     wkv = dense(ck, f"{G}.wkv")  # [(hc + 1) * D, cols * dim]
     n = wkv.shape[0] // tp
-    out.put(f"{P}.e_wkv", decl[f"{P}.e_wkv"].dtype, [wkv[r * n:(r + 1) * n].T for r in range(tp)])
+    arrays = [wkv[r * n:(r + 1) * n].T for r in range(tp)]
+    if f"{P}.e_wkv.qs" in decl:
+        put_fp8dr(out, f"{P}.e_wkv", arrays)
+    else:
+        out.put(f"{P}.e_wkv", decl[f"{P}.e_wkv"].dtype, arrays)
     out.put(f"{P}.e_qk", "fp32", _f32(ck.get(f"{G}.q_weight")) * _f32(ck.get(f"{G}.k_weight")), shared=True)
 
 

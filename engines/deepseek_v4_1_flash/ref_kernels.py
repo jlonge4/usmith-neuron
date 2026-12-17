@@ -681,3 +681,37 @@ _reg("ds_router_logits",
      infer=lambda a, lg, b: [((lg[0][0], a["top_k"]), "int32"), ((lg[0][0], a["top_k"]), "fp32")],
      ref=_router_logits_ref, cost=lambda a, ins, outs: rl.OpCost("ds_router_logits", 0.0, []),
      doc="router top-k from all-gathered logits (column-split gate)")
+
+
+# ------------------------------------------------------------------ fp8 double-row dense linear (lin_dtype=fp8dr)
+E4M3_MAX = 240.0  # trn2 fp8 e4m3 (IEEE style)
+
+
+def act_quant_rows(x):
+    """Per-row power-of-two scale s (|x / s| <= 240) and x / s rounded to trn2 e4m3 (as kernels/linear.py
+    ds_linear_fp8dr). Returns (q as fp32 values, s [rows, 1] fp32)."""
+    import ml_dtypes
+    x = np.asarray(x, F32)
+    amax = np.abs(x).max(-1, keepdims=True)
+    s = np.exp2(np.ceil(np.log2(np.maximum(amax, 1e-30) / E4M3_MAX))).astype(F32)
+    return (x / s).astype(ml_dtypes.float8_e4m3).astype(F32), s
+
+
+def _linear_fp8dr_ref(a, ins, outs):
+    x, w, s = ins
+    lead = x.shape[:-1]
+    q, sx = act_quant_rows(x.reshape(-1, x.shape[-1]))
+    y = (q @ np.asarray(w, F32)) * sx * np.asarray(s, F32)[None, :]
+    return [y.reshape(*lead, -1).astype(F32)]
+
+
+def _linear_fp8dr_cost(a, ins, outs):
+    (*lead, D), dt = ins[0]
+    F = ins[1][0][1]
+    B = int(np.prod(lead)) if lead else 1
+    return rl.linear(B, D, F, dt, weight_dtype="fp8", name=a.get("label", "linear_fp8dr"))
+
+
+_reg("linear_fp8dr", infer=lambda a, x, w, s: [((*x[0][:-1], w[0][1]), x[1])], ref=_linear_fp8dr_ref,
+     cost=_linear_fp8dr_cost,
+     doc="x @ W with W trn2 e4m3 times a per-column pow2 scale and x quantized per row (pow2 scale, e4m3)")

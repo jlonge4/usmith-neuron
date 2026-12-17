@@ -97,3 +97,29 @@ def test_real_layer_export(tmp_path):
     np.testing.assert_array_equal(load("l2.i_wproj", 40)[:, 0],
                                   ck.get("layers.2.attn.indexer.weights_proj.weight")[8].float().numpy())
     (tmp_path / "rows.json").write_text(json.dumps(out.rows))
+
+
+@pytest.mark.skipif(not CKPT, reason="set DSV41_CKPT to a checkpoint directory with the layer-2 shards")
+def test_real_layer_export_fp8dr(tmp_path, capsys):
+    """lin_dtype=fp8dr: the dense linears as trn2 e4m3 with a pow2 scale per column; prints how far each
+    requantized weight is from the checkpoint's block-scaled values (e4m3fn max 448 vs trn2 max 240)."""
+    from engines.deepseek_v4_1_flash.config import DSV41_FLASH as cfg
+    from engines.deepseek_v4_1_flash.config import shard
+    ck = X.Checkpoint(CKPT)
+    tp = 64
+    progs = X._programs([2], X.DEV_OPTS.replace("lin_dtype=bf16", "lin_dtype=fp8dr"), tp)
+    decl = {n: t for n, t in progs[0].tensors.items() if t.kind == "weight"}
+    out = X.Out(tmp_path, tp)
+    X.export_layer(ck, cfg, shard(cfg, tp, "tp"), tp, 2, out, decl)
+    by = {r["program_name"]: r for r in out.rows}
+
+    def load(name, r):
+        e = by[name]
+        return np.fromfile(tmp_path / e["files"][r], X._np_dtype(e["dtype"])).reshape(e["shape"]).astype(F32)
+
+    for f, ref in (("wq_a", X.dense(ck, "layers.2.attn.wq_a").T), ("wkv", X.dense(ck, "layers.2.attn.wkv").T)):
+        got = load(f"l2.{f}", 0) * load(f"l2.{f}.qs", 0)[None, :]
+        rel = float(np.linalg.norm(got - ref) / np.linalg.norm(ref))
+        with capsys.disabled():
+            print(f"\n[fp8dr export] l2.{f}: rel {rel:.3e}, exact {np.mean(got == ref):.4f}")
+        assert rel < 1e-2, (f, rel)

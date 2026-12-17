@@ -33,6 +33,23 @@ DEFAULT_OPTS = {"shard": frozenset(), "attn_dp": 1, "hc_dtype": "fp32", "cache_d
                 "lin_dtype": "fp8", "engram_dtype": "fp8", "expert_scale": False}
 # the checkpoint's dense fp8 linears (128 x 128 block scales); lin_dtype=bf16 holds them dequantized
 FP8_LINEARS = ("wq_a", "wq_b", "wkv", "wo_b", "i_wq", "s_w13", "s_w2", "e_wkv")
+FP8DR_LINEARS = ("wq_a", "wq_b", "wkv", "wo_b", "s_w13", "s_w2", "e_wkv")  # lin_dtype=fp8dr: linear_fp8dr
+
+
+def _lin_weight(p, o, name: str, shape):
+    """A dense linear weight in the lin_dtype format (fp8dr adds its per-channel scale ``<name>.qs``)."""
+    if o["lin_dtype"] == "fp8dr":
+        p.weight(name, shape, "fp8")
+        p.weight(f"{name}.qs", (shape[-1],), "fp32")
+    else:
+        p.weight(name, shape, o["lin_dtype"])
+
+
+def _lin(p, x, w: str, name: str, label: str, **kw):
+    """x @ W; an fp8dr weight (one with a ``.qs`` scale) runs linear_fp8dr."""
+    if f"{w}.qs" in p.tensors:
+        return p.call("linear_fp8dr", [x, w, f"{w}.qs"], name=name, label=label, **kw)
+    return p.call("linear", [x, w], name=name, label=label, **kw)
 
 
 def opts_from(s: str | None) -> dict:
@@ -52,7 +69,9 @@ def opts_from(s: str | None) -> dict:
             o["ar_wire"] = v
         elif k == "cache_dtype":  # bf16: the CPU-phase NKI kernels store the window / compressed caches as bf16
             o["cache_dtype"] = v
-        elif k == "lin_dtype":  # bf16: the dense fp8 linears dequantized on the host (no block scales in-kernel)
+        elif k == "lin_dtype":  # bf16: the dense fp8 linears dequantized on the host (no block scales in-kernel);
+            # fp8dr: trn2 e4m3 weights with a per-output-channel power-of-two scale ("<w>.qs"), activations
+            # quantized per row in-kernel, double-row fp8 matmuls (FP8DR_LINEARS; i_wq stays bf16)
             o["lin_dtype"] = v
         elif k == "engram_dtype":  # bf16: the engram table dequantized on the host
             o["engram_dtype"] = v
@@ -113,16 +132,16 @@ def declare(p: Program, cfg: DSV41Config, lay, slots: int, rank: int = 0, o=None
         p.weight(f"{L}.ffn_norm", (D,), "fp32")
         # attention
         at = sa.attn_tp
-        p.weight(f"{L}.wq_a", (D, cfg.q_lora // (at if "wq_a" in sd else 1)), o["lin_dtype"])
+        _lin_weight(p, o, f"{L}.wq_a", (D, cfg.q_lora // (at if "wq_a" in sd else 1)))
         p.weight(f"{L}.q_norm", (cfg.q_lora,), "fp32")
-        p.weight(f"{L}.wq_b", (cfg.q_lora, sa.hq * cfg.head_dim), o["lin_dtype"])
-        p.weight(f"{L}.wkv", (D, cfg.head_dim // (at if "wkv" in sd else 1)), o["lin_dtype"])
+        _lin_weight(p, o, f"{L}.wq_b", (cfg.q_lora, sa.hq * cfg.head_dim))
+        _lin_weight(p, o, f"{L}.wkv", (D, cfg.head_dim // (at if "wkv" in sd else 1)))
         p.weight(f"{L}.kv_norm", (cfg.head_dim,), "fp32")
         p.weight(f"{L}.attn_sink", (sa.hq,), "fp32")
         g = sa.groups_per_rank
         p.weight(f"{L}.wo_a", (g, sa.hq * cfg.head_dim // g, cfg.o_lora), "bf16")
         rpg = _ranks_per_group(cfg, sa) if "wo_b" in sd else 1
-        p.weight(f"{L}.wo_b", (g * cfg.o_lora // rpg, D), o["lin_dtype"])
+        _lin_weight(p, o, f"{L}.wo_b", (g * cfg.o_lora // rpg, D))
         p.state(f"{L}.win", (slots, cfg.window, cfg.head_dim), o["cache_dtype"] or "fp8")
         r = cfg.ratio(i)
         if cfg.is_kv_source(i):
@@ -140,7 +159,8 @@ def declare(p: Program, cfg: DSV41Config, lay, slots: int, rank: int = 0, o=None
                 p.weight(f"{L}.i_knorm", (cfg.index_dim,), "fp32")
                 p.state(f"{L}.idxk", (slots, Lmax // r, cfg.index_dim), o["cache_dtype"] or "fp4")
         if cfg.is_index_source(i):
-            p.weight(f"{L}.i_wq", (cfg.q_lora, sa.ih * cfg.index_dim), o["lin_dtype"])
+            p.weight(f"{L}.i_wq", (cfg.q_lora, sa.ih * cfg.index_dim),
+                     "bf16" if o["lin_dtype"] == "fp8dr" else o["lin_dtype"])
             p.weight(f"{L}.i_wproj", (D, sa.ih), "bf16")
         # MoE
         p.weight(f"{L}.gate", (D, cfg.experts // (tp if "router" in sd else 1)), "bf16")
@@ -150,13 +170,13 @@ def declare(p: Program, cfg: DSV41Config, lay, slots: int, rank: int = 0, o=None
         if o["expert_scale"]:
             p.weight(f"{L}.w13_s", (sh.e_local, 2 * sh.inter_local), "fp32")
             p.weight(f"{L}.w2_s", (sh.e_local, D), "fp32")
-        p.weight(f"{L}.s_w13", (D, 2 * sh.shared_inter), o["lin_dtype"])
-        p.weight(f"{L}.s_w2", (sh.shared_inter, D), o["lin_dtype"])
+        _lin_weight(p, o, f"{L}.s_w13", (D, 2 * sh.shared_inter))
+        _lin_weight(p, o, f"{L}.s_w2", (sh.shared_inter, D))
         if i in cfg.engram_layers:
             k = cfg.engram_layers.index(i)
             rows = -(-cfg.engram_rows[k] // lay.tp)
             p.weight(f"{L}.e_table", (rows, cfg.engram_dim), o["engram_dtype"])
-            p.weight(f"{L}.e_wkv", (cfg.n_hash_cols * cfg.engram_dim, (hc + 1) * D // lay.tp), o["lin_dtype"])
+            _lin_weight(p, o, f"{L}.e_wkv", (cfg.n_hash_cols * cfg.engram_dim, (hc + 1) * D // lay.tp))
             p.weight(f"{L}.e_qk", (hc, D), "fp32")
     return sh
 
@@ -178,7 +198,7 @@ def _hc_mix(p, cfg, lay, o, h, L, which, N, rank):
 
 def _col_linear(p, x, w, name, label, world, sharded):
     """x @ W for a replicated weight, or a column-split W followed by an all-gather."""
-    (y,) = p.call("linear", [x, w], name=name, label=label)
+    (y,) = _lin(p, x, w, name, label)
     if sharded and world > 1:
         (y,) = p.call("all_gather", [y], name=f"{name}_ag", world=world)
     return y
@@ -207,7 +227,7 @@ def _layer(p: Program, cfg: DSV41Config, lay, i: int, h: str, pre: str, n: int, 
                          row_first=rank * rows, world=tp, k=k)
         if tp > 1:
             (vals,) = p.call("all_reduce", [vals], name=N("e_ar"), world=tp)
-        (kv,) = p.call("linear", [vals, f"{L}.e_wkv"], name=N("e_wkv"), label="engram_wkv")
+        (kv,) = _lin(p, vals, f"{L}.e_wkv", N("e_wkv"), "engram_wkv")
         if tp > 1:
             (kv,) = p.call("all_gather", [kv], name=N("e_ag"), world=tp)
         (h,) = p.call("ds_engram_gate", [h, kv, f"{L}.e_qk"], name=N("e_gate"), eps=cfg.eps)
@@ -225,7 +245,7 @@ def _layer(p: Program, cfg: DSV41Config, lay, i: int, h: str, pre: str, n: int, 
             (aio[key],) = p.call("ds_rows", [io[key]], name=N(f"dp_{key}"), dp=dp, g=g)
     qa = _col_linear(p, x, f"{L}.wq_a", N("wq_a"), "wq_a", at, "wq_a" in sd)
     (qr,) = p.call("rmsnorm", [qa, f"{L}.q_norm"], name=N("q_norm"), eps=cfg.eps)
-    (qb,) = p.call("linear", [qr, f"{L}.wq_b"], name=N("wq_b"), label="wq_b")
+    (qb,) = _lin(p, qr, f"{L}.wq_b", N("wq_b"), "wq_b")
     ra = _rope_attrs(cfg, i)
     (q,) = p.call("ds_rope_heads", [qb, aio["pos"]], name=N("q_rope"), d=cfg.head_dim, **ra)
     kvl = _col_linear(p, x, f"{L}.wkv", N("wkv"), "wkv", at, "wkv" in sd)
@@ -281,7 +301,7 @@ def _layer(p: Program, cfg: DSV41Config, lay, i: int, h: str, pre: str, n: int, 
     if "wo_b" in sd and rpg > 1:
         (z,) = p.call("all_reduce", [z], name=N("wo_a_ar"), world=rpg)
         (z,) = p.call("ds_cols", [z], name=N("wo_b_rows"), parts=rpg, part=rank % rpg)
-    (y,) = p.call("linear", [z, f"{L}.wo_b"], name=N("wo_b"), label="wo_b")
+    (y,) = _lin(p, z, f"{L}.wo_b", N("wo_b"), "wo_b")
     if at > 1:
         (y,) = p.call("all_reduce", [y], name=N("attn_ar"), world=at, **_wire(o))
     if split:
@@ -305,9 +325,9 @@ def _layer(p: Program, cfg: DSV41Config, lay, i: int, h: str, pre: str, n: int, 
     (ye,) = p.call("ds_experts", [x, idx_e, w_e, f"{L}.w13", f"{L}.w2", *escale], name=N("experts"),
                    e_first=eg_rank * sh.e_local, limit=cfg.swiglu_limit, top_k=cfg.top_k, ep_groups=sh.ep_groups,
                    scale_per_value=EXPERT_SCALE.get(edt, 0.0))
-    (gu,) = p.call("linear", [x, f"{L}.s_w13"], name=N("s_w13"), label="shared_w13")
+    (gu,) = _lin(p, x, f"{L}.s_w13", N("s_w13"), "shared_w13")
     (u,) = p.call("ds_swiglu", [gu], name=N("s_act"), limit=cfg.swiglu_limit)
-    (ys,) = p.call("linear", [u, f"{L}.s_w2"], name=N("s_w2"), label="shared_w2")
+    (ys,) = _lin(p, u, f"{L}.s_w2", N("s_w2"), "shared_w2")
     (m,) = p.call("add", [ye, ys], name=N("moe_sum"))
     if tp > 1:
         (m,) = p.call("all_reduce", [m], name=N("moe_ar"), world=tp, **_wire(o))

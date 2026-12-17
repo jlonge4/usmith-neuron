@@ -20,7 +20,7 @@ from .model import build_decode, build_mixed, build_prefill, opts_from
 _OPS = "engines.deepseek_v4_1_flash.kernels.step_ops"
 NKI_KERNELS: dict[str, str] = {k: f"{_OPS}:op_{v}" for k, v in {
     "ds_embed_hc": "embed_hc", "ds_onehot_pre": "onehot_pre", "ds_hc_mix": "hc_mix", "ds_hc_pre": "hc_pre",
-    "ds_hc_post": "hc_post", "rmsnorm": "rmsnorm", "linear": "linear", "ds_grouped_linear": "grouped_linear",
+    "ds_hc_post": "hc_post", "rmsnorm": "rmsnorm", "linear": "linear", "linear_fp8dr": "linear_fp8dr", "ds_grouped_linear": "grouped_linear",
     "ds_rope_heads": "rope_heads", "ds_kv_new": "kv_new", "ds_o_post": "o_post", "ds_sparse_attn": "sparse_attn",
     "ds_ring_write": "ring_write", "all_reduce": "all_reduce", "all_gather": "all_gather", "ds_router": "router",
     "ds_experts": "experts", "ds_swiglu": "swiglu", "add": "add", "argmax": "argmax", "ds_argmax_local": "argmax_local", "ds_argmax_pairs": "argmax_pairs",

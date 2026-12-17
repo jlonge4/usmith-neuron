@@ -85,3 +85,87 @@ def ds_linear(x, w):
             nisa.tensor_copy(dst=y, src=ps)
             nisa.dma_copy(dst=out[r0:r0 + tt, c0:c0 + cb], src=y)  # dma-lint: allowed
     return out
+
+
+# ------------------------------------------------------------------ fp8 double-row (lin_dtype=fp8dr)
+E4M3_MAX = 240.0  # trn2 fp8 e4m3 (IEEE style)
+
+
+def _fp8dr_tile(x, w, sN, out, r0: int, n: int, K: int, N: int, Pk: int, J: int, g: str):
+    """Rows r0 .. r0 + n (n <= 128) of y = (q(x) @ w) * s_x * s, q(x) = e4m3(x / s_x) with a per-row power-of-two
+    s_x (|x / s_x| <= 240). The contraction index is k = p * J + j; double-row pairs are (j, j + 1)."""
+    from engines.deepseek_v4_1_flash.kernels.quant import ceil_pow2
+    f32, bf, f8 = nl.float32, nl.bfloat16, nl.float8_e4m3
+    xT = nl.ndarray((Pk, n * J), dtype=x.dtype, buffer=nl.sbuf, name=nm(f"{g}_xT"))
+    nisa.dma_copy(dst=xT, src=x.ap(pattern=[[J, Pk], [K, n], [1, J]], offset=r0 * K))  # dma-lint: allowed
+    ax = nl.ndarray((Pk, n * J), dtype=f32, buffer=nl.sbuf, name=nm(f"{g}_ax"))
+    nisa.activation(ax, op=nl.abs, data=xT)
+    mp = nl.ndarray((Pk, n), dtype=f32, buffer=nl.sbuf, name=nm(f"{g}_mp"))
+    nisa.tensor_reduce(dst=mp, data=ax.ap(pattern=[[n * J, Pk], [J, n], [1, J]], offset=0), op=nl.maximum, axis=2)
+    mt = nl.ndarray((n, Pk), dtype=f32, buffer=nl.psum, name=nm(f"{g}_mt"))
+    nisa.nc_transpose(dst=mt, data=mp)
+    am = nl.ndarray((n, 1), dtype=f32, buffer=nl.sbuf, name=nm(f"{g}_am"))
+    nisa.tensor_reduce(dst=am, data=mt, op=nl.maximum, axis=1)
+    nisa.tensor_scalar(am, am, op0=nl.maximum, operand0=1e-30, op1=nl.multiply, operand1=1.0 / E4M3_MAX)
+    sx = nl.ndarray((n, 1), dtype=f32, buffer=nl.sbuf, name=nm(f"{g}_sx"))
+    tmp = nl.ndarray((n, 1), dtype=f32, buffer=nl.sbuf, name=nm(f"{g}_tmp"))
+    ceil_pow2(sx, am, tmp)
+    inv = nl.ndarray((n, 1), dtype=f32, buffer=nl.sbuf, name=nm(f"{g}_inv"))
+    nisa.reciprocal(dst=inv, data=sx)  # a power of two: exact, and exact in bf16
+    it = nl.ndarray((1, n), dtype=f32, buffer=nl.psum, name=nm(f"{g}_it"))
+    nisa.nc_transpose(dst=it, data=inv)
+    itb = nl.ndarray((1, n), dtype=bf, buffer=nl.sbuf, name=nm(f"{g}_itb"))
+    nisa.tensor_copy(dst=itb, src=it)
+    ones = nl.ndarray((1, Pk), dtype=bf, buffer=nl.sbuf, name=nm(f"{g}_one"))
+    nisa.memset(ones, 1.0)
+    ib = nl.ndarray((Pk, n), dtype=f32, buffer=nl.psum, name=nm(f"{g}_ib"))
+    nisa.nc_matmul(dst=ib, stationary=ones, moving=itb, accumulate=False)  # 1 / s_x of row i on every partition
+    ibs = nl.ndarray((Pk, n), dtype=f32, buffer=nl.sbuf, name=nm(f"{g}_ibs"))
+    nisa.tensor_copy(dst=ibs, src=ib)
+    xq = nl.ndarray((Pk, n * J), dtype=f8, buffer=nl.sbuf, name=nm(f"{g}_xq"))
+    v3 = [[n * J, Pk], [J, n], [1, J]]
+    nisa.tensor_tensor(xq.ap(pattern=v3, offset=0), xT.ap(pattern=v3, offset=0),
+                       ibs.ap(pattern=[[n, Pk], [1, n], [0, J]], offset=0), nl.multiply)
+    y = nl.ndarray((n, N), dtype=bf, buffer=nl.sbuf, name=nm(f"{g}_y"))
+    yf = nl.ndarray((n, NB), dtype=f32, buffer=nl.sbuf, name=nm(f"{g}_yf"))
+    for g0 in range(0, N, GB * NB):
+        gw = min(GB * NB, N - g0)
+        blocks = [(b0, min(NB, gw - b0)) for b0 in range(0, gw, NB)]
+        ps = [nl.ndarray((n, cb), dtype=f32, buffer=nl.psum, name=nm(f"{g}g{g0}b{b0}_ps")) for b0, cb in blocks]
+        JC = max(2, min(J, (WMAX // gw) // 2 * 2))
+        for j0 in range(0, J, JC):
+            jn = min(JC, J - j0)
+            wt = nl.ndarray((Pk, jn, gw), dtype=w.dtype, buffer=nl.sbuf, name=nm(f"{g}g{g0}j{j0}_w"))
+            nisa.dma_copy(dst=wt, src=w.ap(pattern=[[J * N, Pk], [N, jn], [1, gw]], offset=j0 * N + g0))  # dma-lint: allowed
+            for j in range(j0, j0 + jn, 2):
+                st = xq.ap(pattern=[[n * J, Pk], [1, 2], [J, n]], offset=j)
+                for (b0, cb), pb in zip(blocks, ps):
+                    nisa.nc_matmul(dst=pb, stationary=st, moving=wt[0:Pk, j - j0:j - j0 + 2, b0:b0 + cb],
+                                   accumulate=j > 0, perf_mode="double_row")
+        for (b0, cb), pb in zip(blocks, ps):
+            c = g0 + b0
+            nisa.tensor_tensor(yf[0:n, 0:cb], pb, sN[0:n, c:c + cb], nl.multiply)
+            nisa.tensor_scalar(y[0:n, c:c + cb], yf[0:n, 0:cb], op0=nl.multiply, operand0=sx)
+    nisa.dma_copy(dst=out[r0:r0 + n, 0:N], src=y)
+
+
+@nki.jit
+def ds_linear_fp8dr(x, w, s):
+    """x [n, K] bf16, w [K, N] trn2 e4m3, s [N] fp32 (per-column power-of-two scale) -> [n, N] bf16:
+    y = (e4m3(x / s_x) @ w) * s_x * s with a per-row power-of-two s_x, double-row fp8 matmuls."""
+    n, K = x.shape
+    K2, N = w.shape
+    assert K == K2
+    Pk = min(P, K)
+    J = K // Pk
+    if J % 2:  # double-row pairs need an even J: halve the partitions
+        assert Pk % 2 == 0, K
+        Pk, J = Pk // 2, J * 2
+    assert Pk * J == K
+    out = nl.ndarray((n, N), dtype=nl.bfloat16, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    tn = min(P, n)
+    sN = nl.ndarray((tn, N), dtype=nl.float32, buffer=nl.sbuf, name=nm("sN"))
+    nisa.dma_copy(dst=sN, src=s.ap(pattern=[[0, tn], [1, N]], offset=0))
+    for r0 in range(0, n, P):
+        _fp8dr_tile(x, w, sN, out, r0, min(P, n - r0), K, N, Pk, J, f"r{r0}")
+    return out

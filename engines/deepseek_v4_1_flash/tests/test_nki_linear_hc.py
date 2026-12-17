@@ -63,3 +63,23 @@ def test_hc_pre_post(n):
     o = np.asarray(nki.simulate(ds_hc_post)(yy, x, post, comb), np.float32)
     ref = M.hc_post(yy.astype(np.float32), x.astype(np.float32), post, comb)
     np.testing.assert_allclose(o, ref, rtol=1e-2, atol=3e-2)
+
+
+@pytest.mark.parametrize("name", [k for k in SHAPES if k != "lm_head"])
+@pytest.mark.parametrize("n", [1, 8, 32, 200])
+def test_linear_fp8dr(name, n):
+    """lin_dtype=fp8dr: e4m3 weights with a pow2 scale per column, activations quantized per row in-kernel,
+    double-row matmuls: the ref (ref_kernels linear_fp8dr) rounded to bf16."""
+    from engines.deepseek_v4_1_flash import ref_kernels as RK
+    from engines.deepseek_v4_1_flash.export import requant_rows
+    from engines.deepseek_v4_1_flash.kernels.linear import ds_linear_fp8dr
+    K, N, _ = SHAPES[name]
+    rng = np.random.default_rng(3 + n + K + N)
+    x = (rng.standard_normal((n, K)) * np.exp(rng.uniform(-3, 3, (n, 1)))).astype(BF)
+    q, s = requant_rows((rng.standard_normal((N, K)) * 0.02).astype(np.float32))
+    w = np.ascontiguousarray(q.T)
+    y = np.asarray(nki.simulate(ds_linear_fp8dr)(x, w, s), np.float32)
+    ref = RK._linear_fp8dr_ref({}, [x.astype(np.float32), w.astype(np.float32), s], None)[0]
+    rb = ref.astype(BF).astype(np.float32)
+    # fp32 summation order flips a few bf16 roundings: one ulp on under 1% of the outputs
+    assert np.linalg.norm(y - rb) / np.linalg.norm(ref) < 1e-4 and np.mean(y == rb) > 0.99

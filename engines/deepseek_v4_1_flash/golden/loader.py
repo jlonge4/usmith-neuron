@@ -250,9 +250,16 @@ def program_weights(model, cfg: DSV41Config, prog) -> dict:
             v = _t(model.head.weight)
         elif name == "norm":
             v = _np(model.norm.weight)
+        elif name.endswith(".qs"):  # fp8dr per-column scale: from the base weight's requant
+            continue
         else:
             li, field = name.split(".", 1)
             v = _layer_weight(model, cfg, int(li[1:]), field)
+            if f"{name}.qs" in prog.tensors:  # lin_dtype=fp8dr: trn2 e4m3 values, pow2 scale per column
+                from engines.deepseek_v4_1_flash.export import requant_rows
+                q, sc = requant_rows(np.asarray(v, np.float32).T)
+                v = q.astype(np.float32).T
+                out[f"{name}.qs"] = sc.astype(np.float32)
         if tuple(v.shape) != tuple(t.shape):
             raise ValueError(f"{name}: golden {v.shape} vs program {t.shape}")
         out[name] = _round_bf16(v) if t.dtype == "bf16" else v

@@ -296,6 +296,11 @@ def op_linear(x, w, out, tag, label=None):
         _copy(out, linear.ds_linear(x, w), tag)
 
 
+def op_linear_fp8dr(x, w, s, out, tag, label=None):
+    with scope(tag):
+        _copy(out, linear.ds_linear_fp8dr(x, w, s), tag)
+
+
 def op_grouped_linear(x, w, out, tag, label=None):
     G, din, dout = w.shape
     assert G == 1, "grouped wo_a with more than one group per rank is not written yet"
