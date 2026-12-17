@@ -355,6 +355,213 @@ def _select_row_dmaj(c, score, pos, cand, r: int, n: int, Lc: int, ratio: int, t
     nisa.dma_copy(dst=sel_out[r:r + 1, 0:topk], src=io)
 
 
+SEL_BATCH = 32  # decode rows up to this many (and more than SEL_ROWS): the batched partition-parallel top-k
+SEL_GROUP = 4  # rows per slot matmul: (row, slot // 32, hi / lo) = 4 * 16 * 2 stationary columns
+SEL_JC = 8  # contraction columns per one-hot chunk (SBUF: 2 x [128, JC, n * 32] bf16)
+
+
+def _v3(t, n, J):
+    """[P, n * J] tile as (p, row, j)."""
+    return t.ap(pattern=[[n * J, P], [J, n], [1, J]], offset=0)
+
+
+def _bn(t, n, J):
+    """[P, n] per-row values broadcast over j."""
+    return t.ap(pattern=[[n, P], [1, n], [0, J]], offset=0)
+
+
+def _select_rows_dmaj(score, pos, cand, n: int, Lc: int, ratio: int, topk: int, sel_out, cand_out):
+    """Rows 0 .. n of the exact top-k set at once: each row's Lc scores as [128, J] (i = p * J + j), rows side
+    by side on the free axis. Per-row threshold bisection (counts by ones-matmul), boundary ties in index
+    order (row-reset scans + earlier-partition matmul), then slot k = 32 a + b of each pick by a two-level
+    one-hot matmul (a from the stationary, b from the moving) carrying (p, j + 1); empty slots are -1."""
+    J = Lc // P
+    NA, NBS = topk // 32, 32
+    f32, bf, i32 = nl.float32, nl.bfloat16, nl.int32
+    g = "sb"
+
+    def t(shape, dt, name):
+        return nl.ndarray(shape, dtype=dt, buffer=nl.sbuf, name=nm(f"{g}_{name}"))
+
+    # constants
+    col = _iota_f((P, P), [[1, P]], 0, 0, f"{g}_col")
+    row = _iota_f((P, P), [[0, P]], 0, 1, f"{g}_row")
+    ones = t((P, P), bf, "ones")
+    nisa.memset(ones, 1.0)
+    ltri = t((P, P), bf, "ltri")  # [p', p] = p' < p
+    nisa.tensor_tensor(ltri, col, row, nl.greater)
+    eye = t((n, n), bf, "eye")
+    nisa.tensor_tensor(eye, col[0:n, 0:n], row[0:n, 0:n], nl.equal)
+    cf = _iota_f((P, J), [[1, J]], 1, J, f"{g}_cf")  # i + 1
+    keep = t((P, n * J), f32, "keep")  # scan carry: 0 at each row's first column
+    nisa.memset(keep, 1.0)
+    for r in range(n):
+        nisa.memset(keep[0:P, r * J:r * J + 1], 0.0)
+    jc1 = _iota_f((P, J), [[1, J]], 1, 0, f"{g}_jc1")  # j + 1
+    aio = _iota_f((P, NA), [[1, NA]], 0, 0, f"{g}_aio")
+    bio = _iota_f((P, NBS), [[1, NBS]], 0, 0, f"{g}_bio")
+    # combine (row, a, hi / lo) partitions into (row, a): J * hi + lo
+    d2 = t((P, P // 2), f32, "d2")
+    nisa.tensor_tensor(d2, row[0:P, 0:P // 2], col[0:P, 0:P // 2], nl.subtract)
+    nisa.tensor_tensor(d2, d2, col[0:P, 0:P // 2], nl.subtract)  # q - 2c
+    cmb = t((P, P // 2), bf, "cmb")
+    c1 = t((P, P // 2), f32, "c1")
+    nisa.tensor_scalar(c1, d2, op0=nl.equal, operand0=0.0, op1=nl.multiply, operand1=float(J))
+    nisa.tensor_scalar(d2, d2, op0=nl.equal, operand0=1.0)
+    nisa.tensor_tensor(cmb, c1, d2, nl.add)
+    # scores, validity
+    sc = t((P, n * J), f32, "sc")
+    nisa.dma_copy(dst=sc, src=score.ap(pattern=[[J, P], [Lc, n], [1, J]], offset=0))  # dma-lint: allowed (J * 4 B rows)
+    pp = t((P, n), i32, "pp")
+    nisa.dma_copy(dst=pp, src=pos.ap(pattern=[[0, P], [1, n]], offset=0))
+    lim = t((P, n), f32, "lim")
+    nisa.tensor_copy(dst=lim, src=pp)
+    nisa.tensor_scalar(lim, lim, op0=nl.add, operand0=1.0, op1=nl.multiply, operand1=1.0 / ratio)
+    ok = t((P, n * J), f32, "ok")
+    nisa.tensor_tensor(_v3(ok, n, J), cf.ap(pattern=[[J, P], [0, n], [1, J]], offset=0), _bn(lim, n, J),
+                       nl.less_equal)
+    if cand_out is not None:
+        cm = t((P, n * J), i32, "cm")
+        nisa.tensor_copy(dst=cm, src=ok)
+        nisa.dma_copy(dst=cand_out.ap(pattern=[[J, P], [Lc, n], [1, J]], offset=0), src=cm)  # dma-lint: allowed
+    if cand is not None:
+        cn = t((P, n * J), i32, "cn")
+        nisa.dma_copy(dst=cn, src=cand.ap(pattern=[[J, P], [Lc, n], [1, J]], offset=0))  # dma-lint: allowed
+        cnf = t((P, n * J), f32, "cnf")
+        nisa.tensor_copy(dst=cnf, src=cn)
+        nisa.tensor_scalar(cnf, cnf, op0=nl.not_equal, operand0=0.0)
+        nisa.tensor_tensor(ok, ok, cnf, nl.multiply)
+    # bounds R_i > max |s| over row i's valid positions, on every partition
+    a = t((P, n * J), f32, "a")
+    nisa.tensor_tensor(a, sc, ok, nl.multiply)
+    nisa.activation(a, op=nl.abs, data=a)
+    mp = t((P, n), f32, "mp")
+    nisa.tensor_reduce(dst=mp, data=_v3(a, n, J), op=nl.maximum, axis=2)
+    mtp = nl.ndarray((n, P), dtype=f32, buffer=nl.psum, name=nm(f"{g}_mtp"))
+    nisa.nc_transpose(dst=mtp, data=mp)
+    m1 = t((n, 1), f32, "m1")
+    nisa.tensor_reduce(dst=m1, data=mtp, op=nl.maximum, axis=1)
+    nisa.tensor_scalar(m1, m1, op0=nl.multiply, operand0=1.02, op1=nl.add, operand1=1e-30)  # > max after bf16
+    dg = t((n, n), bf, "dg")
+    nisa.tensor_scalar(dg, eye, op0=nl.multiply, operand0=m1)
+    ones_n = t((n, P), bf, "ones_n")
+    nisa.memset(ones_n, 1.0)
+    rps = nl.ndarray((P, n), dtype=f32, buffer=nl.psum, name=nm(f"{g}_rps"))
+    nisa.nc_matmul(dst=rps, stationary=ones_n, moving=dg, accumulate=False)  # R_i on every partition
+    hi = t((P, n), f32, "hi")
+    nisa.tensor_copy(dst=hi, src=rps)
+    lo = t((P, n), f32, "lo")
+    nisa.tensor_scalar(lo, hi, op0=nl.multiply, operand0=-1.0)
+    neg = t((P, n * J), f32, "neg")
+    nisa.tensor_scalar(neg, ok, op0=nl.subtract, operand0=1.0, op1=nl.multiply, operand1=-NEG)
+    nisa.tensor_tensor(sc, sc, ok, nl.multiply)
+    nisa.tensor_tensor(sc, sc, neg, nl.add)
+    # bisection, all rows at once
+    mid, cc, nc, u, v = (t((P, n), f32, k) for k in ("mid", "cc", "nc", "u", "v"))
+    ge = t((P, n * J), bf, "ge")
+    cnt = t((P, n), bf, "cnt")
+    tps = nl.ndarray((P, n), dtype=f32, buffer=nl.psum, name=nm(f"{g}_tps"))
+    for it in range(SEL_STEPS):
+        nisa.tensor_tensor(mid, lo, hi, nl.add)
+        nisa.tensor_scalar(mid, mid, op0=nl.multiply, operand0=0.5)
+        nisa.tensor_tensor(_v3(ge, n, J), _v3(sc, n, J), _bn(mid, n, J), nl.greater_equal)
+        nisa.tensor_reduce(dst=cnt, data=_v3(ge, n, J), op=nl.add, axis=2)
+        nisa.nc_matmul(dst=tps, stationary=ones, moving=cnt, accumulate=False)
+        nisa.tensor_scalar(cc, tps, op0=nl.greater_equal, operand0=float(topk))
+        nisa.tensor_scalar(nc, cc, op0=nl.multiply, operand0=-1.0, op1=nl.add, operand1=1.0)
+        nisa.tensor_tensor(u, mid, cc, nl.multiply)  # lo = cc ? mid : lo (one term exactly 0)
+        nisa.tensor_tensor(v, lo, nc, nl.multiply)
+        nisa.tensor_tensor(lo, u, v, nl.add)
+        nisa.tensor_tensor(u, hi, cc, nl.multiply)  # hi = cc ? hi : mid
+        nisa.tensor_tensor(v, mid, nc, nl.multiply)
+        nisa.tensor_tensor(hi, u, v, nl.add)
+    am = t((P, n * J), f32, "am")
+    nisa.tensor_tensor(_v3(am, n, J), _v3(sc, n, J), _bn(hi, n, J), nl.greater_equal)
+    bm = t((P, n * J), f32, "bm")
+    nisa.tensor_tensor(_v3(bm, n, J), _v3(sc, n, J), _bn(lo, n, J), nl.greater_equal)
+    nisa.tensor_tensor(bm, bm, am, nl.subtract)
+
+    def count(m, name):
+        """[P, n] per-row totals of m on every partition (PSUM)."""
+        cb = t((P, n), bf, name + "_c")
+        nisa.tensor_reduce(dst=cb, data=_v3(m, n, J), op=nl.add, axis=2)
+        ps = nl.ndarray((P, n), dtype=f32, buffer=nl.psum, name=nm(f"{g}_{name}_t"))
+        nisa.nc_matmul(dst=ps, stationary=ones, moving=cb, accumulate=False)
+        return cb, ps
+
+    def rank(m, name):
+        """Exclusive index-order rank of each set entry within its row: [P, n * J] fp32."""
+        cb, _ = count(m, name)
+        off = nl.ndarray((P, n), dtype=f32, buffer=nl.psum, name=nm(f"{g}_{name}_o"))
+        nisa.nc_matmul(dst=off, stationary=ltri, moving=cb, accumulate=False)  # earlier partitions
+        offs = t((P, n), f32, name + "_os")
+        nisa.tensor_copy(dst=offs, src=off)
+        rk = t((P, n * J), f32, name + "_rk")
+        nisa.tensor_tensor_scan(dst=rk, data0=keep, data1=m, initial=0.0, op0=nl.multiply, op1=nl.add)
+        nisa.tensor_tensor(rk, rk, m, nl.subtract)
+        nisa.tensor_tensor(_v3(rk, n, J), _v3(rk, n, J), _bn(offs, n, J), nl.add)
+        return rk
+
+    _, ta = count(am, "ca")
+    need = t((P, n), f32, "need")
+    nisa.tensor_scalar(need, ta, op0=nl.multiply, operand0=-1.0, op1=nl.add, operand1=float(topk))
+    rb = rank(bm, "rb")
+    sm = t((P, n * J), f32, "sm")
+    nisa.tensor_tensor(_v3(sm, n, J), _v3(rb, n, J), _bn(need, n, J), nl.less)
+    nisa.tensor_tensor(sm, sm, bm, nl.multiply)
+    nisa.tensor_tensor(sm, sm, am, nl.add)
+    rs = rank(sm, "rs")
+    # slot of each pick (-1 otherwise), split as a = slot // 32 (-1 for none) and b = slot % 32
+    nisa.tensor_scalar(rs, rs, op0=nl.add, operand0=1.0)
+    nisa.tensor_tensor(rs, rs, sm, nl.multiply)
+    nisa.tensor_scalar(rs, rs, op0=nl.subtract, operand0=1.0)
+    ri = t((P, n * J), i32, "ri")
+    nisa.tensor_copy(dst=ri, src=rs)
+    bi = t((P, n * J), i32, "bi")
+    nisa.tensor_scalar(bi, ri, op0=nl.bitwise_and, operand0=NBS - 1)
+    nisa.tensor_scalar(ri, ri, op0=nl.bitwise_and, operand0=-NBS)
+    af = t((P, n * J), f32, "af")
+    nisa.tensor_copy(dst=af, src=ri)
+    nisa.tensor_scalar(af, af, op0=nl.multiply, operand0=1.0 / NBS)
+    bf_ = t((P, n * J), f32, "bf")
+    nisa.tensor_copy(dst=bf_, src=bi)
+    groups = [(g0, min(SEL_GROUP, n - g0)) for g0 in range(0, n, SEL_GROUP)]
+    acc = [nl.ndarray((gs * NA * 2, gs * NBS), dtype=f32, buffer=nl.psum, name=nm(f"{g}_acc{g0}"))
+           for g0, gs in groups]
+    W = NA * 2
+    for j0 in range(0, J, SEL_JC):
+        jn = min(SEL_JC, J - j0)
+        # stationary (p, j, (row, a, hi / lo)) and moving (p, j, (row, b)) for this chunk of j
+        ea = t((P, jn * n * NA), bf, f"ea{j0}")
+        ea4 = ea.ap(pattern=[[jn * n * NA, P], [n * NA, jn], [NA, n], [1, NA]], offset=0)
+        nisa.tensor_tensor(ea4, af.ap(pattern=[[n * J, P], [1, jn], [J, n], [0, NA]], offset=j0),
+                           aio.ap(pattern=[[NA, P], [0, jn], [0, n], [1, NA]], offset=0), nl.equal)
+        st = t((P, jn * n * W), bf, f"st{j0}")
+        sth = st.ap(pattern=[[jn * n * W, P], [n * W, jn], [W, n], [2, NA]], offset=0)
+        stl = st.ap(pattern=[[jn * n * W, P], [n * W, jn], [W, n], [2, NA]], offset=1)
+        nisa.tensor_scalar(sth, ea4, op0=nl.multiply, operand0=row[0:P, 0:1])
+        nisa.tensor_tensor(stl, ea4, jc1.ap(pattern=[[J, P], [1, jn], [0, n], [0, NA]], offset=j0), nl.multiply)
+        mv = t((P, jn * n * NBS), bf, f"mv{j0}")
+        nisa.tensor_tensor(mv.ap(pattern=[[jn * n * NBS, P], [n * NBS, jn], [NBS, n], [1, NBS]], offset=0),
+                           bf_.ap(pattern=[[n * J, P], [1, jn], [J, n], [0, NBS]], offset=j0),
+                           bio.ap(pattern=[[NBS, P], [0, jn], [0, n], [1, NBS]], offset=0), nl.equal)
+        for jj in range(jn):
+            for (g0, gs), pa in zip(groups, acc):
+                nisa.nc_matmul(dst=pa, stationary=st[0:P, (jj * n + g0) * W:(jj * n + g0 + gs) * W],
+                               moving=mv[0:P, (jj * n + g0) * NBS:(jj * n + g0 + gs) * NBS],
+                               accumulate=j0 + jj > 0)
+    for (g0, gs), pa in zip(groups, acc):
+        hs = t((gs * W, gs * NBS), bf, f"hs{g0}")
+        nisa.tensor_copy(dst=hs, src=pa)  # p <= 127 and j + 1 <= J: exact in bf16
+        cps = nl.ndarray((gs * NA, gs * NBS), dtype=f32, buffer=nl.psum, name=nm(f"{g}_cps{g0}"))
+        nisa.nc_matmul(dst=cps, stationary=cmb[0:gs * W, 0:gs * NA], moving=hs, accumulate=False)
+        io = t((gs * NA, gs * NBS), i32, f"io{g0}")
+        nisa.tensor_scalar(io, cps, op0=nl.subtract, operand0=1.0)  # p * J + j + 1 - 1, or -1
+        for il in range(gs):  # row g0 + il: its (a, b) block on the diagonal
+            nisa.dma_copy(dst=sel_out.ap(pattern=[[NBS, NA], [1, NBS]], offset=(g0 + il) * topk),
+                          src=io[il * NA:(il + 1) * NA, il * NBS:(il + 1) * NBS])
+
+
 @nki.jit
 def ds_index_select_decode(score, pos, cand=None, ratio: int = 2, topk: int = 512, cand_source: bool = False,
                            mask_out: bool = False):
@@ -370,6 +577,9 @@ def ds_index_select_decode(score, pos, cand=None, ratio: int = 2, topk: int = 51
     sh = (n, Lc) if mask_out else (n, topk)
     sel_out = nl.ndarray(sh, dtype=nl.int32, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
     cand_out = nl.ndarray((n, Lc), dtype=nl.int32, buffer=nl.shared_hbm) if cand_source else None  # hbm-lint: allowed (NEFF entry argument)
+    if SEL_ROWS < n <= SEL_BATCH and not mask_out and Lc % P == 0 and Lc // P <= P and topk == 512:
+        _select_rows_dmaj(score, pos, cand, n, Lc, ratio, topk, sel_out, cand_out)
+        return (sel_out, cand_out) if cand_source else sel_out
     if n <= SEL_ROWS and not mask_out and Lc % P == 0 and Lc // P <= P and topk <= NB:
         c = _SelConsts(Lc // P, topk)
         for r in range(n):
