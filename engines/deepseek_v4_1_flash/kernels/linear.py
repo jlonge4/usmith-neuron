@@ -8,6 +8,8 @@ PSUM bank); for each block the weights are loaded once and every 128-row tile of
 """
 from __future__ import annotations
 
+import os
+
 import nki
 import nki.isa as nisa
 import nki.language as nl
@@ -26,9 +28,13 @@ def _linear_rows(x, w, out, n: int, K: int, N: int, Pk: int, J: int):
     """n <= 128 rows (decode): x^T loaded once; up to GB output blocks share each stationary x^T column
     (contraction step j outer, blocks inner), weights in [Pk, JC, gw] chunks; one cast and one output DMA."""
     isz = 1 if w.dtype != nl.bfloat16 and w.dtype != nl.float16 else 2
-    # LNC2 launched as a 2-program grid: each physical core computes half the columns, then a core barrier
-    # on the shared output (a 1-program launch runs the whole op on both cores)
-    split = nl.num_programs(0) == 2 and N % 2 == 0 and N >= 2 * 64
+    # T019 core split, opt-in only (USMITH_CORE_SPLIT=1, set by build_step --grid 2): each physical core computes
+    # half the columns, then a core barrier on the shared output. The device tracer returns num_programs(0) = 2
+    # for every LNC2 compile, grid or not (it traces the kernel once per core), so gating on num_programs alone
+    # turned the split on in every LNC2 build since 33d14ed; the 88db6cf decode_1_L0 rollout then gave all-zero
+    # logits. The simulator returns 1 without a grid, which is why no simulate test saw it.
+    split = (os.environ.get("USMITH_CORE_SPLIT", "0") == "1" and nl.num_programs(0) == 2
+             and N % 2 == 0 and N >= 2 * 64)
     Nh = N // 2 if split else N
     c0 = nl.program_id(0) * Nh if split else 0
     xT = nl.ndarray((Pk, n * J), dtype=x.dtype, buffer=nl.sbuf, name=nm("xT"))
@@ -122,9 +128,13 @@ def _fp8dr_tile(x, w, sN, out, r0: int, n: int, K: int, N: int, Pk: int, J: int,
     nisa.nc_matmul(dst=ib, stationary=ones, moving=itb, accumulate=False)  # 1 / s_x of row i on every partition
     ibs = nl.ndarray((Pk, n), dtype=f32, buffer=nl.sbuf, name=nm(f"{g}_ibs"))
     nisa.tensor_copy(dst=ibs, src=ib)
-    xq = nl.ndarray((Pk, n * J), dtype=f8, buffer=nl.sbuf, name=nm(f"{g}_xq"))
+    # q(x) j-major with the rows padded to NP (a multiple of 16): column j * NP + b. The double-row pair (j, j + 1)
+    # is then a second AP dim of Num 2 and step NP; the device requires that step % 16 == 0 (BIR verification
+    # NCC_INLA001; the simulator does not check it)
+    NP = -(-n // 16) * 16
+    xq = nl.ndarray((Pk, J * NP), dtype=f8, buffer=nl.sbuf, name=nm(f"{g}_xq"))
     v3 = [[n * J, Pk], [J, n], [1, J]]
-    nisa.tensor_tensor(xq.ap(pattern=v3, offset=0), xT.ap(pattern=v3, offset=0),
+    nisa.tensor_tensor(xq.ap(pattern=[[J * NP, Pk], [1, n], [NP, J]], offset=0), xT.ap(pattern=v3, offset=0),
                        ibs.ap(pattern=[[n, Pk], [1, n], [0, J]], offset=0), nl.multiply)
     y = nl.ndarray((n, N), dtype=bf, buffer=nl.sbuf, name=nm(f"{g}_y"))
     yf = nl.ndarray((n, NB), dtype=f32, buffer=nl.sbuf, name=nm(f"{g}_yf"))
@@ -135,10 +145,12 @@ def _fp8dr_tile(x, w, sN, out, r0: int, n: int, K: int, N: int, Pk: int, J: int,
         JC = max(2, min(J, (WMAX // gw) // 2 * 2))
         for j0 in range(0, J, JC):
             jn = min(JC, J - j0)
-            wt = nl.ndarray((Pk, jn, gw), dtype=w.dtype, buffer=nl.sbuf, name=nm(f"{g}g{g0}j{j0}_w"))
-            nisa.dma_copy(dst=wt, src=w.ap(pattern=[[J * N, Pk], [N, jn], [1, gw]], offset=j0 * N + g0))  # dma-lint: allowed
+            gw16 = -(-gw // 16) * 16  # the moving pair step (the tile's j stride) must be a multiple of 16 too
+            wt = nl.ndarray((Pk, jn, gw16), dtype=w.dtype, buffer=nl.sbuf, name=nm(f"{g}g{g0}j{j0}_w"))
+            nisa.dma_copy(dst=wt[0:Pk, 0:jn, 0:gw],
+                          src=w.ap(pattern=[[J * N, Pk], [N, jn], [1, gw]], offset=j0 * N + g0))  # dma-lint: allowed
             for j in range(j0, j0 + jn, 2):
-                st = xq.ap(pattern=[[n * J, Pk], [1, 2], [J, n]], offset=j)
+                st = xq.ap(pattern=[[J * NP, Pk], [NP, 2], [1, n]], offset=j * NP)
                 for (b0, cb), pb in zip(blocks, ps):
                     nisa.nc_matmul(dst=pb, stationary=st, moving=wt[0:Pk, j - j0:j - j0 + 2, b0:b0 + cb],
                                    accumulate=j > 0, perf_mode="double_row")

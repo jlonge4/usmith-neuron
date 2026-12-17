@@ -38,9 +38,10 @@ def test_linear(name, n):
 
 @pytest.mark.parametrize("name", [k for k, v in SHAPES.items() if v])
 @pytest.mark.parametrize("n", [1, 32])
-def test_linear_two_core_grid(name, n):
-    """Launched as a 2-program grid (one per LNC2 physical core) the decode linear splits its columns
-    by nl.program_id and meets at a core barrier: bit-identical to the 1-program launch."""
+def test_linear_two_core_grid(name, n, monkeypatch):
+    """Launched as a 2-program grid (one per LNC2 physical core) with USMITH_CORE_SPLIT=1 the decode linear
+    splits its columns by nl.program_id and meets at a core barrier: bit-identical to the 1-program launch."""
+    monkeypatch.setenv("USMITH_CORE_SPLIT", "1")
     K, N, wd = SHAPES[name]
     rng = np.random.default_rng(7 + n + K + N)
     x = (rng.standard_normal((n, K))).astype(BF)

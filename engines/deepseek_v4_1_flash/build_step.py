@@ -103,6 +103,7 @@ def main(argv=None):
            "nodes": len(p.nodes), "lower_s": round(time.time() - t0, 2), **seg}
     if not a.no_compile:
         os.environ.setdefault("NEURON_LOGICAL_NC_CONFIG", "2")
+        os.environ["USMITH_CORE_SPLIT"] = "1" if a.grid > 1 else "0"  # T019 split only in a --grid 2 build
         os.environ.setdefault("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
         os.environ["NKI_ARTIFACTS_DIR"] = str(out.resolve())
         spec = importlib.util.spec_from_file_location(f"dsv41_{fn}", out / "step.py")
