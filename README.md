@@ -12,7 +12,8 @@ must do, measure how fast it runs, and attribute the difference. The method foll
 [Hardware Entitlement to Roofline curriculum](https://groundedai.tech/blog/hardware-entitlement-roofline-curriculum/)
 and uses the [Neuron agentic development skills](https://github.com/aws-neuron/neuron-agentic-development).
 
-Engines so far: **Qwen/Qwen3-8B** (dense) and **Qwen/Qwen3.6-35B-A3B** (MoE + Gated DeltaNet), bf16, on
+Engines so far: **Qwen/Qwen3-8B** (dense), **Qwen/Qwen3.6-35B-A3B** (MoE + Gated DeltaNet) and
+**Qwen4-35B-A3B** (Qwen3.6 plus hyper-connections, per-layer n-gram embeddings and vision), bf16, on
 one trn2.3xlarge, each measured against upstream vllm-neuron on the same box (goals: each campaign's
 `GOAL.md`).
 
@@ -24,6 +25,7 @@ Each engine keeps its own results, raw bench links and known issues in its READM
 |---|---|---|
 | Qwen/Qwen3-8B | trn2.3xlarge, TP8, LNC1, bf16 | [`engines/qwen3_8b/README.md`](engines/qwen3_8b/README.md) |
 | Qwen/Qwen3.6-35B-A3B (MoE + Gated DeltaNet) | trn2.3xlarge, TP8, LNC1, bf16 | [`engines/qwen3_6_35b_a3b/README.md`](engines/qwen3_6_35b_a3b/README.md) |
+| Qwen4-35B-A3B (MoE + Gated DeltaNet, hyper-connections, n-gram embeddings, vision) | trn2.3xlarge, TP8, LNC1, bf16 | [`engines/qwen4_35b_a3b/README.md`](engines/qwen4_35b_a3b/README.md) |
 
 ## How the agents work
 
@@ -182,7 +184,8 @@ rust/usmith-serve/   the serving engine: HTTP server, scheduler, KV pages, step 
 engines/             one engine per model (agents own them); each has a README with results
   qwen3_8b/          Qwen3-8B: device.py builds and exports the device step
   qwen3_6_35b_a3b/   Qwen3.6-35B-A3B: NKI kernels, simulator tests, export and build
-campaigns/           qwen3-8b-latency, qwen3.6-35b-a3b, qwen3-8b-frontier
+  qwen4_35b_a3b/     Qwen4-35B-A3B: text and vision kernels, logits gate, export and build
+campaigns/           qwen3-8b-latency, qwen3.6-35b-a3b, qwen3-8b-frontier, qwen4-35b-a3b, qwen4-35b-a3b-vision
 methodology/         LOOP, BRIEF, DEVICE, ENTITLEMENT, KERNELS, RUNTIME, SKILLS, HARNESS; hw/<chip>.md
 scripts/             logit and GSM8K gates, baseline launchers, device probes (scripts/probe)
 ```
