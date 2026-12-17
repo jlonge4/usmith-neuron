@@ -56,3 +56,22 @@
   for decode_1_L0 (pool, from 2.01 ms).
 - logit match: rows an fp8 midpoint tie can explain are excluded and logged (85a63d3); case A was one tie.
 - T012 measured: decode_1_Lall pool 55.2 to 43.07 ms. T014 (36d8c69): hc_mix blocked matmul and vector Sinkhorn.
+
+## 2026-12-16 late (STATUS device section replaced by the 40-layer re-rank)
+
+### Device (previous STATUS text) (trn2.48xlarge, 2026-12-16, T008 opts, nrt_time_tp medians)
+
+- decode_1_L0 5.86 ms, L0_1 7.09 ms, Lall 58.7 ms; Lall 89.1 ms at B8 and 173.7 ms at B32 (16.9x, 17.4x entitled).
+- Per layer 1.35 / 2.1 / 4.2 ms at B1 / 8 / 32: about 92 us more per decode row per layer.
+- Those timings spawn a thread per rank per run (nrt_time_tp spawn mode): about 3.4 ms per step of host
+  cost. Pool mode (persistent rank threads, as the server): a 64-rank launch is 0.21 ms, the first
+  collective in a NEFF adds about 0.44 ms, each further one about 22 us (n=1) or 78 us (all_reduce n=32).
+  Pool medians: decode_1_L0 2.21 ms old, 2.01 ms at cb7d7f2; decode_1_Lall 55.2 ms, decode_8_Lall 85.7 ms old.
+- decode_1_L0 compare, 256 steps: rel L2 median 0.0079, max 0.099, argmax 240/256, no drift.
+
+Gaps, decode_1_L0_1 profile (`profile/`, `profile_map.py`): device 2.93 ms vs 230.9 us entitled (12.7x).
+1. hc_pre / hc_post on one vector lane: 1162 us busy (T012 D-major: decode_1_Lall 55.2 -> 43.07 ms, pool).
+2. hc_mix: 1312 us busy (one-lane Sinkhorn, 320 one-column matmuls). T014 (36d8c69): about 50 us per call.
+3. Argmax over the gathered 129280 logits on one lane: 307 us per step (T013: sharded, about 35 us).
+4. Attention linears: about 255 us busy per layer against a 45 us region floor; fp8 quant 135 us.
+5. Collectives about 0.3 ms per 2 layers; experts 0.2 ms.

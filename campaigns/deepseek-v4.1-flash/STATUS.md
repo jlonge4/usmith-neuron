@@ -1,6 +1,6 @@
 # STATUS: deepseek-v4.1-flash
 
-Current state only (<= 100 lines). History: `CHANGELOG.md`; reasons: `TACTICS.md` (T001-T008).
+Current state only (<= 100 lines). History: `CHANGELOG.md`; reasons: `TACTICS.md` (T001-T019).
 
 ## Phase
 
@@ -20,10 +20,7 @@ Golden: the model repo's `inference/model.py` at 314113f8 with CPU torch kernels
 
 Step sim (64 ranks, teacher forced at the quantizers and discrete picks): layer 0 B1 2.2e-2,
 B8 8.2e-3 with the fp32 wire. Every node is at bf16 output rounding or exact on its own inputs.
-The B8 runs of layers 2+3 and 14+15 failed two harness checks, both fixed in 30e6eda:
-- top-k positions were compared in order (the kernel emits score order, the reference ascending);
-- ckv entries of open compression groups were compared (the kernel writes them, nothing reads them).
-The reruns were stopped when the CPU box was retired. Next, on the device host (2 TB RAM):
+B8 harness fixes for layers 2+3 / 14+15 are in 30e6eda (CHANGELOG). Rerun on the device host (2 TB RAM):
 `pytest -q engines/deepseek_v4_1_flash/tests/test_step_sim.py -k "8"` (about 1 TB and 40 min per case).
 
 ## Open points
@@ -45,25 +42,29 @@ The reruns were stopped when the CPU box was retired. Next, on the device host (
 | decode B32 | 8.77 / 10.85 ms | 9.98 ms |
 | prefill C2048 | 39.14 ms | 39.1 ms |
 
-- Next weight direction after the first device numbers: fp8 dense linears with in-kernel 32x32 block dequant.
 - Memory: the T008 export is 17.9 GB per rank (1004 tensors). The fp8 plan is 53.2 GiB per chip (T002).
 
-## Device (trn2.48xlarge, 2026-12-16, T008 opts, nrt_time_tp medians)
+## Device (trn2.48xlarge LNC2, 64 ranks, pool-mode nrt_time_tp medians)
 
-- decode_1_L0 5.86 ms, L0_1 7.09 ms, Lall 58.7 ms; Lall 89.1 ms at B8 and 173.7 ms at B32 (16.9x, 17.4x entitled).
-- Per layer 1.35 / 2.1 / 4.2 ms at B1 / 8 / 32: about 92 us more per decode row per layer.
-- Those timings spawn a thread per rank per run (nrt_time_tp spawn mode): about 3.4 ms per step of host
-  cost. Pool mode (persistent rank threads, as the server): a 64-rank launch is 0.21 ms, the first
-  collective in a NEFF adds about 0.44 ms, each further one about 22 us (n=1) or 78 us (all_reduce n=32).
-  Pool medians: decode_1_L0 2.21 ms old, 2.01 ms at cb7d7f2; decode_1_Lall 55.2 ms, decode_8_Lall 85.7 ms old.
+- decode_1_Lall: 55.2 ms (T008) -> 43.07 (T012) -> 38.41 ms at bc2b1d5 (T013+T014). Floors B1 3.46, B32 9.98 ms.
+- One layer at d1 (us): L0 1512 (T015) -> 1210 (T016+T017); L2 2323 -> 1629, L20 2783 -> 1474 (T018). L20_24 2210.
+- T019 (2-program grid, split linear) L0: g1 1210.5 vs g2 1249.9 us: no gain; per-core profiles pending.
+- Launch 0.21 ms; first collective +0.44 ms, each further about 22 us (B1).
 - decode_1_L0 compare, 256 steps: rel L2 median 0.0079, max 0.099, argmax 240/256, no drift.
+- First served bench (bc2b1d5, `bench/`): coherent, c1 18.1 tok/s per user, prefill via decode:1.
 
-Gaps, decode_1_L0_1 profile (`profile/`, `profile_map.py`): device 2.93 ms vs 230.9 us entitled (12.7x).
-1. hc_pre / hc_post on one vector lane: 1162 us busy (T012 D-major: decode_1_Lall 55.2 -> 43.07 ms, pool).
-2. hc_mix: 1312 us busy (one-lane Sinkhorn, 320 one-column matmuls). T014 (36d8c69): about 50 us per call.
-3. Argmax over the gathered 129280 logits on one lane: 307 us per step (T013: sharded, about 35 us).
-4. Attention linears: about 255 us busy per layer against a 45 us region floor; fp8 quant 135 us.
-5. Collectives about 0.3 ms per 2 layers; experts 0.2 ms.
+Gaps, 40-layer decode_1_Lall profile at bc2b1d5 (rank 0, pcore 0, span 37.25 ms; busy ms per engine:
+Vector 19.6, Tensor 12.2, Sync 5.5, Scalar 5.0, GpSimd 4.8). Both pcores run every op in full (1-program launch).
+1. indexer top-k: 7.25 ms Vector (64 one-lane max8 + match_replace8 rounds, 8 layers). T018: about 0.11 ms per call.
+2. dense linears: 6.1 ms Tensor (MATMUL 4.97, LDWEIGHTS 1.15) + 1.9 ms DMA (bf16 weights). T017; fp8dr (approved, gated).
+3. step-op copies: 4.2 ms Sync (2.6 semaphore waits, 1.5 DMA) + 0.9 Vector cast/memset. T016.
+4. hc_mix: 3.55 Vector + 1.95 Tensor (Sinkhorn one-lane ops ~2.1 ms; blocked matmuls ~1.7 ms).
+5. fp8 / fp4 qdq: 3.1 ms Vector (one-lane [1, 32] blocks). T015.
+6. experts 2.2 ms Tensor; norm_router 1.5 Vector (rmsnorm one-lane) + 0.8 Tensor (router).
+7. sparse_attn 0.6, hc_apply 0.5, compressor 0.4, attn_rows 0.3, engram 0.2, collectives 0.1 ms.
+After T015-T018 Vector drops to about 9 ms and Tensor (about 11 ms) binds: next are fp8dr (halves the
+linear passes and bytes), the LNC2 core split (if T019 shows why g2 gave nothing), hc_mix Sinkhorn op count.
+
 ## Serving path (Rust, usmith-serve over libnrt)
 
 - `executor/slot_rows.rs` builds the state-slot step inputs: a state slot per row, `nvalid`, engram
@@ -77,8 +78,8 @@ Gaps, decode_1_L0_1 profile (`profile/`, `profile_map.py`): device 2.93 ms vs 23
 
 ## Next
 
-1. Time T013 (sharded argmax, 423acec); profile the 40-layer B1 NEFF (T012 got -12 of -20 ms).
-2. Time T014 (hc_mix) on decode_1_Lall / decode_8_Lall; then serve bring-up and `usmith bench`.
+1. decode_1/8/32_Lall at 88db6cf (T015-T018) timed and served; record T015-T018 outcomes with gates.
+2. T019: per-core instruction counts of g1 / g2 L0 profiles decide the core split; else fp8dr (G0 on CPU first).
 
 ## Questions for the human
 
