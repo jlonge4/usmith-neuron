@@ -35,6 +35,7 @@ moe_layer_mixed  # type: ignore[name-defined]
 prep_mixed  # type: ignore[name-defined]
 head_rows  # type: ignore[name-defined]
 attn_layer_ragged  # type: ignore[name-defined]
+gdn_layer_ragged  # type: ignore[name-defined]
 ragged_prologue  # type: ignore[name-defined]
 logger  # type: ignore[name-defined]
 

@@ -15,11 +15,13 @@ Per layer the two row sets share every weight read:
 
 The head runs once on [last real chunk row | decode rows] (B + 1 rows, one lm_head read).
 
-Attention (``attn``, env ``USMITH_Q36_MIXED_ATTN``, default ``ragged``): ``ragged`` runs the chunk rows and
-the decode rows through ONE ragged paged-attention kernel (``ragged_attention.py``, the vllm-neuron fork's
-mixed-step kernel ported to d=256 / LNC1), reading every key through the sequences' page tables
-(entry inputs ``block_table`` [the chunk's] and ``block_tables`` [B, W], tables built once per step);
-``split`` keeps the separate chunk (attention_cte) and per-row decode bodies.
+Mixers (``impl``, env ``USMITH_Q36_MIXED``, default ``ragged``): ``ragged`` runs the chunk rows and the decode
+rows through one pass per mixer: attention in ONE ragged paged-attention kernel (``ragged_attention.py``, the
+vllm-neuron fork's mixed-step kernel ported to d=256 / LNC1, reading every key through the sequences' page
+tables: entry inputs ``block_table`` [the chunk's] and ``block_tables`` [B, W], tables built once per step);
+DeltaNet in ``gdn_ragged_body`` (one conv over [chunk | decode segments], the chunk's gdn_cte and the decode
+rows' recurrent step with their states slot -> SBUF -> slot in place). ``split`` keeps the previous separate
+chunk and decode bodies of both mixers.
 Neuron host only: imports nki.
 """
 from __future__ import annotations
@@ -35,7 +37,11 @@ from engines.qwen3_6_35b_a3b.kernels.mixed_attention import (
     attention_decode_body,
     attention_ragged_body,
 )
-from engines.qwen3_6_35b_a3b.kernels.mixed_gdn import gdn_chunk_body, gdn_decode_body
+from engines.qwen3_6_35b_a3b.kernels.mixed_gdn import (
+    gdn_chunk_body,
+    gdn_decode_body,
+    gdn_ragged_body,
+)
 from engines.qwen3_6_35b_a3b.kernels.moe_prefill import moe_prefill
 from engines.qwen3_6_35b_a3b.kernels.prefill import (
     P,
@@ -96,6 +102,31 @@ def gdn_layer_mixed(i, hc, hd, T, B, group, state_slot, state_slots, chunk_len, 
     slot_store(rec_state, REC_R, REC_C, rec_c.reshape((REC_R, REC_C)), r_idx, 1)
     slot_store(conv_state, CONV_R, CONV_C, conv_d.reshape((B * CONV_R, CONV_C)), dc_idx, B)
     slot_store(rec_state, REC_R, REC_C, rec_d.reshape((B * REC_R, REC_C)), dr_idx, B)
+    (oc,), (od,) = gemm_multi([(yc, T), (yd, B)], w_out, f"{s}_out", [(0, D, nl.bfloat16)])
+    return (all_reduce_residual_rows(oc, hc, group, f"{s}_mc", T),
+            all_reduce_residual_rows(od, hd, group, f"{s}_md", B))
+
+
+def gdn_layer_ragged(i, hc, hd, T, B, group, state_slot, state_slots, chunk_len, mask_pack,
+                     ln1, w_in, conv_w, dt_bias, a_log, norm_w, w_out, conv_state, rec_state):
+    """DeltaNet on the chunk and the B decode rows in one pass (``gdn_ragged_body``): the chunk continues
+    slot ``state_slot`` (gathered and stored back as in gdn_layer_mixed), each decode row's recurrent state
+    goes slot -> SBUF -> slot in place inside the body; the conv states are stored back by slot_store."""
+    s = f"S{i}"
+    c_rows, c_idx = slot_rows(conv_state, CONV_R, CONV_C, state_slot, 1, f"{s}_ccg")
+    r_rows, r_idx = slot_rows(rec_state, REC_R, REC_C, state_slot, 1, f"{s}_crg")
+    dc_rows, dc_idx = slot_rows(conv_state, CONV_R, CONV_C, state_slots, B, f"{s}_dcg")
+    xc = rms1p_rows(hc, ln1, f"{s}_xc", T)
+    xd = rms1p_rows(hd, ln1, f"{s}_xd", B)
+    (qc, zc, bc, ac), (qd, zd, bd, ad) = gemm_multi([(xc, T), (xd, B)], w_in, f"{s}_in", GDN_COLS)
+    with private_shared_hbm():
+        yc, yd, conv_c, rec_c, conv_d = gdn_ragged_body(
+            qc, zc, bc, ac, qd, zd, bd, ad, conv_w, dt_bias, a_log, norm_w, c_rows.reshape((CONV, 3)),
+            r_rows.reshape((1, HV, DK, DV)), dc_rows.reshape((B, CONV, 3)), rec_state, state_slots, mask_pack,
+            chunk_len, T, B, HK, HV, DK, DV, f"L{i}r")
+    slot_store(conv_state, CONV_R, CONV_C, conv_c.reshape((CONV_R, CONV_C)), c_idx, 1)
+    slot_store(rec_state, REC_R, REC_C, rec_c.reshape((REC_R, REC_C)), r_idx, 1)
+    slot_store(conv_state, CONV_R, CONV_C, conv_d.reshape((B * CONV_R, CONV_C)), dc_idx, B)
     (oc,), (od,) = gemm_multi([(yc, T), (yd, B)], w_out, f"{s}_out", [(0, D, nl.bfloat16)])
     return (all_reduce_residual_rows(oc, hc, group, f"{s}_mc", T),
             all_reduce_residual_rows(od, hd, group, f"{s}_md", B))
@@ -190,25 +221,25 @@ MIXED_IN = ("tokens_c", "positions_c", "chunk_len", "slots_c", "prior_rows", "pr
             "mask_pack", "tokens_d", "positions_d", "slots_d", "prior_rows_d", "prior_used_d", "state_slots",
             "embed", "cos_table", "sin_table")
 RAGGED_IN = ("block_table", "block_tables")  # engine inputs: the chunk's page table, the decode rows' [B, W]
-MIXED_ATTN = os.environ.get("USMITH_Q36_MIXED_ATTN", "ragged")
+MIXED_IMPL = os.environ.get("USMITH_Q36_MIXED", "ragged")
 
 
-def mixed_in(kinds, attn=None):
+def mixed_in(kinds, impl=None):
     """Entry inputs before the head/weights/states: MIXED_IN, plus the page tables for ragged attention."""
-    return MIXED_IN + (RAGGED_IN if (attn or MIXED_ATTN) == "ragged" and "a" in kinds else ())
+    return MIXED_IN + (RAGGED_IN if (impl or MIXED_IMPL) == "ragged" and "a" in kinds else ())
 
 
-def mixed_source(kinds, chunk, bsz, prior_max_c, prior_max_d, tp=TP, attn=None):
+def mixed_source(kinds, chunk, bsz, prior_max_c, prior_max_d, tp=TP, impl=None, skip_moe=False):
     """Source of ``mixed_step``: returns (next tokens [B + 1, 1] uint32 (row 0: the chunk's next token,
     rows 1..B: the decode rows'), h_c [chunk, D], h_d [B, D] bf16 before the final norm, then every
     state tensor). Layer arguments are named like the decode step's (``step.layer_args``)."""
     from engines.qwen3_6_35b_a3b.kernels.prefill import PREFILL_HEAD
     from engines.qwen3_6_35b_a3b.kernels.step import MOE_W, layer_args
-    attn = attn or MIXED_ATTN
-    assert attn in ("ragged", "split"), attn
-    ragged = attn == "ragged" and "a" in kinds
+    impl = impl or MIXED_IMPL
+    assert impl in ("ragged", "split"), impl
+    ragged = impl == "ragged"
     weights, states, body = [], [], []
-    if ragged:
+    if ragged and "a" in kinds:
         body.append(f"    rg, pl = ragged_prologue(block_table, block_tables, positions_c, positions_d, T, B, {prior_max_c})")
     for i, kind in enumerate(kinds):
         w, s = layer_args(i, kind)
@@ -216,7 +247,7 @@ def mixed_source(kinds, chunk, bsz, prior_max_c, prior_max_d, tp=TP, attn=None):
         states += s
         mixer, moe = w[:-len(MOE_W)], w[-len(MOE_W):]
         if kind == "g":
-            body.append(f"    hc, hd = gdn_layer_mixed({i}, hc, hd, T, B, group, state_slot, state_slots, chunk_len, "
+            body.append(f"    hc, hd = {'gdn_layer_ragged' if ragged else 'gdn_layer_mixed'}({i}, hc, hd, T, B, group, state_slot, state_slots, chunk_len, "
                         f"mask_pack, {', '.join(mixer)}, {', '.join(s)})")
         elif ragged:
             body.append(f"    hc, hd = attn_layer_ragged({i}, hc, hd, T, B, group, cos_c, sin_c, cos_d, sin_d, slots_c, "
@@ -225,8 +256,9 @@ def mixed_source(kinds, chunk, bsz, prior_max_c, prior_max_d, tp=TP, attn=None):
             body.append(f"    hc, hd = attn_layer_mixed({i}, hc, hd, T, B, group, cos_c, sin_c, cos_d, sin_d, slots_c, "
                         f"prior_rows, prior_used, slots_d, prior_rows_d, prior_used_d, {prior_max_c}, "
                         f"{prior_max_d}, {', '.join(mixer)}, {', '.join(s)})")
-        body.append(f"    hc, hd = moe_layer_mixed({i}, hc, hd, T, B, group, {', '.join(moe)})")
-    sig = ", ".join((*mixed_in(kinds, attn), *PREFILL_HEAD, *weights, *states))
+        if not skip_moe:  # a diagnostic build (as step_source): the MoE weights stay in the signature
+            body.append(f"    hc, hd = moe_layer_mixed({i}, hc, hd, T, B, group, {', '.join(moe)})")
+    sig = ", ".join((*mixed_in(kinds, impl), *PREFILL_HEAD, *weights, *states))
     return "\n".join([
         "# AUTO-GENERATED by engines.qwen3_6_35b_a3b.kernels.mixed_step.mixed_source; do not edit.",
         "import nki",
@@ -234,7 +266,7 @@ def mixed_source(kinds, chunk, bsz, prior_max_c, prior_max_d, tp=TP, attn=None):
         "import nki.isa as nisa",
         "import nki.language as nl",
         "from engines.qwen3_6_35b_a3b.kernels.mixed_step import (attn_layer_mixed, attn_layer_ragged, gdn_layer_mixed,",
-        "    head_rows, moe_layer_mixed, prep_mixed, ragged_prologue)",
+        "    gdn_layer_ragged, head_rows, moe_layer_mixed, prep_mixed, ragged_prologue)",
         "from engines.qwen3_6_35b_a3b.kernels.step import head_body",
         "", "",
         "@nki.jit",
@@ -259,13 +291,13 @@ def mixed_source(kinds, chunk, bsz, prior_max_c, prior_max_d, tp=TP, attn=None):
     ])
 
 
-def load_mixed(kinds, chunk, bsz, prior_max_c, prior_max_d, out_dir, tp=TP, attn=None):
+def load_mixed(kinds, chunk, bsz, prior_max_c, prior_max_d, out_dir, tp=TP, impl=None, skip_moe=False):
     """Write the entry source for ``kinds`` to ``out_dir`` and return the ``mixed_step`` kernel."""
     import importlib.util
     from pathlib import Path
-    attn = attn or MIXED_ATTN
-    src = Path(out_dir) / f"q36_mixed_{''.join(kinds)}_c{chunk}_b{bsz}_p{prior_max_c}_{prior_max_d}_tp{tp}_{attn}.py"
-    src.write_text(mixed_source(kinds, chunk, bsz, prior_max_c, prior_max_d, tp, attn))
+    impl = impl or MIXED_IMPL
+    src = Path(out_dir) / f"q36_mixed_{''.join(kinds)}_c{chunk}_b{bsz}_p{prior_max_c}_{prior_max_d}_tp{tp}_{impl}{'_nomoe' if skip_moe else ''}.py"
+    src.write_text(mixed_source(kinds, chunk, bsz, prior_max_c, prior_max_d, tp, impl, skip_moe))
     spec = importlib.util.spec_from_file_location(src.stem, src)
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load {src}")

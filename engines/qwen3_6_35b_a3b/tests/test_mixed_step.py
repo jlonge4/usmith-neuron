@@ -61,7 +61,7 @@ D_PRIOR = [np.arange(352, 352 + PRIOR_D, dtype=np.int32),
 D_NEW = [416, 480]
 D_TABLES = np.array([[11, 12, 13], [14, 12, 15]], np.int32)  # decode page tables (D_PRIOR's pages, then D_NEW's)
 OUT_TOL, STATE_TOL = 1e-2, 1e-2
-ATTN = os.environ.get("USMITH_Q36_MIXED_ATTN", "ragged")
+IMPL = os.environ.get("USMITH_Q36_MIXED", "ragged")
 
 
 class Checks:
@@ -84,7 +84,7 @@ def decode_states(m):
                             for b in range(B)] for r in range(TPS)]
 
 
-def golden(m, tokens_c, tokens_d):
+def golden(m, tokens_c, tokens_d, moe=True):
     n = N_REAL
     hc, hd = m.embed[tokens_c[:n].long()], m.embed[tokens_d.long()]
     cc, sc = m.cos[PRIOR:PRIOR + n], m.sin[PRIOR:PRIOR + n]
@@ -138,15 +138,16 @@ def golden(m, tokens_c, tokens_d):
             rows.append(rr)
             states.append(None)
         hc, hd = rbf(hc + rbf(pc)), rbf(hd + rbf(pd))
-        moe, clear = moe_golden(torch.cat([rms1p(hc, L["ln2"]), rms1p(hd, L["ln2"])]), L)
-        ok &= clear
-        hc, hd = rbf(hc + rbf(moe[:n])), rbf(hd + rbf(moe[n:]))
+        if moe:
+            y, clear = moe_golden(torch.cat([rms1p(hc, L["ln2"]), rms1p(hd, L["ln2"])]), L)
+            ok &= clear
+            hc, hd = rbf(hc + rbf(y[:n])), rbf(hd + rbf(y[n:]))
     xl = rms1p(torch.cat([hc[n - 1:n], hd]), m.final_norm)
     logits = torch.cat([xl @ m.lm_head[r] for r in range(TPS)], dim=1)
     return logits, (h0c, hc, h0d, hd), states, rows, ok
 
 
-def rank_inputs(m, r, tokens_c, tokens_d):
+def rank_inputs(m, r, tokens_c, tokens_d, moe=True):
     from nkilib.experimental.gdn.gdn_cte_utils import build_mask_pack
     slots_c = np.full(CHUNK, SCRATCH, np.int32)
     slots_c[:N_REAL] = np.arange(PRIOR, PRIOR + N_REAL)
@@ -156,13 +157,19 @@ def rank_inputs(m, r, tokens_c, tokens_d):
          tokens_d.numpy().astype(np.int32), np.full(B, PRIOR_D, np.int32), np.array(D_NEW, np.int32),
          np.stack(D_PRIOR), np.full(B, PRIOR_D, np.int32), np.array(D_SLOTS, np.int32),
          bf(m.embed), f32(m.cos), f32(m.sin)]
-    if ATTN == "ragged" and "a" in m.kinds:  # the chunk's page table (rows 0..PRIOR + CHUNK) and the decode rows'
+    if IMPL == "ragged" and "a" in m.kinds:  # the chunk's page table (rows 0..PRIOR + CHUNK) and the decode rows'
         a += [np.arange((PRIOR + CHUNK) // 32, dtype=np.int32).reshape(1, -1), D_TABLES]
     a += [f32(m.final_norm), bf(m.lm_head[r]), np.full((1, 1), r * (V // TPS), np.float32)]
     base = TP_.rank_inputs(m, r, tokens_c)
     weights_states = base[14:]  # test_prefill's layout: 14 prefill/head inputs, then weights + states
     nw = sum((7 if L["kind"] == "g" else 5) + 8 for L in m.layers)
     weights_, states = weights_states[:nw], weights_states[nw:]
+    if not moe:  # no MoE blocks in the program: 1 x 1 placeholders for their (still declared) weights
+        weights_, j = list(weights_), 0
+        for L in m.layers:
+            j += 7 if L["kind"] == "g" else 5
+            weights_[j:j + 8] = [np.zeros((1, 1), w.dtype) for w in weights_[j:j + 8]]
+            j += 8
     for k, L in enumerate(m.layers):  # states are [conv, rec] or [k_cache, v_cache] per layer
         if L["kind"] == "g":
             cs, rs = states[2 * k].copy(), states[2 * k + 1].copy()
@@ -176,16 +183,27 @@ def rank_inputs(m, r, tokens_c, tokens_d):
 
 @pytest.mark.parametrize("kinds", [("g",), ("a",)])
 def test_mixed_step(kinds, tmp_path):
+    check_mixed_step(kinds, tmp_path, moe=True)
+
+
+@pytest.mark.parametrize("kinds", [("g",), ("a",)])
+def test_mixed_step_mixers(kinds, tmp_path):
+    """The mixers, all-reduces and the head of the mixed program without its MoE blocks (``skip_moe``):
+    test_mixed_step's 128-expert weights alone outlast a 60 s simulator budget on a small CPU host."""
+    check_mixed_step(kinds, tmp_path, moe=False)
+
+
+def check_mixed_step(kinds, tmp_path, moe):
     from engines.qwen3_6_35b_a3b.kernels.mixed_step import load_mixed
     m = Model(list(kinds))
     decode_states(m)
     torch.manual_seed(42)
     tokens_c = torch.randint(0, V, (CHUNK,), dtype=torch.int32)
     tokens_d = torch.randint(0, V, (B,), dtype=torch.int32)
-    kernel = load_mixed(m.kinds, CHUNK, B, PRIOR, PRIOR_D, tmp_path, tp=TPS, attn=ATTN)
-    per_rank = [(tuple(rank_inputs(m, r, tokens_c, tokens_d)), {}) for r in range(TPS)]
+    kernel = load_mixed(m.kinds, CHUNK, B, PRIOR, PRIOR_D, tmp_path, tp=TPS, impl=IMPL, skip_moe=not moe)
+    per_rank = [(tuple(rank_inputs(m, r, tokens_c, tokens_d, moe)), {}) for r in range(TPS)]
     outs = nki.multi_rank_simulate(kernel, world_size=TPS, per_rank_inputs=per_rank)
-    logits, (h0c, hc, h0d, hd), states, rows, ok = golden(m, tokens_c, tokens_d)
+    logits, (h0c, hc, h0d, hd), states, rows, ok = golden(m, tokens_c, tokens_d, moe)
     assert len(m.kinds) == 1, "near-tie row exclusion assumes the MoE is the last op"
     assert ok.mean() > 0.9, f"too many router near-ties ({int((~ok).sum())} rows)"
     okc, okd = ok[:N_REAL], ok[N_REAL:]
