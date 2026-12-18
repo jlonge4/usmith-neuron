@@ -57,7 +57,7 @@ platform during B's decode loop (2026-12-15). Each nrt_run_tp run reloads the 70
 | `moe_prefill.py` router + metadata + blockwise experts (T016) | simulator: T=1024/E=256 rel L2 0.29%; compile 37 s / 603 MB |
 | `moe_decode.py` 8 routed + shared expert, one PSUM; router top-k into SBUF (T018) | simulator B=1, B=8 (HBM ids and router); step `gather` compiles (g, ga B=1; g B=8) |
 | `prefill.py` prefill-only step, one chunk (T019) | simulator TP2/E128 n=200/256: h 7.7e-3 (g), 9.0e-3 (a); compile C=1024 TP8 g/a/ga 51/41/100 s |
-| `mixed_step.py` chunk + B decode rows, one NEFF (T021) | simulator TP2/E128 chunk 200/256 + B=2: all states, K/V, tokens; compile C=1024 B=8 g/a/ga 73/45/149 s |
+| `mixed_step.py` chunk + B decode rows, one NEFF (T021); `impl=ragged` default: ragged attention + one DeltaNet pass | ragged: simulator + CPU compile only, device pending (`HANDOFF-ragged-mixed.md`); split: as T021 |
 | `qk_norm_rope.py` | tiled over 128 rows (C > 128 hit the partition limit, found by the prefill test) |
 | `mixed_moe.py` moe_tkg in 128-token tiles (T008) | superseded for prefill by `moe_prefill.py` |
 
