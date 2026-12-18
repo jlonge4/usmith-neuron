@@ -303,13 +303,13 @@ def attention_ragged_body(qgate_c, k_c, v_c, slots_c, qgate_d, k_d, v_d, slots_d
                           cos_c, sin_c, cos_d, sin_d, k_cache, v_cache, tables, pl: dict,
                           y_c, y_d, hq: int, d: int, tag: str):
     """The mixed step's attention mixer with one ragged kernel for the chunk and the decode rows
-    (``ragged_attention``, ported from the vllm-neuron fork's mixed step).
+    (``usmith.kernels.ragged_attention``, ported from the vllm-neuron fork's mixed step).
 
     qk norm + partial rotary on both row sets, every new K/V row (chunk: ``slots_c``, pad rows to the
     scratch slot; decode: ``slots_d``) written into the caches, then ``ragged_attention_body`` reads all
     keys from the caches through the page tables in ``tables`` (``ragged_tables``, once per step) and the
     sigmoid gate writes y_c [C, hq*d] / y_d [B, hq*d] (pre-o_proj). ``pl``: ``ragged_attention.plan``."""
-    from engines.qwen3_6_35b_a3b.kernels.ragged_attention import (
+    from usmith.kernels.ragged_attention import (
         pack_decode_q,
         ragged_attention_body,
         unpack_decode_rows,
@@ -323,11 +323,11 @@ def attention_ragged_body(qgate_c, k_c, v_c, slots_c, qgate_d, k_d, v_d, slots_d
     _kv(kq_d, v_d, slots_d, k_cache, v_cache)
     chunk_ids, dec_ids, cqp, dqp = tables
     C, B = pl["chunk"], pl["bsz"]
-    qdec = pack_decode_q(q_d, hq=hq, tag=tag, **pl)
+    qdec = pack_decode_q(q_d, tag=tag, **pl)
     o_c = nl.ndarray((C, hq * d), dtype=dt, buffer=nl.hbm, name=f"{tag}_roc")
     o_dec = nl.ndarray((pl["n_dec_tiles"] * 128, d), dtype=dt, buffer=nl.hbm, name=f"{tag}_rod")
-    ragged_attention_body(q_c, qdec, k_cache, v_cache, cqp, chunk_ids, dqp, dec_ids, o_c, o_dec, block_size=PAGE, **pl)
-    o_d = unpack_decode_rows(o_dec, hq=hq, tag=tag, **pl)
+    ragged_attention_body(q_c, qdec, k_cache, v_cache, cqp, chunk_ids, dqp, dec_ids, o_c, o_dec, kv_layout="token", **pl)
+    o_d = unpack_decode_rows(o_dec, tag=tag, **pl)
     _gate_rows(o_c, gate_c, y_c, C, hq, d, f"{tag}c")
     _gate_rows(o_d, gate_d, y_d, B, hq, d, f"{tag}d")
     return y_c, y_d

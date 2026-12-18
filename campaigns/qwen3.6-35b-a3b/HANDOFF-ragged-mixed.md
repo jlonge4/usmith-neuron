@@ -13,9 +13,11 @@ The mixed program (`kernels/mixed_step.py`, one chunk + B decode rows per NEFF) 
 the decode rows through separate bodies inside each mixer. `impl="ragged"` (now the default; env
 `USMITH_Q36_MIXED=ragged|split`, `split` = the old bodies, unchanged) runs each mixer as one pass:
 
-* **Attention** (`kernels/ragged_attention.py`): the vllm-neuron fork's mixed-step kernel
+* **Attention** (`usmith/kernels/ragged_attention.py`, model-agnostic: any GQA ratio, head_dim <= 512,
+  token- or head-major paged caches, block a multiple of 8, scale, sliding window; Qwen3.6 calls it with
+  `kv_heads=1, kv_layout="token"`): the vllm-neuron fork's mixed-step kernel
   (jlonge4/vllm-neuron `mixed-fused-attn` e9561ca, `ragged_attention.py`) ported to head_dim 256 (every
-  D-on-partitions operand split into two 128-partition halves), one kv head, LNC1 (no two-core split),
+  D-on-partitions operand cut into 128-partition slices), one kv head, LNC1 (no two-core split),
   static chunk rows, decode items packed in 128-row tiles. Every key is read from the paged caches through
   each sequence's page table, so all new K/V rows are written first (`attention_ragged_body` in
   `mixed_attention.py`). Tables are built once per step on device by `ragged_tables`.
@@ -31,7 +33,8 @@ the decode rows through separate bodies inside each mixer. `impl="ragged"` (now 
 
 | test | result |
 |---|---|
-| `tests/test_ragged_attention.py` (5 kernel cases) | rel L2 <= 2.3e-3 vs NumPy. Cases: prior 100 (not page aligned), C=1024 B=8, 2 chunk + 2 decode folds (4096 keys), P^T by DMA and by PE. Mutations (mask +1, prior -1, swapped pages) all fail it |
+| `tests/test_ragged_attention_kernel.py` (6 synthetic configs: MHA/GQA/MQA, D 64-256, both layouts, block 16/32, windows) | rel L2 <= 4.3e-3; mutations (kv head, layout, window +1, scale, item map) all fail it |
+| engine `tests/test_ragged_attention.py` (5 kernel cases) | rel L2 <= 2.3e-3 vs NumPy. Cases: prior 100 (not page aligned), C=1024 B=8, 2 chunk + 2 decode folds (4096 keys), P^T by DMA and by PE. Mutations (mask +1, prior -1, swapped pages) all fail it |
 | `test_ragged_attention_layer` (pad rows, 2 layers in one program) | y <= 2.9e-3, new K/V rows exact |
 | `tests/test_ragged_gdn.py` (B=8, B=1..3, padded chunks n=100 / n=2, C=256) | chunk y <= 5.0e-3, decode y <= 3.2e-3, decode rec <= 8.4e-4, conv states bit-exact, unowned slots intact |
 | `test_ragged_gdn_rollout_256_steps` at 64 steps (`USMITH_SIM_ROLLOUT=1 USMITH_SIM_ROLLOUT_STEPS=64`) | flat, except decode rec 1.75e-3 -> 3.0e-3 (1.21x per quarter). The existing decode kernel gives the identical numbers on the same inputs |

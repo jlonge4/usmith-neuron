@@ -16,7 +16,7 @@ Per layer the two row sets share every weight read:
 The head runs once on [last real chunk row | decode rows] (B + 1 rows, one lm_head read).
 
 Mixers (``impl``, env ``USMITH_Q36_MIXED``, default ``ragged``): ``ragged`` runs the chunk rows and the decode
-rows through one pass per mixer: attention in ONE ragged paged-attention kernel (``ragged_attention.py``, the
+rows through one pass per mixer: attention in ONE ragged paged-attention kernel (``usmith.kernels.ragged_attention``, the
 vllm-neuron fork's mixed-step kernel ported to d=256 / LNC1, reading every key through the sequences' page
 tables: entry inputs ``block_table`` [the chunk's] and ``block_tables`` [B, W], tables built once per step);
 DeltaNet in ``gdn_ragged_body`` (one conv over [chunk | decode segments], the chunk's gdn_cte and the decode
@@ -172,10 +172,10 @@ def attn_layer_ragged(i, hc, hd, T, B, group, cos_c, sin_c, cos_d, sin_d, slots_
 
 def ragged_prologue(block_table, block_tables, positions_c, positions_d, T, B, prior_max_c):
     """The ragged kernel's static plan and its per-step tables (shared by every attention layer)."""
-    from engines.qwen3_6_35b_a3b.kernels.ragged_attention import plan, ragged_tables
-    pl = plan(T, prior_max_c, B, block_tables.shape[-1] * PAGE, HQ, PAGE)
+    from usmith.kernels.ragged_attention import plan, ragged_tables
+    pl = plan(T, prior_max_c, B, block_tables.shape[-1] * PAGE, q_heads=HQ, kv_heads=1, block_size=PAGE)
     with private_shared_hbm():
-        rg = ragged_tables(block_table, block_tables, positions_c, positions_d, hq=HQ, **pl)
+        rg = ragged_tables(block_table, block_tables, positions_c, positions_d, **pl)
     return rg, pl
 
 

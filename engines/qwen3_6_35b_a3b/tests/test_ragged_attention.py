@@ -1,4 +1,4 @@
-"""Ragged mixed-step attention (kernels/ragged_attention.py) against a NumPy golden, in the NKI simulator,
+"""Ragged mixed-step attention (usmith.kernels.ragged_attention) against a NumPy golden, in the NKI simulator,
 at the real per-rank head shapes: 2 query heads, one KV head of 256, 32-row pages.
 
 The kernel reads every key from the paged caches through each sequence's page table, so the caches here
@@ -17,7 +17,7 @@ nki = pytest.importorskip("nki", reason="needs NKI")
 import ml_dtypes
 import nki.language as nl
 
-from engines.qwen3_6_35b_a3b.kernels.ragged_attention import (
+from usmith.kernels.ragged_attention import (
     pack_decode_q,
     plan,
     ragged_attention_body,
@@ -33,14 +33,14 @@ TOL = 1e-2
 @nki.jit
 def ragged_attn(q_c, q_d, k_cache, v_cache, block_table, block_tables, positions_c, positions_d,
                 chunk: int, prior_bucket: int, bsz: int, dec_ctx: int, p_dma: int = -1):
-    pl = plan(chunk, prior_bucket, bsz, dec_ctx, HQ, PAGE)
-    chunk_ids, dec_ids, cqp, dqp = ragged_tables(block_table, block_tables, positions_c, positions_d, hq=HQ, **pl)
-    qdec = pack_decode_q(q_d, hq=HQ, tag="t", **pl)
+    pl = plan(chunk, prior_bucket, bsz, dec_ctx, q_heads=HQ, kv_heads=1, block_size=PAGE)
+    chunk_ids, dec_ids, cqp, dqp = ragged_tables(block_table, block_tables, positions_c, positions_d, **pl)
+    qdec = pack_decode_q(q_d, tag="t", **pl)
     out_c = nl.ndarray((chunk, HQ * HD), dtype=q_c.dtype, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
     out_dec = nl.ndarray((pl["n_dec_tiles"] * 128, HD), dtype=q_c.dtype, buffer=nl.hbm, name="t_odec")
     ragged_attention_body(q_c, qdec, k_cache, v_cache, cqp, chunk_ids, dqp, dec_ids, out_c, out_dec,
-                          block_size=PAGE, p_dma=None if p_dma < 0 else bool(p_dma), **pl)
-    yd = unpack_decode_rows(out_dec, hq=HQ, tag="t", **pl)
+                          kv_layout="token", p_dma=None if p_dma < 0 else bool(p_dma), **pl)
+    yd = unpack_decode_rows(out_dec, tag="t", **pl)
     out_d = nl.ndarray((bsz, HQ * HD), dtype=q_c.dtype, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
     t = nl.ndarray((bsz, HQ * HD), dtype=q_c.dtype, buffer=nl.sbuf, name="t_cp")
     nl_copy(t, yd)
@@ -128,8 +128,8 @@ def ragged_layer(qgate_c, k_c, v_c, slots_c, qgate_d, k_d, v_d, slots_d, q_w, k_
                  chunk: int, prior_bucket: int, bsz: int, dec_ctx: int, layers: int = 1):
     """``layers`` > 1 traces the mixer that many times in one program (same inputs): names must not collide."""
     from engines.qwen3_6_35b_a3b.kernels.mixed_attention import attention_ragged_body
-    pl = plan(chunk, prior_bucket, bsz, dec_ctx, HQ, PAGE)
-    tables = ragged_tables(block_table, block_tables, positions_c, positions_d, hq=HQ, **pl)
+    pl = plan(chunk, prior_bucket, bsz, dec_ctx, q_heads=HQ, kv_heads=1, block_size=PAGE)
+    tables = ragged_tables(block_table, block_tables, positions_c, positions_d, **pl)
     y_c = nl.ndarray((chunk, HQ * HD), dtype=qgate_c.dtype, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
     y_d = nl.ndarray((bsz, HQ * HD), dtype=qgate_c.dtype, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
     for i in range(layers):
