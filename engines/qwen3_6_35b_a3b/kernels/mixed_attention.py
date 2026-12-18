@@ -284,3 +284,50 @@ def attention_chunk_body(qgate_c, k_c, v_c, slots_c, prior_idx_c, prior_len_c, q
               prior_len_c.reshape((1,)), scale, chunk)
     _epilogue(o, gate, y_c, stage, flat, tile, gtile, chunk, hq, d)
     return y_c
+
+
+def _gate_rows(o, gate, y, rows: int, hq: int, d: int, tag: str):
+    """y[rows, hq*d] = o * sigmoid(gate), in 128-row SBUF tiles (o, gate, y token-major in HBM)."""
+    for r0 in range(0, rows, 128):
+        n = min(128, rows - r0)
+        a = nl.ndarray((n, hq * d), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_ga{r0}")
+        g = nl.ndarray((n, hq * d), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_gg{r0}")
+        nisa.dma_copy(dst=a, src=o[r0:r0 + n, 0:hq * d])
+        nisa.dma_copy(dst=g, src=gate[r0:r0 + n, 0:hq * d])
+        nisa.activation(g, op=nl.sigmoid, data=g)
+        nisa.tensor_tensor(a, a, g, nl.multiply)
+        nisa.dma_copy(dst=y[r0:r0 + n, 0:hq * d], src=a)
+
+
+def attention_ragged_body(qgate_c, k_c, v_c, slots_c, qgate_d, k_d, v_d, slots_d, q_w, k_w,
+                          cos_c, sin_c, cos_d, sin_d, k_cache, v_cache, tables, pl: dict,
+                          y_c, y_d, hq: int, d: int, tag: str):
+    """The mixed step's attention mixer with one ragged kernel for the chunk and the decode rows
+    (``ragged_attention``, ported from the vllm-neuron fork's mixed step).
+
+    qk norm + partial rotary on both row sets, every new K/V row (chunk: ``slots_c``, pad rows to the
+    scratch slot; decode: ``slots_d``) written into the caches, then ``ragged_attention_body`` reads all
+    keys from the caches through the page tables in ``tables`` (``ragged_tables``, once per step) and the
+    sigmoid gate writes y_c [C, hq*d] / y_d [B, hq*d] (pre-o_proj). ``pl``: ``ragged_attention.plan``."""
+    from engines.qwen3_6_35b_a3b.kernels.ragged_attention import (
+        pack_decode_q,
+        ragged_attention_body,
+        unpack_decode_rows,
+    )
+    dt = qgate_c.dtype
+    if len(k_cache.shape) == 3:  # the engine's KV cache is [rows, 1 head, HD]
+        k_cache, v_cache = k_cache.reshape((k_cache.shape[0], d)), v_cache.reshape((v_cache.shape[0], d))
+    q_c, kq_c, gate_c = _qk(qgate_c, k_c, q_w, k_w, cos_c, sin_c, 1e-6, f"{tag}c")
+    q_d, kq_d, gate_d = _qk(qgate_d, k_d, q_w, k_w, cos_d, sin_d, 1e-6, f"{tag}d")
+    _kv(kq_c, v_c, slots_c, k_cache, v_cache)
+    _kv(kq_d, v_d, slots_d, k_cache, v_cache)
+    chunk_ids, dec_ids, cqp, dqp = tables
+    C, B = pl["chunk"], pl["bsz"]
+    qdec = pack_decode_q(q_d, hq=hq, tag=tag, **pl)
+    o_c = nl.ndarray((C, hq * d), dtype=dt, buffer=nl.hbm, name=f"{tag}_roc")
+    o_dec = nl.ndarray((pl["n_dec_tiles"] * 128, d), dtype=dt, buffer=nl.hbm, name=f"{tag}_rod")
+    ragged_attention_body(q_c, qdec, k_cache, v_cache, cqp, chunk_ids, dqp, dec_ids, o_c, o_dec, block_size=PAGE, **pl)
+    o_d = unpack_decode_rows(o_dec, hq=hq, tag=tag, **pl)
+    _gate_rows(o_c, gate_c, y_c, C, hq, d, f"{tag}c")
+    _gate_rows(o_d, gate_d, y_d, B, hq, d, f"{tag}d")
+    return y_c, y_d

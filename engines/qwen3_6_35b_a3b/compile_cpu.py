@@ -204,8 +204,11 @@ def _mixed(kinds, T=1024, B=8, prior=128):
             i32(np.arange(prior)), i32([prior]), i32([1]), build_mask_pack().astype(np.float32),
             i32(np.zeros(B)), i32(np.full(B, prior)), i32(np.arange(2048, 2048 + B)),
             i32(np.tile(np.arange(prior), (B, 1))), i32(np.full(B, prior)), i32(np.arange(2, B + 2)),
-            np.zeros((V, D), bf), np.zeros((4096, 32), np.float32), np.zeros((4096, 32), np.float32),
-            np.zeros((1, D), np.float32), np.zeros((D, V // 8), bf), np.zeros((1, 1), np.float32)]
+            np.zeros((V, D), bf), np.zeros((4096, 32), np.float32), np.zeros((4096, 32), np.float32)]
+    from engines.qwen3_6_35b_a3b.kernels.mixed_step import MIXED_IN, mixed_in
+    if len(mixed_in(kinds)) > len(MIXED_IN):  # ragged: the chunk's page table, the decode rows' (max_pages_per_seq)
+        args += [i32(np.arange(128).reshape(1, 128)), i32(np.tile(np.arange(128), (B, 1)))]
+    args += [np.zeros((1, D), np.float32), np.zeros((D, V // 8), bf), np.zeros((1, 1), np.float32)]
     weights, states = _layer_zeros(kinds)
     out = os.path.join("build", "compile", "src")
     os.makedirs(out, exist_ok=True)

@@ -7,6 +7,7 @@ Checks: the hidden-state change of the real chunk rows and of the decode rows, e
 state (chunk slot and both decode slots), the new K/V rows (chunk and decode), and the next tokens of
 the last real chunk row and the decode rows. Router near-tie rows are excluded (T011).
 """
+import os
 import warnings
 
 import numpy as np
@@ -55,8 +56,12 @@ D_SLOTS = [1, 2]                                    # decode rows' DeltaNet stat
 # pages out of order, so the kernel's page indirection is exercised. Away from the chunk's new rows.
 D_PRIOR = [np.arange(352, 352 + PRIOR_D, dtype=np.int32),
            np.concatenate([np.arange(448, 480), np.arange(384, 416)]).astype(np.int32)]
-D_NEW = [500 + b for b in range(B)]                 # each decode row's new K/V slot
+# each decode row's new K/V slot: position PRIOR_D = 64 is offset 0 of the row's third page (13 / 15, free
+# pages; the ragged kernel reads it back through the page table)
+D_NEW = [416, 480]
+D_TABLES = np.array([[11, 12, 13], [14, 12, 15]], np.int32)  # decode page tables (D_PRIOR's pages, then D_NEW's)
 OUT_TOL, STATE_TOL = 1e-2, 1e-2
+ATTN = os.environ.get("USMITH_Q36_MIXED_ATTN", "ragged")
 
 
 class Checks:
@@ -150,8 +155,10 @@ def rank_inputs(m, r, tokens_c, tokens_d):
          np.array([SLOT], np.int32), build_mask_pack().astype(np.float32),
          tokens_d.numpy().astype(np.int32), np.full(B, PRIOR_D, np.int32), np.array(D_NEW, np.int32),
          np.stack(D_PRIOR), np.full(B, PRIOR_D, np.int32), np.array(D_SLOTS, np.int32),
-         bf(m.embed), f32(m.cos), f32(m.sin),
-         f32(m.final_norm), bf(m.lm_head[r]), np.full((1, 1), r * (V // TPS), np.float32)]
+         bf(m.embed), f32(m.cos), f32(m.sin)]
+    if ATTN == "ragged" and "a" in m.kinds:  # the chunk's page table (rows 0..PRIOR + CHUNK) and the decode rows'
+        a += [np.arange((PRIOR + CHUNK) // 32, dtype=np.int32).reshape(1, -1), D_TABLES]
+    a += [f32(m.final_norm), bf(m.lm_head[r]), np.full((1, 1), r * (V // TPS), np.float32)]
     base = TP_.rank_inputs(m, r, tokens_c)
     weights_states = base[14:]  # test_prefill's layout: 14 prefill/head inputs, then weights + states
     nw = sum((7 if L["kind"] == "g" else 5) + 8 for L in m.layers)
@@ -175,7 +182,7 @@ def test_mixed_step(kinds, tmp_path):
     torch.manual_seed(42)
     tokens_c = torch.randint(0, V, (CHUNK,), dtype=torch.int32)
     tokens_d = torch.randint(0, V, (B,), dtype=torch.int32)
-    kernel = load_mixed(m.kinds, CHUNK, B, PRIOR, PRIOR_D, tmp_path, tp=TPS)
+    kernel = load_mixed(m.kinds, CHUNK, B, PRIOR, PRIOR_D, tmp_path, tp=TPS, attn=ATTN)
     per_rank = [(tuple(rank_inputs(m, r, tokens_c, tokens_d)), {}) for r in range(TPS)]
     outs = nki.multi_rank_simulate(kernel, world_size=TPS, per_rank_inputs=per_rank)
     logits, (h0c, hc, h0d, hd), states, rows, ok = golden(m, tokens_c, tokens_d)

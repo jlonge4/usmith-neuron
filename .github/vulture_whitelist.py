@@ -34,6 +34,8 @@ attn_layer_mixed  # type: ignore[name-defined]
 moe_layer_mixed  # type: ignore[name-defined]
 prep_mixed  # type: ignore[name-defined]
 head_rows  # type: ignore[name-defined]
+attn_layer_ragged  # type: ignore[name-defined]
+ragged_prologue  # type: ignore[name-defined]
 logger  # type: ignore[name-defined]
 
 # Qwen4 campaign: the registry side-effect import in engines/qwen4_35b_a3b/engine.py, and the HF n-gram
