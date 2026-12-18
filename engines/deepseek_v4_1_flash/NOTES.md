@@ -53,3 +53,10 @@
   only for rows that complete a group. A chunk's padded rows output 0 from sparse attention.
 - The 64-rank step sims need 0.1 to 1.4 TB of RAM each (layer 1 at B=1 peaks at 1.36 TB).
   Gate them on free memory, not on cores.
+- trn3 MXFP4 experts (`kernels/experts_mx.py`, `mx_layout.py`; simulator and CPU compile only): the
+  checkpoint's fp4 bytes read as little-endian uint16 are `float4_e2m1fn_x4` words, and its e8m0 scales
+  are used unchanged. `quantize_mx` scales are up to 2x the reference `act_quant` ue8m0 scale, but the
+  quantized values match except in a block's e4m3 subnormal tail (6e-6 relative in wide-range blocks).
+  neuronx-cc 2.29 (trn3) rejects an `nc_matmul_mx` stationary that starts at an odd x4 column
+  (`LdweightsMX` `smx1_lw_check_tensor`); the simulator accepts it. Start every stationary slice on
+  an even column.
