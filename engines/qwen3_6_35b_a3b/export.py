@@ -65,9 +65,10 @@ from pathlib import Path
 
 import numpy as np
 
-from ..graph.lower_nki import neff_output_name
-from ..models.qwen36_moe import FULL, LINEAR, Qwen36Config
-from .export import DTYPE_BYTES, _np_dtype
+from usmith.graph.lower_nki import neff_output_name
+from usmith.runtime.export import DTYPE_BYTES, _np_dtype
+
+from .model import FULL, LINEAR, Qwen36Config
 
 # T002: every rank's per-expert slice must be one contiguous block of at least this many bytes
 MIN_EXPERT_BLOCK_BYTES = 16 * 1024
@@ -101,7 +102,7 @@ class Checkpoint:
 
     @classmethod
     def from_dir(cls, path) -> Checkpoint:
-        from ..models.qwen3 import read_safetensors
+        from usmith.models.qwen3 import read_safetensors
         sd = {}
         for f in sorted(Path(path).glob("*.safetensors")):
             sd.update(read_safetensors(f))  # memory-mapped

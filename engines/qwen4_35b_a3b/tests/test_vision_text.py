@@ -1,4 +1,4 @@
-"""Image prompts through the Qwen4 text programs (``usmith.models.qwen4_moe`` with ``enc_rows``) vs transformers.
+"""Image prompts through the Qwen4 text programs (``engines.qwen4_35b_a3b.model`` with ``enc_rows``) vs transformers.
 
 transformers runs ``Qwen4MoeForConditionalGeneration`` on a prompt with two images, the image rows given as
 ``mm_encoder_outputs`` (random rows: the encoder is tested elsewhere), so its own ``get_rope_index``,
@@ -20,10 +20,10 @@ import numpy as np
 
 from engines.qwen4_35b_a3b import mrope
 from engines.qwen4_35b_a3b.hf_map import program_weights
+from engines.qwen4_35b_a3b.model import Qwen4Config, build_decode, build_prefill
 from engines.qwen4_35b_a3b.ngram import NGramHasher, gather_rows
 from engines.qwen4_35b_a3b.tests.hf_util import randomize, tiny_config
 from usmith.models.qwen3 import Layout
-from usmith.models.qwen4_moe import Qwen4Config, build_decode, build_prefill
 from usmith.runtime.executor import CpuExecutor
 
 LAY = Layout(tp=1, page_size=4, num_pages=64, max_pages_per_seq=16)
@@ -154,7 +154,7 @@ def test_rope_rows_equal_transformers_rotary():
         Qwen4MoeTextRotaryEmbedding,
     )
 
-    from usmith.runtime.export_qwen36 import ROPE_THETA, ROTARY
+    from engines.qwen3_6_35b_a3b.export import ROPE_THETA, ROTARY
     cfg = tiny_config(TYPES, head_dim=256, indexer_head_dim=128, rope_parameters={"rope_type": "default", "rope_theta": ROPE_THETA,
                                                              "partial_rotary_factor": ROTARY / 256})
     rot = Qwen4MoeTextRotaryEmbedding(cfg)

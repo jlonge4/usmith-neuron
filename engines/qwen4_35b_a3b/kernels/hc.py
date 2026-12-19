@@ -1,4 +1,4 @@
-"""Hyper-connection mixer and inject for Qwen4-35B-A3B (one TP rank, LNC1). Reference: ``usmith.kernels.qwen4``.
+"""Hyper-connection mixer and inject for Qwen4-35B-A3B (one TP rank, LNC1). Reference: ``engines.qwen4_35b_a3b.ref_kernels``.
 
 The residual ``hyper`` [n, S*D] (S = 4 streams of D = 2048, stream-major, bf16) is replicated on every rank;
 the weights are this rank's hidden slice [d_off, d_off + dr) of every stream (TACTICS T001, dr = 256 at TP8):

@@ -17,7 +17,7 @@ State:
   (fp32), per sequence. Decode adds a batch dimension.
 * Full attention uses a paged KV cache, one replicated KV head per rank.
 
-Reference semantics: ``usmith.kernels.qwen36``. The transformers module under
+Reference semantics: ``engines.qwen3_6_35b_a3b.ref_kernels``. The transformers module under
 test is ``models/qwen3_5_moe/modeling_qwen3_5_moe.py``.
 """
 from __future__ import annotations
@@ -26,10 +26,11 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..graph.ir import Program
-from ..kernels import qwen36 as _ref  # noqa: F401  (registers the Qwen3.6 kernels)
-from ..kernels import reference  # noqa: F401  (registers embed/linear/add/collectives)
-from .qwen3 import Layout
+from usmith.graph.ir import Program
+from usmith.kernels import reference  # noqa: F401  (registers embed/linear/add/collectives)
+from usmith.models.qwen3 import Layout
+
+from . import ref_kernels as _ref  # noqa: F401  (registers the Qwen3.6 kernels)
 
 LINEAR, FULL = "linear_attention", "full_attention"
 

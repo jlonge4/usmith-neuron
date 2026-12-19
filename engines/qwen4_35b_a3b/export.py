@@ -1,6 +1,6 @@
 """Qwen4-35B-A3B export: ``manifest.json`` and ``rank{r}/<name>.bin`` in the step kernels' layout (``kernels/step.py``).
 
-The DeltaNet, attention and MoE tensors are Qwen3.6's step layout (``usmith.runtime.export_qwen36``) without
+The DeltaNet, attention and MoE tensors are Qwen3.6's step layout (``engines.qwen3_6_35b_a3b.export``) without
 the layer norms (Qwen4 has none). New per-rank tensors (TACTICS T001: hidden slice r of every stream):
 
     hc_rank                    [1, 1] int32   = r (the slice index the mixer/PLE kernels read)
@@ -26,9 +26,7 @@ from pathlib import Path
 
 import numpy as np
 
-from usmith.models.qwen4_moe import Qwen4Config
-from usmith.runtime.export import DTYPE_BYTES, _np_dtype
-from usmith.runtime.export_qwen36 import (
+from engines.qwen3_6_35b_a3b.export import (
     LINEAR,
     Checkpoint,
     _check_experts,
@@ -41,6 +39,8 @@ from usmith.runtime.export_qwen36 import (
     state_tensors,
     step_globals,
 )
+from engines.qwen4_35b_a3b.model import Qwen4Config
+from usmith.runtime.export import DTYPE_BYTES, _np_dtype
 
 from .hf_map import _streams
 

@@ -1,12 +1,12 @@
 """Qwen4-35B-A3B text-model serving programs (transformers ``models/qwen4_moe``).
 
 One rank of a TP program, in the graph IR. The mixers and MoE blocks are Qwen3.6's
-(``usmith.models.qwen36_moe``: 30 Gated DeltaNet + 10 gated full-attention layers, 256 experts
+(``engines.qwen3_6_35b_a3b.model``: 30 Gated DeltaNet + 10 gated full-attention layers, 256 experts
 top-8 + a shared expert); the DeltaNet output gate is sigmoid. What is new:
 
 * the residual is ``hc_count`` = 4 streams (``hyper`` [n, 4 * 2048], replicated on every rank). A
   hyper-connection mixer gives each sublayer its input and an inject adds the output back
-  (``usmith.kernels.qwen4``); a final mixer without inject feeds the LM head. No other norms.
+  (``engines.qwen4_35b_a3b.ref_kernels``); a final mixer without inject feeds the LM head. No other norms.
 * PLE on layer index 1 (one-indexed layer 2): the host gathers each token's 16 hashed n-gram rows
   (step input ``ple_rows`` [rows, 2048], rows in ``tokens`` order, zeros on pad rows) and the layer
   gates them per stream and runs a dilated causal conv with a 9-token state per sequence.
@@ -35,10 +35,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..graph.ir import Program
-from ..kernels import qwen4 as _ref4  # noqa: F401  (registers the Qwen4 kernels)
-from .qwen3 import Layout
-from .qwen36_moe import LINEAR, Qwen36Config, _attention, _gdn, _moe, declare_layer
+from engines.qwen3_6_35b_a3b.model import (
+    LINEAR,
+    Qwen36Config,
+    _attention,
+    _gdn,
+    _moe,
+    declare_layer,
+)
+from usmith.graph.ir import Program
+from usmith.models.qwen3 import Layout
+
+from . import ref_kernels as _ref4  # noqa: F401  (registers the Qwen4 kernels)
 
 
 @dataclass(frozen=True)

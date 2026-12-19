@@ -1,6 +1,6 @@
 """Hyper-connection kernels (kernels/hc.py) in ``nki.simulate`` at real TP8 per-rank shapes vs the CPU golden.
 
-Golden: the ``hc_pre`` / ``hc_mix`` / ``hc_inject`` references (``usmith.kernels.qwen4``), which
+Golden: the ``hc_pre`` / ``hc_mix`` / ``hc_inject`` references (``engines.qwen4_35b_a3b.ref_kernels``), which
 engines/qwen4_35b_a3b/tests/test_programs.py matches against transformers. Rank 3 of 8 (dr = 256);
 decode rows 1 and 8, 130 chunk rows (two row tiles) and the 1024-row prefill chunk. The two-layer test feeds each kernel's
 output to the next (mixer -> stand-in sublayer -> inject, twice), so errors that compound show up.
@@ -13,6 +13,7 @@ nki = pytest.importorskip("nki", reason="needs NKI (the Neuron SDK, or the NKI C
 import ml_dtypes
 import nki.language as nl
 
+from engines.qwen4_35b_a3b import ref_kernels as ref
 from engines.qwen4_35b_a3b.kernels.hc import (
     TP,
     D,
@@ -22,7 +23,6 @@ from engines.qwen4_35b_a3b.kernels.hc import (
     hc_mix_rows,
     hc_pre_rows,
 )
-from usmith.kernels import qwen4 as ref
 
 RANK, DR = 3, D // TP
 BF = ml_dtypes.bfloat16

@@ -37,7 +37,7 @@ Per-sequence state (models with Gated DeltaNet layers; optional, Qwen3 manifests
 * There is no cross-request prefix reuse: a recurrent state cannot be rebuilt from another request's
   cached KV prefix. A request's later chunks continue its own slot.
 
-``usmith.runtime.export_qwen36`` writes this form for Qwen3.6-35B-A3B (per-rank layouts there).
+``engines.qwen3_6_35b_a3b.export`` writes this form for Qwen3.6-35B-A3B (per-rank layouts there).
 
 ``export_staged`` writes the multi-NEFF form, where a step is an ordered list of NEFF calls
 whose tensors bind to resident tensors, step inputs or activations passed between calls::

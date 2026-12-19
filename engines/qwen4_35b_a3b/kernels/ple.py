@@ -1,4 +1,4 @@
-"""PLE layer (device part) for Qwen4-35B-A3B (one TP rank, LNC1). Reference: ``usmith.kernels.qwen4``.
+"""PLE layer (device part) for Qwen4-35B-A3B (one TP rank, LNC1). Reference: ``engines.qwen4_35b_a3b.ref_kernels``.
 
 The host gathers each token's 16 hashed n-gram rows (``ple_rows`` [n, E = 2048] bf16). This rank owns the
 hidden slice [d_off*dr, (d_off+1)*dr) of every stream (TACTICS T001), so its conv channels are C = S*dr

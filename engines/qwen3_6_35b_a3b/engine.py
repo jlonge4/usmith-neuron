@@ -1,6 +1,6 @@
 """The made-to-order engine for Qwen3.6-35B-A3B. AGENTS OWN THIS FILE.
 
-v0 = the reference programs from ``usmith.models.qwen36_moe``, unfused, one
+v0 = the reference programs from ``engines.qwen3_6_35b_a3b.model``, unfused, one
 node per op. Every kept optimization edits this file (or the kernels it
 registers) and is logged in the campaign's tactics.jsonl.
 
@@ -8,19 +8,18 @@ CPU phase: random weights, TP8 per-rank shapes, NKI simulator + CPU compile.
 """
 from __future__ import annotations
 
-from usmith.kernels import (
-    qwen36 as qwen36_ref,  # noqa: F401  registers the Qwen3.6 kernels
-)
-from usmith.kernels import (
-    reference,  # noqa: F401  registers the reference kernels
-    registry,
-)
-from usmith.models.qwen36_moe import (
+from engines.qwen3_6_35b_a3b import ref_kernels as qwen36_ref  # noqa: F401  registers the Qwen3.6 kernels
+from engines.qwen3_6_35b_a3b.export import export_campaign  # noqa: F401  the `usmith export` hook
+from engines.qwen3_6_35b_a3b.model import (
     QWEN36_35B_A3B,
     Qwen36Config,
     build_decode,
     build_mixed,
     build_prefill,
+)
+from usmith.kernels import (
+    reference,  # noqa: F401  registers the reference kernels
+    registry,
 )
 
 # kernel name -> "module:function" of its NKI implementation (destination-passing,

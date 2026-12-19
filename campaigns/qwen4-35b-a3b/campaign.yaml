@@ -9,7 +9,7 @@ engine: engines.qwen4_35b_a3b.engine
 
 references:                         # inspected during project init before editing engines/ (findings: REFERENCES.md)
   - engines/qwen3_6_35b_a3b                                      # our DeltaNet/attention/MoE kernels (reused)
-  - usmith/models/qwen36_moe.py
+  - engines/qwen3_6_35b_a3b/model.py
   - nkilib
   - vllm-neuron:contrib/models/deepseek_v4                       # 4-stream hyper-connections, compressed sparse attention, 2048 cap
   - vllm-neuron:contrib/models/qwen3_6_35b_a3b_fp8              # same backbone on vllm-neuron (our baseline)

@@ -1,6 +1,6 @@
 """PLE kernels (kernels/ple.py) in ``nki.simulate`` at real TP8 per-rank shapes vs the CPU golden.
 
-Golden: the ``ple_pre`` / ``ple_post`` / ``ple_post_dec`` references (``usmith.kernels.qwen4``), which
+Golden: the ``ple_pre`` / ``ple_post`` / ``ple_post_dec`` references (``engines.qwen4_35b_a3b.ref_kernels``), which
 engines/qwen4_35b_a3b/tests/test_programs.py matches against transformers. Rank 3 of 8 (dr = 256, conv
 channels 1024, E = 2048 n-gram features). The conv state is validated by a 256-step decode rollout
 (each side fed its own state), by a padded chunk (pad rows leave the state alone), by a chunk shorter
@@ -14,6 +14,7 @@ nki = pytest.importorskip("nki", reason="needs NKI (the Neuron SDK, or the NKI C
 import ml_dtypes
 import nki.language as nl
 
+from engines.qwen4_35b_a3b import ref_kernels as ref
 from engines.qwen4_35b_a3b.kernels.hc import TP, D, S
 from engines.qwen4_35b_a3b.kernels.ple import (
     L,
@@ -21,7 +22,6 @@ from engines.qwen4_35b_a3b.kernels.ple import (
     ple_post_dec_rows,
     ple_pre_rows,
 )
-from usmith.kernels import qwen4 as ref
 from usmith.kernels.rollout import assert_no_drift, rollout
 
 RANK, DR, E = 3, D // TP, 2048

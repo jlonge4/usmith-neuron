@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 
 TP = 8
-ROT = 64  # rotary dims of the text attention (usmith.runtime.export_qwen36.ROTARY)
+ROT = 64  # rotary dims of the text attention (engines.qwen3_6_35b_a3b.export.ROTARY)
 
 
 def main(argv=None):

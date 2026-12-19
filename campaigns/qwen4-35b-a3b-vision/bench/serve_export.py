@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 from engines.qwen4_35b_a3b.export import ENC_CACHE_ROWS, mm_spec
-from usmith.models.qwen4_moe import Qwen4Config
+from engines.qwen4_35b_a3b.model import Qwen4Config
 
 src, vis, dst = (Path(a) for a in sys.argv[1:4])
 m = json.loads((src / "manifest.json").read_text())

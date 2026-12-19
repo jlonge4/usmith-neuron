@@ -62,7 +62,7 @@ Every entry in `campaign.yaml: references` exists. The NxDI entry `models/qwen3_
 - `hf_map.py` maps only text weights (`embed_tokens`, `layers.*`, `hyper_connection_mixer`, `lm_head`). The
   `visual.*` weights need a new map.
 - The hyper-connection residual starts from `hc_expand(embed)`. Spliced image rows must enter before
-  `hc_expand`, like token embeddings (`usmith/models/qwen4_moe.py` `_embed`).
+  `hc_expand`, like token embeddings (`engines/qwen4_35b_a3b/model.py` `_embed`).
 
 ## 2. nkilib (`src/nkilib_src/nkilib/core`)
 
