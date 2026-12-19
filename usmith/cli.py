@@ -5,7 +5,7 @@
   usmith entitle  CAMPAIGN --phase vision --bucket PATCHES --images N --vision-tp T --vision-config config.json
   usmith lower    CAMPAIGN --phase decode --bucket 1 -o step_decode_b1.py
   usmith export   CAMPAIGN [--toy | --model-path DIR] -o build/ [--neff-dir build/]   (serving: rust/usmith-serve)
-  usmith tactic   add|search ...                 the optimization log
+  usmith tactic   add|show|search ...            the optimization log
   usmith brief    CAMPAIGN --direction ... --nodes ...   subagent brief header from campaign.yaml + entitle
   usmith lease    acquire|check|release|show     NeuronCore/port leases on a shared host
   usmith memguard status|drop|watch|wait         pod memory guard: evict file page cache before the cap

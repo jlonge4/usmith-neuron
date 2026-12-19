@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B vision campaign: changelog
 
-History moved out of STATUS.md (the 100-line limit), verbatim. Reasons for each change are in `TACTICS.md`.
+History moved out of STATUS.md (the 100-line limit), verbatim. Reasons for each change are in `tactics.jsonl` (`usmith tactic show`).
 
 ## 2026-12-15 CPU kernel phase (moved from STATUS)
 
@@ -47,7 +47,7 @@ bf16 weights (`vit_golden.py`), with the residual rounded to bf16 between all-re
 
 - Numerics needed: fp32 row-parallel partials and all-reduces (one message per [784, 1152]), an fp32 residual
   stream, no q-scale fold, RoPE in fp32 outside nkilib `qkv`, and fp32 cos/sin inputs. With bf16 cos/sin
-  image 2 fails (p90 5.12e-2). History in `TACTICS.md` and engine NOTES.md.
+  image 2 fails (p90 5.12e-2). History in `tactics.jsonl` (`usmith tactic show`) and engine NOTES.md.
 - Time (`nrt_time_tp`, 50 runs): 27 blocks 14.22 ms median; per block 499 us ((L8 - L4) / 4: 1.24, 1.73,
   2.74, 4.73 ms at 1, 2, 4, 8 blocks); fixed part (embed, merger, launch) about 0.74 ms. With bf16
   all-reduces a block is about 370 us (4 blocks 2.22 ms), but that build fails the gate.

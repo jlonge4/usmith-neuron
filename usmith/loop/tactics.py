@@ -195,8 +195,13 @@ def main(argv=None):
         if msg:
             print(msg)
     elif args.cmd == "show":
+        rows = list(read(args.campaign))
+        missing = sorted(set(args.ids) - {e["id"] for e in rows})
+        if missing:
+            raise SystemExit(f"no tactic with id {', '.join(map(str, missing))} in {args.campaign} "
+                             f"({len(rows)} entries)")
         want = set(args.ids)
-        print("\n".join(render(e) for e in read(args.campaign) if not want or e["id"] in want), end="")
+        print("\n".join(render(e) for e in rows if not want or e["id"] in want), end="")
     else:
         for e in search(args.campaign, args.term, args.category, args.outcome):
             print(f"T{e['id']:03d} [{e['category']}/{e['outcome']}] {e['direction']} :: {e['lesson']}")

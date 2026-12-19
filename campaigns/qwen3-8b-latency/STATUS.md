@@ -1,6 +1,6 @@
 # STATUS: qwen3-8b-latency
 
-Live snapshot only (<= 100 lines; enforced by `usmith audit`). Chronological history lives in `CHANGELOG.md` and `TACTICS.md`.
+Live snapshot only (<= 100 lines; enforced by `usmith audit`). Chronological history lives in `CHANGELOG.md` and `tactics.jsonl` (`usmith tactic show`).
 
 ## Phase
 Phase 1 (active) — Qwen3-8B BF16 on `trn2.3xlarge`, TP8 at LNC1 (all 8 physical cores), 4096 context, continuous batching (`decode:1/8@c2048`, `prefill:256/1024@p128/p1024`, `mixed:8` at C=512).

@@ -56,6 +56,8 @@ def test_tactics_log(tmp_path):
     assert [e["id"] for e in tactics.search(tmp_path, "rmsnorm")] == [1]
     assert [e["id"] for e in tactics.search(tmp_path, outcome="dropped")] == [2]
     assert "- predicted: 6.985 ms vs floor 6.18 ms (1.13x the floor); basis: one fewer kernel boundary" in md
+    with pytest.raises(SystemExit, match="no tactic with id 9"):
+        tactics.main(["show", str(tmp_path), "9"])
 
 
 def test_kept_change_needs_prediction_or_correctness_reason(tmp_path):

@@ -1,7 +1,7 @@
 # Qwen3.6-35B-A3B campaign: changelog
 
 History moved out of STATUS.md (the 100-line limit), verbatim. The reason for each change is in
-`TACTICS.md`; the current state is in `STATUS.md`.
+`tactics.jsonl` (`usmith tactic show`); the current state is in `STATUS.md`.
 
 ## 2026-12-12/13 CPU onboarding steps 0-5 and first device validation (issue #6)
 
