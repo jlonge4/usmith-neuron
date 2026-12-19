@@ -6,7 +6,7 @@ Campaign: `campaigns/qwen3-8b-latency` (goal, status, every tactic tried). Kerne
 
 Qwen3-8B bf16 on one trn2.3xlarge. The whole forward pass runs on device, served by the
 Rust engine over its OpenAI-compatible API. Raw results: `campaigns/qwen3-8b-latency/bench/`; details,
-correctness checks and next steps: `campaigns/qwen3-8b-latency/STATUS.md`; everything tried: `TACTICS.md`.
+correctness checks and next steps: `campaigns/qwen3-8b-latency/STATUS.md`; everything tried: `usmith tactic show campaigns/qwen3-8b-latency`.
 
 | workload (ISL / OSL, concurrency) | TPOT p90 | TTFT p90 | E2E p90 | output tok/s (all users) |
 |---|---|---|---|---|

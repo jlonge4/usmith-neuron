@@ -91,8 +91,11 @@ def cmd_entitle(a):
         m = a.measured_us * 1e-6 if a.measured_us else sum((nt or {}).values())
         print(json.dumps(gap(e, m, nt), indent=2)[:6000])
     if a.json:
+        d = e.to_dict()
+        if not a.json_nodes:
+            d.pop("nodes", None)  # per-node rows: large, and `usmith entitle` rebuilds them
         with open(a.json, "w") as f:
-            json.dump(e.to_dict(), f, indent=2)
+            json.dump(d, f, indent=2)
 
 
 def cmd_attribute(a):
@@ -204,6 +207,7 @@ def main(argv=None):
     e.add_argument("--measured-us", type=float)
     e.add_argument("--node-times", help="JSON {node: microseconds} from the profile")
     e.add_argument("--json")
+    e.add_argument("--json-nodes", action="store_true", help="also write the per-node rows to --json")
     e.add_argument("--target-ms", type=float, help="goal step time: report whether it is at or above the floor")
     e.add_argument("--hardware", help="usmith.hw name, overriding campaign.yaml (e.g. trn2-lnc1)")
     e.add_argument("--tp", type=int, help="TP degree, overriding the campaign layout")

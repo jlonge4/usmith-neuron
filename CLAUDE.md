@@ -37,6 +37,7 @@ usmith memguard  status|drop|watch|wait [DIRS] [--high-gib 80]   # pod memory ca
 usmith bench     --url ... --label usmith --cores 8 --concurrency 1 --isl 1024 --osl 512
 usmith pareto    results.jsonl --engine usmith --baselines vllm-neuron sglang-neuron
 usmith gates     campaigns/<c> [--milestone] [--review-passed yes --review-notes "..."]
+usmith tactic    show campaigns/<c> [IDS]               # full entries as markdown (all, or the given ids)
 usmith tactic    add campaigns/<c> --direction ... --category ... --outcome ... [--predicted-ms P --floor-ms F --basis "..." | --correctness-only "..."] [--gate-file ...]
 usmith audit     campaigns/<c> --config <hw>:<tp>      # schemas, tactics, floors (ms/us), STATUS <= 100 lines, unmerged work
 python -m pytest -q tests

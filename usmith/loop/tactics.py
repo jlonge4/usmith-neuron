@@ -1,9 +1,9 @@
-"""The optimization log (TACTICS.md + tactics.jsonl).
+"""The optimization log (tactics.jsonl).
 
 Every direction the agents try is recorded -- kept or dropped -- with its
 measured effect and the lesson. Later proposals (and later campaigns) read the
-log to reuse what worked and avoid what failed. The markdown is for humans and
-agents; the JSONL is for search and plots.
+log to reuse what worked and avoid what failed. `usmith tactic show` renders
+entries as markdown; `usmith tactic search` lists one line per entry.
 
 Categories follow µSmith's four classes:
   kernel      inside one kernel (algorithm, tiles, engine balance, layouts)
@@ -80,32 +80,33 @@ def add(campaign: str | Path, *, direction: str, category: str, outcome: str, me
     entry = model.model_dump()
     with (camp / "tactics.jsonl").open("a") as f:
         f.write(json.dumps(entry) + "\n")
-    md = camp / "TACTICS.md"
-    if not md.exists():
-        md.write_text("# TACTICS\n\nOptimization log. Append with `usmith tactic add`; never edit past entries.\n")
-    delta = f" ({entry['delta_pct']:+.1f}%)" if entry["delta_pct"] is not None else ""
-    lines = [
-        f"\n## T{entry['id']:03d} [{category}] {direction} -- **{outcome}**",
-        f"- when: {entry['time']}" + (f", commit `{commit}`" if commit else ""),
-    ]
-    if metric:
-        lines.append(f"- {metric}: {before} -> {after}{delta}")
-    if entitlement:
-        lines.append(f"- entitlement: {entitlement}")
-    if predicted_ms is not None or floor_ms is not None:
-        ratio = f" ({entry['predicted_over_floor']:.2f}x the floor)" if entry["predicted_over_floor"] else ""
-        lines.append(f"- predicted: {predicted_ms} ms vs floor {floor_ms} ms{ratio}" + (f"; basis: {basis}" if basis else ""))
-    if correctness_only:
-        lines.append(f"- correctness only (no step-time change): {correctness_only}")
-    if gate_file:
-        lines.append(f"- gate: `{gate_file}`")
-    if lesson:
-        lines.append(f"- lesson: {lesson}")
-    if evidence:
-        lines.append("- evidence: " + ", ".join(f"`{e}`" for e in evidence))
-    with md.open("a") as f:
-        f.write("\n".join(lines) + "\n")
     return entry
+
+
+def render(e: dict) -> str:
+    """One entry as markdown."""
+    delta = f" ({e['delta_pct']:+.1f}%)" if e.get("delta_pct") is not None else ""
+    lines = [
+        f"## T{e['id']:03d} [{e['category']}] {e['direction']} -- **{e['outcome']}**",
+        f"- when: {e['time']}" + (f", commit `{e['commit']}`" if e.get("commit") else ""),
+    ]
+    if e.get("metric"):
+        lines.append(f"- {e['metric']}: {e['before']} -> {e['after']}{delta}")
+    if e.get("entitlement"):
+        lines.append(f"- entitlement: {e['entitlement']}")
+    if e.get("predicted_ms") is not None or e.get("floor_ms") is not None:
+        ratio = f" ({e['predicted_over_floor']:.2f}x the floor)" if e.get("predicted_over_floor") else ""
+        lines.append(f"- predicted: {e.get('predicted_ms')} ms vs floor {e.get('floor_ms')} ms{ratio}"
+                     + (f"; basis: {e['basis']}" if e.get("basis") else ""))
+    if e.get("correctness_only"):
+        lines.append(f"- correctness only (no step-time change): {e['correctness_only']}")
+    if e.get("gate_file"):
+        lines.append(f"- gate: `{e['gate_file']}`")
+    if e.get("lesson"):
+        lines.append(f"- lesson: {e['lesson']}")
+    if e.get("evidence"):
+        lines.append("- evidence: " + ", ".join(f"`{x}`" for x in e["evidence"]))
+    return "\n".join(lines) + "\n"
 
 
 def read(campaign: str | Path):
@@ -171,6 +172,9 @@ def main(argv=None):
     a.add_argument("--basis", default="", help="how the code as called moves bytes/FLOPs: tiles, calls, re-reads")
     a.add_argument("--correctness-only", default="", metavar="REASON",
                    help="for a kept kernel/between/deployment change that does not alter step time")
+    sh = sub.add_parser("show", help="full entries as markdown (all, or the given ids)")
+    sh.add_argument("campaign")
+    sh.add_argument("ids", nargs="*", type=int)
     s = sub.add_parser("search")
     s.add_argument("campaign")
     s.add_argument("term", nargs="?", default="")
@@ -190,6 +194,9 @@ def main(argv=None):
         msg = stop_message(args.campaign)
         if msg:
             print(msg)
+    elif args.cmd == "show":
+        want = set(args.ids)
+        print("\n".join(render(e) for e in read(args.campaign) if not want or e["id"] in want), end="")
     else:
         for e in search(args.campaign, args.term, args.category, args.outcome):
             print(f"T{e['id']:03d} [{e['category']}/{e['outcome']}] {e['direction']} :: {e['lesson']}")

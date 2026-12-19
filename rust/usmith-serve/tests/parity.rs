@@ -121,6 +121,6 @@ fn parity_single_user_campaign() {
 #[ignore = "needs Python with usmith (USMITH_PYTHON)"]
 fn parity_batched_campaign() {
     // decode buckets 1..64: five requests decode together, padded to buckets 8 then 4, 2, 1.
-    let s = check("campaigns/qwen3-8b-frontier", &[5, 300, 17, 40, 3], &[8, 4, 1, 12, 6]);
+    let s = check("tests/fixtures/batched", &[5, 300, 17, 40, 3], &[8, 4, 1, 12, 6]);
     assert!(s["decode"]["pad_fraction"].as_f64().unwrap() > 0.0);
 }

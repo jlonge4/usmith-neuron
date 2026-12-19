@@ -1,0 +1,37 @@
+# Test fixture: a Qwen3-8B campaign with several decode and prefill buckets (the serving law,
+# the bench client and the Rust scheduler parity test batch requests across buckets).
+name: batched
+model: Qwen/Qwen3-8B
+model_path: /models/Qwen3-8B          # local HF snapshot on the campaign host
+hardware: trn3-lnc1
+roofs: roofs.json                     # absent here: spec roofs
+engine: engines.qwen3_8b.engine
+
+references:
+  - usmith/models/qwen3.py
+  - usmith/kernels/reference.py
+  - nkilib
+
+layout:                               # per TP rank
+  tp: 4
+  page_size: 32
+  num_pages: 8320                     # 266,240 KV tokens (sglang-neuron's Qwen3-8B default budget)
+  max_pages_per_seq: 128              # 4,096-token context
+  dtype: bf16
+  kv_dtype: bf16
+
+buckets:
+  decode: [1, 2, 4, 8, 16, 32, 64]
+  prefill: [256, 1024, 2048]
+
+budget:
+  neuron_cores: 8                     # max cores any one deployment may use; compare per core
+  max_campaign_days: 7
+
+benchmark:
+  isl: 1024
+  osl: 512
+  concurrency: [1, 2, 4, 8, 16, 32, 64]
+  duration_s: 300
+  repeats: 2
+  metric: pareto                      # throughput per core vs p90 interactivity

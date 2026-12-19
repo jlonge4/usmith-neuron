@@ -15,8 +15,8 @@ CAMP = ROOT / "campaigns" / "qwen3-8b-latency"
 
 
 def test_campaigns_load_and_programs_verify(capsys):
-    for c in ("qwen3-8b-latency", "qwen3-8b-frontier"):
-        camp = load(ROOT / "campaigns" / c)
+    for d in (CAMP, ROOT / "tests" / "fixtures" / "batched"):
+        camp = load(d)
         assert camp.layout.tp == 4
         progs = camp.programs()
         assert ("decode", 1) in progs
@@ -50,7 +50,8 @@ def test_tactics_log(tmp_path):
                 lesson="boundary cost dominated, not bytes", predicted_ms=6.985, floor_ms=6.18,
                 basis="one fewer kernel boundary per layer, same bytes")
     tactics.add(tmp_path, direction="fp32 rope tables", category="kernel", outcome="dropped", lesson="no gain")
-    md = (tmp_path / "TACTICS.md").read_text()
+    md = "".join(tactics.render(e) for e in tactics.read(tmp_path))
+    assert not (tmp_path / "TACTICS.md").exists()
     assert "T001 [between] fuse add+rmsnorm -- **kept**" in md and "-1.4%" in md
     assert [e["id"] for e in tactics.search(tmp_path, "rmsnorm")] == [1]
     assert [e["id"] for e in tactics.search(tmp_path, outcome="dropped")] == [2]
@@ -80,7 +81,7 @@ def test_kept_change_needs_prediction_or_correctness_reason(tmp_path):
     add_kept("between", correctness_only="HBM-pair lint, no step-time change")
     add_kept("serving", predicted_ms=11.45, floor_ms=8.67, basis="usmith law C=512 mixed chunk at B=8")
     tactics.add(tmp_path, direction="tiled moe_tkg", category="kernel", outcome="dropped")
-    md = (tmp_path / "TACTICS.md").read_text()
+    md = "".join(tactics.render(e) for e in tactics.read(tmp_path))
     assert "correctness only (no step-time change): HBM-pair lint" in md
     rows = list(tactics.read(tmp_path))
     assert rows[0]["predicted_over_floor"] == pytest.approx(40 / 38)

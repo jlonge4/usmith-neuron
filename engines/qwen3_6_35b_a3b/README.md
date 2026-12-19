@@ -5,7 +5,7 @@ Text-only serving of Qwen3.6-35B-A3B (40 layers: 3 Gated DeltaNet layers per ful
 as NKI kernels in four NEFFs (decode:1, decode:8, prefill:1024, mixed:8), served by the Rust engine
 over libnrt with an OpenAI-compatible API (bound to 127.0.0.1).
 
-Campaign: `campaigns/qwen3.6-35b-a3b` (goal, `STATUS.md`, every tactic tried in `TACTICS.md`).
+Campaign: `campaigns/qwen3.6-35b-a3b` (goal, `STATUS.md`, every tactic tried in `tactics.jsonl`).
 Kernels: `kernels/`. Kernel tests (NKI simulator): `tests/`.
 
 ## Results

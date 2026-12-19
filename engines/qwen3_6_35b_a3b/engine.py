@@ -2,7 +2,7 @@
 
 v0 = the reference programs from ``usmith.models.qwen36_moe``, unfused, one
 node per op. Every kept optimization edits this file (or the kernels it
-registers) and is logged in the campaign's TACTICS.md.
+registers) and is logged in the campaign's tactics.jsonl.
 
 CPU phase: random weights, TP8 per-rank shapes, NKI simulator + CPU compile.
 """
