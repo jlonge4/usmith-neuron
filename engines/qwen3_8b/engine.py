@@ -2,7 +2,7 @@
 
 v0 = the reference programs from ``usmith.models.qwen3``, unfused, one node
 per op. Every kept optimization edits this file (or the kernels it registers)
-and is logged in the campaign's TACTICS.md. Keep ``build_programs`` the single
+and is logged in the campaign's tactics.jsonl. Keep ``build_programs`` the single
 place that says what each bucket's step runs.
 
 Examples of edits the IR supports (see tests/test_graph.py):

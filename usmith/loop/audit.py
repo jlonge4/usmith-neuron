@@ -6,7 +6,7 @@
 Reports:
 * Schemas: campaign.yaml and roofs.json parse cleanly against Pydantic models,
   and roofs.json matches campaign.yaml hardware.
-* TACTICS: ids in tactics.jsonl unique and 1..N, and every id has its TACTICS.md heading.
+* TACTICS: ids in tactics.jsonl unique and 1..N.
 * Floors: every "<n> ms" or "<n> us" next to the word "floor" in the docs matches a
   factory floor (``entitle`` at the campaign config or a ``--config hardware:tp``) within 1%.
   With ``--vision-config``, the image-encoder floors (``entitle --phase vision``) at each
@@ -79,10 +79,6 @@ def check_tactics(campaign) -> list[str]:
     errs = []
     if ids != list(range(1, len(ids) + 1)):
         errs.append(f"tactics.jsonl ids are not 1..{len(ids)}: {ids}")
-    md = Path(campaign) / "TACTICS.md"
-    heads = re.findall(r"^## T(\d+) ", md.read_text(), re.MULTILINE) if md.exists() else []
-    if sorted(int(h) for h in heads) != sorted(ids):
-        errs.append(f"TACTICS.md headings {heads} do not match tactics.jsonl ids {ids}")
     return errs
 
 

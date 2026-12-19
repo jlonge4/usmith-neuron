@@ -1,6 +1,6 @@
 # STATUS: deepseek-v4.1-flash
 
-Current state only (<= 100 lines). History: `CHANGELOG.md`; reasons: `TACTICS.md`.
+Current state only (<= 100 lines). History: `CHANGELOG.md`; reasons: `tactics.jsonl` (`usmith tactic show`).
 
 ## Phase
 

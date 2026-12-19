@@ -35,7 +35,7 @@ def free_port():
 def test_bench_against_rust_server():
     port = free_port()
     env = dict(os.environ, USMITH_PYTHON=sys.executable)
-    proc = subprocess.Popen([str(BINARY), "--repo", str(ROOT), "--campaign", "campaigns/qwen3-8b-frontier", "--toy",
+    proc = subprocess.Popen([str(BINARY), "--repo", str(ROOT), "--campaign", "tests/fixtures/batched", "--toy",
                              "--port", str(port)], env=env, stderr=subprocess.PIPE)
     url = f"http://127.0.0.1:{port}"
     try:

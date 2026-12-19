@@ -1,6 +1,6 @@
 # STATUS: qwen3.6-35b-a3b
 
-Current state only (<= 100 lines). History: `CHANGELOG.md`; reasons: `TACTICS.md` (T001-T019).
+Current state only (<= 100 lines). History: `CHANGELOG.md`; reasons: `tactics.jsonl` (T001-T019; `usmith tactic show`).
 
 ## Phase
 

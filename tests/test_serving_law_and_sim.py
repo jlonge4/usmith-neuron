@@ -52,9 +52,9 @@ def test_serving_law_from_entitle_and_from_stats_files():
     with pytest.raises(KeyError, match="not declared in campaign.yaml"):
         serving_law.from_entitle(CAMP, hardware="trn2-lnc1", tp=8, b_ref=8, chunk=256)
 
-    # qwen3-8b-frontier declares decode=[1, 2, 4, 8, ...], prefill=[256, 1024, 2048]
-    frontier = ROOT / "campaigns" / "qwen3-8b-frontier"
-    floor_law = serving_law.from_entitle(frontier, hardware="trn2-lnc1", tp=8, b_ref=8, chunk=256)
+    # the batched fixture declares decode=[1, 2, 4, 8, ...], prefill=[256, 1024, 2048]
+    batched = ROOT / "tests" / "fixtures" / "batched"
+    floor_law = serving_law.from_entitle(batched, hardware="trn2-lnc1", tp=8, b_ref=8, chunk=256)
     assert floor_law.t1 > 0 and floor_law.t_ref > floor_law.t1
 
     stats = CAMP / "bench" / "tp8_sbuf_isl1024_stats.json"
@@ -144,8 +144,8 @@ def test_unified_dense_and_moe_decode_curve_saturation():
 def test_serving_law_cli_campaign_auto_picks_declared_buckets(capsys):
     import json
 
-    frontier = ROOT / "campaigns" / "qwen3-8b-frontier"
-    assert serving_law.main(["--campaign", str(frontier), "--hardware", "trn2-lnc1", "--tp", "8"]) == 0
+    batched = ROOT / "tests" / "fixtures" / "batched"
+    assert serving_law.main(["--campaign", str(batched), "--hardware", "trn2-lnc1", "--tp", "8"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["chunk"] == 256 and out["tpot_ms"] > 0
 

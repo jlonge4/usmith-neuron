@@ -1,7 +1,7 @@
 """The made-to-order engine for DeepSeek-V4.1-Flash. AGENTS OWN THIS FILE.
 
 v0 = the reference programs of ``model.py``, unfused, one node per op. Every kept optimization edits
-this file (or the kernels it registers) and is logged in the campaign's TACTICS.md.
+this file (or the kernels it registers) and is logged in the campaign's tactics.jsonl.
 
 ``USMITH_DSV41_OPTS`` selects T001 layout options for analysis (``model.opts_from``), e.g.
 ``shard=hc+wq_a+wkv+wo_b+router+comp,attn_dp=8``. ``USMITH_DSV41_RANK`` picks the rank to build.

@@ -216,8 +216,8 @@ def test_pre_push_audits_every_changed_active_campaign(tmp_path, monkeypatch):
     # Feature branch touches BOTH active campaigns (simulating a harness merge), with z_broken invalid
     subprocess.run(["git", "checkout", "-q", "-b", "feat"], cwd=repo, check=True)
     (repo / "campaigns" / "a_clean" / "STATUS.md").write_text("# STATUS: a_clean\nupdated\n")
-    (repo / "campaigns" / "z_broken" / "tactics.jsonl").write_text(
-        json.dumps({"id": 1, "direction": "x", "category": "kernel", "outcome": "kept"}) + "\n"
+    (repo / "campaigns" / "z_broken" / "tactics.jsonl").write_text(  # ids must run 1..N
+        json.dumps({"id": 2, "direction": "x", "category": "kernel", "outcome": "kept"}) + "\n"
     )
     subprocess.run(["git", "add", "."], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "touch both"], cwd=repo, check=True)

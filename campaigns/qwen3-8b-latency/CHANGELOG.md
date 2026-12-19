@@ -1,7 +1,7 @@
 # Qwen3-8B latency campaign: changelog
 
 Numbers from earlier builds, moved out of the README. The newest results are in the README; the reason for
-each change is in `TACTICS.md` and the details in `STATUS.md`.
+each change is in `tactics.jsonl` (`usmith tactic show`) and the details in `STATUS.md`.
 
 ## 2026-12-12 512-token mixed chunk (T037)
 

@@ -51,8 +51,8 @@ flowchart TD
     DEV -. "new check or tool" .-> HN["Harness improves:<br/>the next model starts with it"]
 ```
 
-Every change is logged in the campaign's `TACTICS.md` with its prediction, floor and outcome (kept,
-dropped or reverted); hooks and `usmith audit` enforce the rules in `methodology/`.
+Every change is logged in the campaign's `tactics.jsonl` with its prediction, floor and outcome (kept,
+dropped or reverted; `usmith tactic show` renders it); hooks and `usmith audit` enforce the rules in `methodology/`.
 
 ## Enablement time
 
@@ -99,7 +99,7 @@ host (Rust, usmith-serve)                       device (one NeuronCore)
 * The kernels come from the NKI Library (nkilib) in the Neuron container. The all-layers kernel uses
   the attention block from nkilib's gpt_oss "giga kernel", which names its DMA instructions per layer
   and writes the KV cache in-kernel. That is what lets 36 copies of the layer live in one NEFF
-  (recipe and failed attempts: `TACTICS.md`, entries 4 to 6).
+  (recipe and failed attempts: `usmith tactic show campaigns/qwen3-8b-latency 4 5 6`).
 * The manifest describes a step as an ordered list of NEFF calls. Each call binds NEFF tensor names to
   resident tensors (weights, KV cache), step inputs, or activations that stay in device memory between
   calls (`rust/usmith-serve/src/executor/staged.rs`). Weights and the KV cache are loaded once and stay
@@ -189,7 +189,7 @@ engines/             one engine per model (agents own them); each has a README w
   qwen3_6_35b_a3b/   Qwen3.6-35B-A3B: NKI kernels, simulator tests, export and build
   qwen4_35b_a3b/     Qwen4-35B-A3B: text and vision kernels, logits gate, export and build
   deepseek_v4_1_flash/  DeepSeek-V4.1-Flash: TP64 NKI kernels, step build, export, device rollout check
-campaigns/           qwen3-8b-latency, qwen3.6-35b-a3b, qwen3-8b-frontier, qwen4-35b-a3b, qwen4-35b-a3b-vision,
+campaigns/           qwen3-8b-latency, qwen3.6-35b-a3b, qwen4-35b-a3b, qwen4-35b-a3b-vision,
                      deepseek-v4.1-flash
 methodology/         LOOP, BRIEF, DEVICE, ENTITLEMENT, KERNELS, RUNTIME, SKILLS, HARNESS; hw/<chip>.md
 scripts/             logit and GSM8K gates, baseline launchers, device probes (scripts/probe)

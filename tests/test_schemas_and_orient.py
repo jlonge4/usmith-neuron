@@ -16,9 +16,9 @@ CAMP = ROOT / "campaigns" / "qwen3-8b-latency"
 
 
 def test_campaign_and_roof_schemas_validate_real_campaigns():
-    for name in ("qwen3-8b-latency", "qwen3-8b-frontier"):
-        cfg = CampaignConfig.from_yaml(ROOT / "campaigns" / name / "campaign.yaml")
-        assert cfg.name == name
+    for d in (CAMP, ROOT / "tests" / "fixtures" / "batched"):
+        cfg = CampaignConfig.from_yaml(d / "campaign.yaml")
+        assert cfg.name == d.name
         assert "nkilib" in cfg.references
     rc = RoofConfig.from_json(CAMP / "roofs.json")
     assert rc.hardware == "trn2-lnc1" and rc.hbm_bw == pytest.approx(3.11e11)
@@ -123,7 +123,7 @@ def test_tactic_gate_file_validation(tmp_path):
         predicted_ms=8.2, floor_ms=6.18, basis="usmith law C=512 mixed chunk",
     )
     assert entry["gate_file"] == str(receipt_path)
-    assert f"- gate: `{receipt_path}`" in (tmp_path / "TACTICS.md").read_text()
+    assert f"- gate: `{receipt_path}`" in tactics.render(entry)
 
     # Failing receipt must be rejected
     bad_rec = tmp_path / "fail.json"
