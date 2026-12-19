@@ -2,7 +2,7 @@
 
 NumPy, fp32 math; the semantic definitions the NKI kernels are tested against and the kernels the CPU
 ``pyref`` executor runs. Everything else (Gated DeltaNet, gated attention, MoE) is Qwen3.6's
-(``usmith.kernels.qwen36``); the DeltaNet output norm takes ``gate="sigmoid"`` there.
+(``engines.qwen3_6_35b_a3b.ref_kernels``); the DeltaNet output norm takes ``gate="sigmoid"`` there.
 
 Hyper-connections (``Qwen4MoeTextGatedResidual``). The residual is S = 4 streams of D = 2048 per token
 (``hyper`` [n, S*D], stream-major). Before every mixer and every MoE block:
@@ -43,8 +43,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from .. import roofline as rl
-from .registry import register
+from usmith import roofline as rl
+from usmith.kernels.registry import register
 
 F32 = np.float32
 

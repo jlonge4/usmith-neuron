@@ -1,4 +1,4 @@
-"""The Qwen4 step programs (``usmith.models.qwen4_moe``) on the CPU ``pyref`` executor vs transformers.
+"""The Qwen4 step programs (``engines.qwen4_35b_a3b.model``) on the CPU ``pyref`` executor vs transformers.
 
 A 2- and a 4-layer random-weight model (PLE on layer index 1, one full-attention layer). The programs
 run at tp=1 (the executor simulates one rank; the TP8 sharding of every node is checked in
@@ -17,6 +17,12 @@ from dataclasses import replace
 import numpy as np
 
 from engines.qwen4_35b_a3b.hf_map import program_weights
+from engines.qwen4_35b_a3b.model import (
+    Qwen4Config,
+    build_decode,
+    build_mixed,
+    build_prefill,
+)
 from engines.qwen4_35b_a3b.ngram import NGramHasher, gather_rows
 from engines.qwen4_35b_a3b.tests.hf_util import (
     EOS,
@@ -25,12 +31,6 @@ from engines.qwen4_35b_a3b.tests.hf_util import (
     tiny_model,
 )
 from usmith.models.qwen3 import Layout
-from usmith.models.qwen4_moe import (
-    Qwen4Config,
-    build_decode,
-    build_mixed,
-    build_prefill,
-)
 from usmith.runtime.executor import CpuExecutor
 
 LAY = Layout(tp=1, page_size=4, num_pages=64, max_pages_per_seq=16)

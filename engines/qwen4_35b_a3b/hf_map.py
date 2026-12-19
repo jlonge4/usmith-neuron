@@ -1,8 +1,8 @@
-"""HF Qwen4-MoE text weights -> one rank's program weights (``usmith.models.qwen4_moe`` names and layouts).
+"""HF Qwen4-MoE text weights -> one rank's program weights (``engines.qwen4_35b_a3b.model`` names and layouts).
 
 ``sd`` is the text model's state dict (a ``Checkpoint``, or a dict whose ``model.`` prefixes are dropped):
 ``embed_tokens.weight``, ``layers.{i}.*``, ``hyper_connection_mixer.*`` and ``lm_head.weight``. The DeltaNet, attention and shared
-expert layouts are Qwen3.6's (``usmith.runtime.export_qwen36``). Routed experts are given per expert in
+expert layouts are Qwen3.6's (``engines.qwen3_6_35b_a3b.export``). Routed experts are given per expert in
 the HF orientation the ``moe_experts_tp`` reference reads: ``w_gu[e]`` [2*Ir, D] (gate rows then up rows of
 the rank), ``w_d[e]`` [D, Ir].
 
@@ -13,14 +13,14 @@ from __future__ import annotations
 
 import numpy as np
 
-from usmith.models.qwen4_moe import Qwen4Config
-from usmith.runtime.export_qwen36 import (
+from engines.qwen3_6_35b_a3b.export import (
     LINEAR,
     Checkpoint,
     shard_attention,
     shard_gdn,
     shard_moe,
 )
+from engines.qwen4_35b_a3b.model import Qwen4Config
 
 
 def _streams(x: np.ndarray, S: int, D: int, sl: slice, axis: int) -> np.ndarray:

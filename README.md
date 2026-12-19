@@ -178,8 +178,8 @@ usmith/              the factory, shared by every engine
   hw.py, roofline.py, entitle.py   roofs, W/Q tables, entitlement and gap reports
   graph/             step-graph IR, verifier, memory planner, NKI lowering
   kernels/           kernel registry and NumPy reference kernels (the correctness oracle)
-  models/            reference step programs and HF weight mapping (qwen3.py, qwen36_moe.py)
-  runtime/           CPU reference engine, step worker for the Rust engine, export (export.py, export_qwen36.py)
+  models/            reference step programs and HF weight mapping (qwen3.py; other models live in engines/)
+  runtime/           CPU reference engine, step worker for the Rust engine, export (export.py; an engine may define export_campaign)
   bench/, loop/      benchmark client and Pareto comparison; TACTICS log and gates
 rust/usmith-serve/   the serving engine: HTTP server, scheduler, KV pages, step loop
   src/executor/      pyref (CPU reference via Python), nrt (libnrt on NeuronCores), staged (step plans)

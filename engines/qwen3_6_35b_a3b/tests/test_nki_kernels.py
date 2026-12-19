@@ -288,7 +288,7 @@ def test_moe_tkg_matches_reference(tokens):
 
 # ------------------------------------------------------------------ q/k norm + partial rotary
 def _qkn_inputs(tokens, dtype, seed=9):
-    from usmith.kernels.qwen36 import _qkn_gated_ref
+    from engines.qwen3_6_35b_a3b.ref_kernels import _qkn_gated_ref
 
     rng = np.random.default_rng(seed)
     D, hq, hkv, rot = 256, 2, 1, 64

@@ -1,4 +1,4 @@
-"""Qwen3.6-35B-A3B export (usmith.runtime.export_qwen36): per-rank TP layouts and the manifest.
+"""Qwen3.6-35B-A3B export (engines.qwen3_6_35b_a3b.export): per-rank TP layouts and the manifest.
 
 * numpy only: a random checkpoint in the hub's form (``model.language_model.*``, fused experts, bf16,
   plus vision and MTP tensors that must be skipped) is exported at TP8; the 8 ranks' slices
@@ -14,15 +14,15 @@ import ml_dtypes
 import numpy as np
 import pytest
 
-from usmith.models.qwen36_moe import QWEN36_35B_A3B, Qwen36Config
-from usmith.runtime.export import _np_dtype
-from usmith.runtime.export_qwen36 import (
+from engines.qwen3_6_35b_a3b.export import (
     Checkpoint,
     export_qwen36,
     shard_globals,
     shard_layer,
     state_tensors,
 )
+from engines.qwen3_6_35b_a3b.model import QWEN36_35B_A3B, Qwen36Config
+from usmith.runtime.export import _np_dtype
 
 BF16 = ml_dtypes.bfloat16
 TP = 8

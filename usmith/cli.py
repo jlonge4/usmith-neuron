@@ -130,25 +130,17 @@ def cmd_lower(a):
     print(f"wrote {a.out} ({len(p.nodes)} kernel calls)")
 
 
-def _is_qwen36(c, model_path) -> bool:
-    """Qwen3.6 (Qwen3.5-MoE architecture): by the checkpoint's model_type, else the campaign's engine."""
-    if model_path and (Path(model_path) / "config.json").exists():
-        cfg = json.loads((Path(model_path) / "config.json").read_text())
-        return str(cfg.get("model_type", "")).startswith("qwen3_5_moe")
-    return c.cfg.get("engine") == "engines.qwen3_6_35b_a3b.engine"
-
-
 def cmd_export(a):
     """Write the manifest + per-rank weights the Rust engine's nrt executor loads."""
     from .models.qwen3 import Qwen3Config, load_hf_checkpoint
     from .runtime.export import export
 
     c = _campaign(a.campaign)
-    if _is_qwen36(c, a.model_path):
-        from .runtime.export_qwen36 import export_campaign
+    engine_export = getattr(c.engine_module, "export_campaign", None)  # an engine with its own export
+    if engine_export is not None:
         if not a.model_path:
-            raise SystemExit("Qwen3.6 export needs --model-path (an HF snapshot directory)")
-        m = export_campaign(c, a.model_path, a.out, state_slots=a.state_slots)
+            raise SystemExit(f"{c.cfg['name']} export needs --model-path (an HF snapshot directory)")
+        m = engine_export(c, a.model_path, a.out, state_slots=a.state_slots)
         print(f"wrote {a.out}/manifest.json: tp={m['tp']} programs={sorted(m['programs'])} "
               f"resident={len(m['resident'])} tensors, state_slots={m['state_slots']}")
         return

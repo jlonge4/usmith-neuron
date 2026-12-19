@@ -25,11 +25,11 @@ pytest.importorskip("transformers.models.qwen4_moe", reason="needs transformers 
 
 import ml_dtypes
 
+from engines.qwen3_6_35b_a3b.export import Checkpoint
 from engines.qwen4_35b_a3b.export import _dtype, step_globals4, step_layer4
+from engines.qwen4_35b_a3b.model import Qwen4Config
 from engines.qwen4_35b_a3b.ngram import NGramHasher, gather_rows
 from engines.qwen4_35b_a3b.tests.hf_util import randomize, state_dict_np, tiny_config
-from usmith.models.qwen4_moe import Qwen4Config
-from usmith.runtime.export_qwen36 import Checkpoint
 
 warnings.filterwarnings("ignore")
 TP, D, V = 8, 2048, 4096

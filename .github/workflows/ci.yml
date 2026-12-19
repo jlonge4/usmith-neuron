@@ -42,6 +42,11 @@ jobs:
           uv venv --python 3.12
           uv pip install --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple -e ".[test,hf]"
       - name: Pytest
-        run: .venv/bin/pytest -q tests
+        # tests/ plus the engine tests that run on CPU without nki
+        run: >-
+          .venv/bin/pytest -q tests
+          engines/qwen3_8b/tests/test_prefill_manifest.py
+          engines/qwen3_6_35b_a3b/tests/test_export.py
+          engines/qwen4_35b_a3b/tests/test_hc_ple_programs.py
       - name: Campaign audit
         run: .venv/bin/usmith audit campaigns/qwen3-8b-latency --config trn2-lnc1:1 trn2-lnc1:8

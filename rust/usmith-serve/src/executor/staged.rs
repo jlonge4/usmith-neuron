@@ -535,7 +535,7 @@ mod tests {
 
     #[test]
     fn qwen36_export_programs_parse() {
-        // the form usmith/runtime/export_qwen36.py writes
+        // the form engines/qwen3_6_35b_a3b/export.py writes
         let p = progs(
             r#"{"decode:8": {"calls": [{"neff": "decode_8", "bind": {"output_0": "next_tokens"}}],
                               "paged_kv": {"heads": 1, "page_size": 32}},

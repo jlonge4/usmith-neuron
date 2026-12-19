@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 from engines.qwen4_35b_a3b.export import mm_spec
-from usmith.models.qwen4_moe import QWEN4_35B_A3B
+from engines.qwen4_35b_a3b.model import QWEN4_35B_A3B
 
 VC = Path(__file__).resolve().parents[3] / "campaigns" / "qwen4-35b-a3b-vision" / "vision_config.json"
 

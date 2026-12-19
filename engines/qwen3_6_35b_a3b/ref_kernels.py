@@ -25,8 +25,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from .. import roofline as rl
-from .registry import register
+from usmith import roofline as rl
+from usmith.kernels.registry import register
 
 F32 = np.float32
 
@@ -512,7 +512,7 @@ register("moe_combine", infer=_combine_infer, ref=_combine_ref, cost=_combine_co
 def install_all_to_all_roof(hw):
     from dataclasses import replace
 
-    from ..hw import Roof
+    from usmith.hw import Roof
     if "all_to_all" in hw.collective_latency:
         return hw
     lat = dict(hw.collective_latency)

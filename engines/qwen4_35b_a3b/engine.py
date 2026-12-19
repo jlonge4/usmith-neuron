@@ -1,6 +1,6 @@
 """The made-to-order engine for Qwen4-35B-A3B. AGENTS OWN THIS FILE.
 
-v0 = the reference programs from ``usmith.models.qwen4_moe``, unfused, one node per op. The DeltaNet,
+v0 = the reference programs from ``engines.qwen4_35b_a3b.model``, unfused, one node per op. The DeltaNet,
 attention and MoE kernels are Qwen3.6's (``engines/qwen3_6_35b_a3b/kernels``); the new kernels
 (hyper-connection mixer and inject, PLE) are in ``kernels/``.
 
@@ -12,22 +12,18 @@ import os
 from dataclasses import replace
 from pathlib import Path
 
-from usmith.kernels import (
-    qwen4 as qwen4_ref,  # noqa: F401  registers the Qwen4 kernels
-)
-from usmith.kernels import (
-    qwen36 as qwen36_ref,  # noqa: F401  registers the Qwen3.6 kernels
-)
-from usmith.kernels import (
-    reference,  # noqa: F401  registers the reference kernels
-    registry,
-)
-from usmith.models.qwen4_moe import (
+from engines.qwen3_6_35b_a3b import ref_kernels as qwen36_ref  # noqa: F401  registers the Qwen3.6 kernels
+from engines.qwen4_35b_a3b import ref_kernels as qwen4_ref  # noqa: F401  registers the Qwen4 kernels
+from engines.qwen4_35b_a3b.model import (
     QWEN4_35B_A3B,
     Qwen4Config,
     build_decode,
     build_mixed,
     build_prefill,
+)
+from usmith.kernels import (
+    reference,  # noqa: F401  registers the reference kernels
+    registry,
 )
 from usmith.models.vision import VisionConfig, build_encoder
 

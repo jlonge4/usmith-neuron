@@ -1,4 +1,4 @@
-"""Qwen4-35B-A3B programs (usmith.models.qwen4_moe) and the TP sharding of the new reference nodes.
+"""Qwen4-35B-A3B programs (engines.qwen4_35b_a3b.model) and the TP sharding of the new reference nodes.
 
 NumPy only: the per-rank hyper-connection and PLE nodes, summed / gathered over 8 ranks the way the
 program's all_reduce and all_gather nodes combine them, equal the one-rank (replicated) nodes. The
@@ -9,17 +9,17 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from usmith.campaign import load
-from usmith.entitle import entitle
-from usmith.graph.verify import verify
-from usmith.kernels import registry
-from usmith.models.qwen3 import Layout
-from usmith.models.qwen4_moe import (
+from engines.qwen4_35b_a3b.model import (
     QWEN4_35B_A3B,
     build_decode,
     build_mixed,
     build_prefill,
 )
+from usmith.campaign import load
+from usmith.entitle import entitle
+from usmith.graph.verify import verify
+from usmith.kernels import registry
+from usmith.models.qwen3 import Layout
 
 TP, S, D, R, E = 8, 4, 64, 16, 48
 LAY = Layout(tp=TP, num_pages=2048, max_pages_per_seq=64)
