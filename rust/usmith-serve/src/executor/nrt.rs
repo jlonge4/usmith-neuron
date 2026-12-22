@@ -67,7 +67,7 @@ use super::pool::{Job, RankPool, each_rank, first_error};
 use super::slot_rows::{NEXT_TOKENS_DEC, SLOT_ROW_INPUTS, SlotRows};
 use super::staged::{self, InputCache, NEXT_TOKENS, Plan, ProgramSpec, Target};
 use super::{Executor, Phase, StepInputs};
-use crate::config::{Layout, MmSpec, ModelInfo};
+use crate::config::{Layout, MixedProgram, MmSpec, ModelInfo};
 use crate::mm::EncoderInputs;
 use crate::ple::PLE_ROWS;
 
@@ -810,6 +810,20 @@ impl NrtExecutor {
                 }
             }
         }
+        // one mixed program per `mixed:<b>` key; its chunk rows from paged_kv.chunk (else the manifest's)
+        let mut mixed_programs: Vec<MixedProgram> = Vec::new();
+        if let Some(mc) = m.mixed_chunk {
+            for ((ph, b), v) in &index {
+                if *ph != Phase::Mixed {
+                    continue;
+                }
+                let kvs: Vec<&staged::PagedKv> = v.iter().filter_map(|&i| plans[i].paged_kv.as_ref()).collect();
+                let chunk = kvs.iter().map(|kv| kv.chunk).find(|&c| c > 0).unwrap_or(mc);
+                let prior = kvs.iter().map(|kv| kv.prior).max();
+                mixed_programs.push(MixedProgram { b: *b, chunk, prior });
+            }
+            mixed_programs.sort_by_key(|p| p.b);
+        }
         let info = ModelInfo {
             layout: m.layout,
             decode_buckets: m.decode_buckets,
@@ -820,6 +834,7 @@ impl NrtExecutor {
             mixed_chunk: m.mixed_chunk,
             prefill_prior,
             mixed_prior,
+            mixed_programs,
             state_slots,
             ple,
             mm,

@@ -151,6 +151,7 @@ async fn main() -> Result<()> {
     .with_mixed(info.mixed_chunk)
     .with_prefill_prior(info.prefill_prior.clone())
     .with_mixed_prior(info.mixed_prior)
+    .with_mixed_programs(info.mixed_programs.clone())
     .with_state_slots(info.state_slots)
     .with_ple(ple)
     .with_mm(info.mm.as_ref());

@@ -40,6 +40,10 @@ pub struct ModelInfo {
     /// Largest cached prefix any mixed program variant can attend to (None: no mixed program).
     #[serde(default)]
     pub mixed_prior: Option<usize>,
+    /// The manifest's mixed programs, one per `mixed:<b>` key (sorted by `b`). Empty: the single mixed
+    /// program of `mixed_chunk` / `mixed_prior`, at the largest decode bucket.
+    #[serde(default)]
+    pub mixed_programs: Vec<MixedProgram>,
     /// Per-sequence state (Gated DeltaNet conv and recurrent state): the number of state slots, the
     /// leading axis of every `seq_state` resident tensor. Slot 0 is scratch (padded rows); a request
     /// holds one of slots 1.. from its first prefill chunk until it finishes or is aborted. None: the
@@ -57,6 +61,23 @@ pub struct ModelInfo {
     /// Chat format of `/v1/chat/completions` (`"qwen4"`: `crate::mm::render_chat`). None: no chat route.
     #[serde(default)]
     pub chat_format: Option<String>,
+}
+
+/// One mixed program `mixed:<b>`: `chunk` prefill rows plus `b` decode rows in one step.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+pub struct MixedProgram {
+    pub b: usize,
+    pub chunk: usize,
+    /// Largest cached prefix any variant of it can attend to (None: any).
+    #[serde(default)]
+    pub prior: Option<usize>,
+}
+
+impl MixedProgram {
+    /// Whether it can run a chunk that starts at `start` (cached prefix).
+    pub fn admits(&self, start: usize) -> bool {
+        self.prior.is_none_or(|p| start <= p)
+    }
 }
 
 /// The chat format of a manifest's `model`: Qwen4 manifests (`qwen4_moe`, with or without `mm`) render
