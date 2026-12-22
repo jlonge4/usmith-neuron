@@ -1,0 +1,10 @@
+== campaigns/qwen3.6-35b-a3b/bench/mx_20261222/split
+i1024 c1  n=3 tok/s    120.5 ±  0.2 | TTFT90    175.8 ±  0.2 | ITL90      8.0 ±  0.0 | ITL99      8.3 ±  0.2 | TPOT90      8.0 ±  0.0 | tokens ok
+i1024 c4  n=3 tok/s    203.3 ±  0.2 | TTFT90    374.7 ±  0.5 | ITL90     18.4 ±  0.0 | ITL99     18.8 ±  0.0 | TPOT90     19.3 ±  0.0 | tokens ok
+i1024 c8  n=3 tok/s    379.7 ±  0.1 | TTFT90    376.4 ±  0.3 | ITL90     18.5 ±  0.0 | ITL99    186.2 ±  0.2 | TPOT90     20.7 ±  0.0 | tokens ok
+i1024 c16 n=3 tok/s    380.4 ±  0.0 | TTFT90  11067.1 ±  0.7 | ITL90     18.5 ±  0.0 | ITL99    186.5 ±  0.1 | TPOT90     20.7 ±  0.0 | tokens ok
+== campaigns/qwen3.6-35b-a3b/bench/mx_20261222/ragged
+i1024 c1  n=1 tok/s    119.8 ±  0.0 | TTFT90    176.3 ±  0.0 | ITL90      8.0 ±  0.0 | ITL99      9.1 ±  0.0 | TPOT90      8.1 ±  0.0 | tokens ok
+i1024 c4  n=1 tok/s    203.5 ±  0.0 | TTFT90    364.8 ±  0.0 | ITL90     18.4 ±  0.0 | ITL99     19.0 ±  0.0 | TPOT90     19.3 ±  0.0 | tokens ok
+i1024 c8  n=1 tok/s    381.3 ±  0.0 | TTFT90    366.6 ±  0.0 | ITL90     18.5 ±  0.0 | ITL99    180.8 ±  0.0 | TPOT90     20.6 ±  0.0 | tokens ok
+i1024 c16 n=1 tok/s    381.2 ±  0.0 | TTFT90  11042.0 ±  0.0 | ITL90     18.5 ±  0.0 | ITL99    181.5 ±  0.0 | TPOT90     20.7 ±  0.0 | tokens ok
