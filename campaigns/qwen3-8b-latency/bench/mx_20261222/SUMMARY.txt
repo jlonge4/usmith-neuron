@@ -22,3 +22,4 @@ i1024 c4  n=1 tok/s    374.5 ±  0.0 | TTFT90    154.0 ±  0.0 | ITL90     10.1 
 i1024 c8  n=1 tok/s    714.4 ±  0.0 | TTFT90    168.3 ±  0.0 | ITL90     10.0 ±  0.0 | ITL99     51.0 ±  0.0 | TPOT90     11.0 ±  0.0 | tokens ok
 i1024 c16 n=1 tok/s    716.0 ±  0.0 | TTFT90   5869.0 ±  0.0 | ITL90     10.0 ±  0.0 | ITL99     50.9 ±  0.0 | TPOT90     11.0 ±  0.0 | tokens ok
 i3500 c1  n=1 tok/s    114.8 ±  0.0 | TTFT90    225.0 ±  0.0 | ITL90      8.3 ±  0.0 | ITL99      8.4 ±  0.0 | TPOT90      8.3 ±  0.0 | tokens ok
+b16: the c16 and 3500 runs crashed the server (T041); their JSONs are not kept (failed requests), numbers above.
