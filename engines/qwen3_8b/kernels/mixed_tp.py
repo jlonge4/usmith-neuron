@@ -26,7 +26,8 @@ B = S.B  # decode rows: the build's USMITH_DECODE_B
 # USMITH_MIXED_SBUF=1 (issue #37): both all-reduces on one SBUF tile over all R = C + B rows ([128, T * H],
 # row r at partition r % 128, column block r // 128), read straight from the attention / MLP outputs (no
 # private copy, no shared-HBM destination); the MLP all-reduce adds the residual in SBUF and stores h once.
-MIXED_SBUF = os.environ.get("USMITH_MIXED_SBUF", "0") == "1"
+MIXED_SBUF = os.environ.get("USMITH_MIXED_SBUF", "0")  # 0 off; 1 both all-reduces; attn / mlp: only that one
+SBUF_ATTN, SBUF_MLP = MIXED_SBUF in ("1", "attn"), MIXED_SBUF in ("1", "mlp")
 
 
 def _copy_rows(src, r0, n, name, shape=None):
@@ -115,7 +116,7 @@ def _layer(i, h, cp, sp, kv_rows, prior, pos_d, cos_d, sin_d, block_tables, mask
     oc = P.chunk_attention(i, hc, cp, sp, kv_rows, None, ln1, wqkv, q_norm, k_norm, wo, kc, vc, prior)
     od = _decode_attention(i, hd, pos_d, cos_d, sin_d, block_tables, mask, kv_rows_d, ln1, wqkv, q_norm, k_norm,
                            wo, kc, vc)
-    if MIXED_SBUF:
+    if SBUF_ATTN:
         a_sb = _ar_sbuf([oc.reshape((C, H)), od], R, H, group, f"a_sb{i}")
         a_total = _sbuf_to_rows(a_sb, R, H, h.dtype, f"a_total{i}").reshape((1, R, H))
     else:
@@ -131,7 +132,7 @@ def _layer(i, h, cp, sp, kv_rows, prior, pos_d, cos_d, sin_d, block_tables, mask
             fused_add_tensor=h.reshape((1, R, H)), store_fused_add_result=True,
             normalization_type=P.M.NormType.RMS_NORM, eps=P.EPS, sbm=sbm,
         )
-    if MIXED_SBUF:
+    if SBUF_MLP:
         m_sb = _ar_sbuf([mo.reshape((R, H))], R, H, group, f"mo_sb{i}")
         return _sbuf_to_rows(m_sb, R, H, h.dtype, f"h{i}", add=h1.reshape((R, H)))
     mo_total = P.all_reduce(P.priv(mo, f"mo_priv{i}"), group, f"mo_total{i}")
