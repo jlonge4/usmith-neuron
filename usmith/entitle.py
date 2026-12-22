@@ -120,9 +120,10 @@ def entitle(prog: Program, hw: Hardware, ctx: dict | None = None) -> Entitlement
     }
     times = {}
     q_mand = 0.0
-    # Mandatory weight bytes are pooled per weight set: nodes that read the same weights (a mixed step's
-    # decode and chunk paths) read them once in the ideal program. The pool is the sum of the nodes'
+    # Mixed programs pool mandatory weight bytes per weight set: the decode and chunk paths' nodes that
+    # read the same weights read them once in the ideal program. The pool is the sum of the nodes' weight
     # reads capped at the tensors' size, so MoE experts count min(E, (C + B) * k) like one C + B row op.
+    # Other programs are unchanged (weights shared across layers stay one read per use).
     wsets: dict[tuple, list[float]] = {}
     for n in prog.nodes:
         c = node_cost(prog, n, ctx)
@@ -142,10 +143,12 @@ def entitle(prog: Program, hw: Hardware, ctx: dict | None = None) -> Entitlement
                 ent.w_total += c.flops
             mand = sum(t.total(hw.lnc) for t in c.transfers if t.mandatory)
             ws = tuple(sorted({r for r in n.reads if prog.tensors[r].kind == "weight"}))
-            if ws and mand:
-                g = wsets.setdefault(ws, [0.0, sum(prog.tensors[w].nbytes() for w in ws)])
-                g[0] += mand
-                g[1] = max(g[1], mand)  # never below one node's own read
+            if prog.phase == "mixed" and ws and mand:
+                # at most the weights' size is weight bytes; the rest (KV, state) is the node's own
+                cap = sum(prog.tensors[w].nbytes() for w in ws)
+                wread = min(mand, cap)
+                wsets.setdefault(ws, [0.0, cap])[0] += wread
+                q_mand += mand - wread
             else:
                 q_mand += mand
     q_mand += sum(min(read, cap) for read, cap in wsets.values())

@@ -10,7 +10,11 @@ from usmith.campaign import load
 from usmith.entitle import entitle
 from usmith.graph.ir import Program
 from usmith.hw import TRN2_LNC1
-from usmith.kernels import reference  # noqa: F401  (registers linear / attention)
+from usmith.kernels import (
+    qwen36,  # noqa: F401  (registers moe_experts_tp)
+    reference,  # noqa: F401  (registers linear / attention)
+    registry,
+)
 
 CTX = {"kv_len": 2048, "prefix": 0}
 D, F, HQ, HKV, HD, LAYERS = 512, 1024, 4, 1, 128, 2
@@ -81,7 +85,67 @@ def test_moe_mixed_floor_between_prefill_and_sum(campaign, b, c):
     dec = entitle(progs[("decode", b)], camp.hw, CTX)
     pre = entitle(progs[("prefill", c)], camp.hw, CTX)
     mix = entitle(progs[("mixed", (b, c))], camp.hw, CTX)
-    assert pre.floor_ideal <= mix.floor_ideal <= pre.floor_ideal + dec.floor_ideal
+    assert pre.floor_ideal <= mix.floor_ideal
+    # the decode rows' weight reads are shared: well below the prefill + decode sum, not by rounding
+    assert mix.floor_ideal < pre.floor_ideal + dec.floor_ideal - 0.5 * dec.floor_ideal
     # a chunk of >= 1024 tokens already reads every expert: the decode rows add no weight bytes
     if "qwen3.6" in campaign:
         assert mix.q_mandatory == pytest.approx(pre.q_mandatory + _decode_only_bytes(dec), rel=1e-9)
+
+
+# a toy kernel that reads a small weight plus KV it owns (like DeepSeek's sparse attention with fp32 sinks)
+KV_BYTES = 64e6
+
+
+def _wkv_cost(a, ins, outs):
+    w = ins[1]
+    wb = rl.DTYPE_BYTES[w[1]] * w[0][0]
+    return rl.OpCost("wkv", 0.0, [rl.Transfer("sinks", wb, mandatory=True),
+                                  rl.Transfer("kv", KV_BYTES, mandatory=True)], engine="ve")
+
+
+if not registry.has("toy_wkv"):
+    registry.register("toy_wkv", infer=lambda a, x, w: [x], ref=lambda a, ins, outs: [ins[0]], cost=_wkv_cost)
+
+
+def test_mixed_pool_keeps_kv_of_a_node_with_a_small_weight():
+    p = Program("toy.wkv", "mixed")
+    p.weight("w", (4, D), "bf16")  # keeps the floor's dtype lookup on a bf16 weight
+    p.weight("sinks", (16,), "fp32")
+    for tag in ("d", "c"):
+        x = p.input(f"x_{tag}", (8, D), "bf16")
+        p.call("toy_wkv", [x, "sinks"], name=f"{tag}wkv")
+    ent = entitle(p, TRN2_LNC1, CTX)
+    assert ent.q_mandatory == pytest.approx(2 * KV_BYTES + 16 * 4)  # both nodes' KV, the sinks once
+
+
+def _moe(batch: int, chunk: int, E: int = 64, k: int = 2, inter: int = 128) -> Program:
+    p = Program(f"toy.moe.B{batch}C{chunk}", "mixed" if batch and chunk else "decode")
+    p.weight("w_gu", (E, D, 2 * inter), "bf16")
+    p.weight("w_d", (E, inter, D), "bf16")
+    for tag, n in (("d", batch), ("c", chunk)):
+        if n:
+            x = p.input(f"x_{tag}", (n, D), "bf16")
+            idx = p.input(f"idx_{tag}", (n, k), "int32")
+            w = p.input(f"rw_{tag}", (n, k), "bf16")
+            p.call("moe_experts_tp", [x, idx, w, "w_gu", "w_d"], name=f"{tag}experts", top_k=k,
+                   expert_inter=inter, tp=1, num_experts=E)
+    return p
+
+
+def test_mixed_moe_pool_sums_when_no_path_reads_every_expert():
+    per_expert = 2 * (D * 2 * 128 + 128 * D)
+    mix = entitle(_moe(4, 8), TRN2_LNC1, CTX)  # 8 + 16 expert reads of 64
+    assert mix.q_mandatory == pytest.approx(24 * per_expert)
+    full = entitle(_moe(4, 40), TRN2_LNC1, CTX)  # 8 + 80 reads: capped at all 64 experts
+    assert full.q_mandatory == pytest.approx(64 * per_expert)
+
+
+def test_non_mixed_program_counts_a_shared_weight_per_use():
+    p = Program("toy.shared", "decode")
+    p.weight("w", (D, F), "bf16")
+    h = p.input("x", (8, D), "bf16")
+    p.call("linear", [h, "w"], name="a")
+    p.call("linear", [h, "w"], name="b")
+    ent = entitle(p, TRN2_LNC1, CTX)
+    assert ent.q_mandatory == pytest.approx(2 * D * F * 2)  # unchanged from before pooling: two reads
