@@ -17,7 +17,8 @@ every MoE path: run it on the device host. Run simulator tests one at a time (me
 
 ## Floors (per rank, `entitle/`)
 
-Decode B=1 3.25 ms, B=8 9.40 ms; prefill C=1024 29.26 ms; mixed B=8 + C=1024 38.66 ms.
+Decode B=1 3.25 ms, B=8 9.40 ms; prefill C=1024 29.26 ms; mixed B=8 + C=1024 30.45 ms
+(weights read once for C + B rows; was 38.66 ms = prefill + decode, issue 36).
 MoE weights per layer per rank: ~197 MB (0.63 ms at 311 GB/s) for any chunk >= ~128 tokens.
 
 ## Device numbers (2026-12-14, `qwen36-moe` 5e6e562, 40-layer NEFFs, prior 4096, nrt_time_tp median)
@@ -27,7 +28,7 @@ MoE weights per layer per rank: ~197 MB (0.63 ms at 311 GB/s) for any chunk >= ~
 | decode:1 | 13.3 ms | 9.39 ms | 3.25 |
 | decode:8 | 57.9 ms | 28.8 ms | 9.40 |
 | prefill:1024 | 237 ms | 154 ms | 29.26 |
-| mixed:8 (C=1024) | 286-370 ms | 175 ms | 38.66 |
+| mixed:8 (C=1024) | 286-370 ms | 175 ms | 30.45 |
 
 Where the gap is (T023-T031): decode is dependent small DMAs and per-row loops (latency, not bytes);
 prefill MoE is 320 static blocks at ~25% fill; GpSimd (software DGE) is near saturated there.

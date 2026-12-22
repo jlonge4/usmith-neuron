@@ -2,6 +2,7 @@
 
   usmith programs CAMPAIGN                       verify + summarize every bucket program
   usmith entitle  CAMPAIGN --phase decode --bucket 1 --kv-len 2048 [--measured-us X] [--node-times f.json]
+  usmith entitle  CAMPAIGN --phase mixed --bucket 8 --chunk 1024 --kv-len 2048 [--prefix 0]
   usmith entitle  CAMPAIGN --phase vision --bucket PATCHES --images N --vision-tp T --vision-config config.json
   usmith lower    CAMPAIGN --phase decode --bucket 1 -o step_decode_b1.py
   usmith export   CAMPAIGN [--toy | --model-path DIR] -o build/ [--neff-dir build/]   (serving: rust/usmith-serve)
@@ -71,12 +72,23 @@ def _vision_program(a, c):
     return p
 
 
+def _program_key(a):
+    if a.phase == "mixed" and not a.chunk:
+        sys.exit("--phase mixed needs --chunk (prefill chunk tokens); --bucket is the decode rows")
+    return ("mixed", (a.bucket, a.chunk)) if a.phase == "mixed" else (a.phase, a.bucket)
+
+
+def _ctx(a):
+    if a.phase == "mixed":  # decode rows attend to kv_len tokens, the chunk follows prefix cached tokens
+        return {"kv_len": a.kv_len, "prefix": a.prefix}
+    return {"kv_len": a.kv_len} if a.phase == "decode" else {"prefix": a.prefix} if a.phase == "prefill" else {}
+
+
 def cmd_entitle(a):
     from .entitle import entitle, gap
     c = _campaign(a.campaign, a.hardware, a.tp, getattr(a, "moe_layout", None))
-    p = _vision_program(a, c) if a.phase == "vision" else c.programs()[(a.phase, a.bucket)]
-    ctx = {"kv_len": a.kv_len} if a.phase == "decode" else {"prefix": a.prefix} if a.phase == "prefill" else {}
-    e = entitle(p, c.hw, ctx)
+    p = _vision_program(a, c) if a.phase == "vision" else c.programs()[_program_key(a)]
+    e = entitle(p, c.hw, _ctx(a))
     print(c.hw.describe())
     print(e.report())
     print(f"  => decode ceiling {1/e.floor_ideal:.1f} tok/s per request" if a.phase == "decode" else "")
@@ -107,8 +119,7 @@ def cmd_attribute(a):
     if a.phase == "vision":
         e = entitle(_vision_program(a, c), c.hw, {})
     else:
-        ctx = {"kv_len": a.kv_len} if a.phase == "decode" else {"prefix": a.prefix}
-        e = entitle(c.programs()[(a.phase, a.bucket)], c.hw, ctx)
+        e = entitle(c.programs()[_program_key(a)], c.hw, _ctx(a))
     mod, _, attr = a.map.partition(":")
     mapping = getattr(importlib.import_module(mod), attr)
     rows = read_instructions(a.profile_dir)
@@ -200,8 +211,10 @@ def main(argv=None):
     p.set_defaults(fn=cmd_programs)
     e = sub.add_parser("entitle")
     e.add_argument("campaign")
-    e.add_argument("--phase", choices=["decode", "prefill", "vision"], default="decode")
-    e.add_argument("--bucket", type=int, required=True, help="decode batch, prefill chunk, or vision patches per image")
+    e.add_argument("--phase", choices=["decode", "prefill", "mixed", "vision"], default="decode")
+    e.add_argument("--bucket", type=int, required=True,
+                   help="decode batch (also mixed decode rows), prefill chunk, or vision patches per image")
+    e.add_argument("--chunk", type=int, help="mixed: prefill chunk tokens")
     e.add_argument("--kv-len", type=int, default=2048)
     e.add_argument("--prefix", type=int, default=0)
     e.add_argument("--measured-us", type=float)
@@ -223,8 +236,10 @@ def main(argv=None):
     at.add_argument("--map", required=True,
                     help="module:dict of source file -> node (e.g. engines.<engine>.profile_map:LAYER0), or "
                          "module:callable taking the profile rows and returning classify(row) -> node")
-    at.add_argument("--phase", choices=["decode", "prefill", "vision"], default="decode")
-    at.add_argument("--bucket", type=int, default=1, help="decode batch, prefill chunk, or vision patches per image")
+    at.add_argument("--phase", choices=["decode", "prefill", "mixed", "vision"], default="decode")
+    at.add_argument("--bucket", type=int, default=1,
+                    help="decode batch (also mixed decode rows), prefill chunk, or vision patches per image")
+    at.add_argument("--chunk", type=int, help="mixed: prefill chunk tokens")
     at.add_argument("--vision-config", help="vision: HF config.json (or its vision_config) of the image encoder")
     at.add_argument("--images", type=int, default=1, help="vision: images encoded in one step")
     at.add_argument("--vision-tp", type=int, help="vision: TP degree inside one encoder replica (default: all cores)")

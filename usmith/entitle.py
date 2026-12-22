@@ -120,6 +120,10 @@ def entitle(prog: Program, hw: Hardware, ctx: dict | None = None) -> Entitlement
     }
     times = {}
     q_mand = 0.0
+    # Mandatory weight bytes are pooled per weight set: nodes that read the same weights (a mixed step's
+    # decode and chunk paths) read them once in the ideal program. The pool is the sum of the nodes'
+    # reads capped at the tensors' size, so MoE experts count min(E, (C + B) * k) like one C + B row op.
+    wsets: dict[tuple, list[float]] = {}
     for n in prog.nodes:
         c = node_cost(prog, n, ctx)
         tc, tm = c.t_compute(hw) if c.engine == "te" else 0.0, c.t_memory(hw)
@@ -136,7 +140,15 @@ def entitle(prog: Program, hw: Hardware, ctx: dict | None = None) -> Entitlement
         else:
             if c.engine == "te":
                 ent.w_total += c.flops
-            q_mand += sum(t.total(hw.lnc) for t in c.transfers if t.mandatory)
+            mand = sum(t.total(hw.lnc) for t in c.transfers if t.mandatory)
+            ws = tuple(sorted({r for r in n.reads if prog.tensors[r].kind == "weight"}))
+            if ws and mand:
+                g = wsets.setdefault(ws, [0.0, sum(prog.tensors[w].nbytes() for w in ws)])
+                g[0] += mand
+                g[1] = max(g[1], mand)  # never below one node's own read
+            else:
+                q_mand += mand
+    q_mand += sum(min(read, cap) for read, cap in wsets.values())
     ent.q_mandatory = q_mand
     ent.floor_as_written = sum(times.values())
     ent.floor_critical_path, _ = prog.critical_path(times)

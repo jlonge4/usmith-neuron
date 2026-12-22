@@ -11,14 +11,14 @@
     "P[fp32]": "20.00T spec",
     "BW": "311G measured"
   },
-  "floor_ideal_us": 40654.627115755626,
+  "floor_ideal_us": 32451.78796463023,
   "floor_as_written_us": 95212.72224288555,
   "floor_critical_path_us": 70884.18546874647,
   "W_total_flops": 2184781496320.0,
-  "Q_mandatory_bytes": 11385348032.0,
+  "Q_mandatory_bytes": 8834265056.0,
   "t_collectives_us": 4045.7910000000034,
   "warnings": [
-    "no measured all_gather latency on trn2-lnc1: collective floors are link bandwidth only"
+    "no measured all_gather latency at world 8 on trn2-lnc1: collective floors are link bandwidth only"
   ],
   "by_kernel_us": {
     "moe_experts_tp": 35612.81028938906,
