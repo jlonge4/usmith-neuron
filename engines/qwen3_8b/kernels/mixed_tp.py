@@ -26,7 +26,7 @@ B = S.B  # decode rows: the build's USMITH_DECODE_B
 # USMITH_MIXED_SBUF=1 (issue #37): both all-reduces on one SBUF tile over all R = C + B rows ([128, T * H],
 # row r at partition r % 128, column block r // 128), read straight from the attention / MLP outputs (no
 # private copy, no shared-HBM destination); the MLP all-reduce adds the residual in SBUF and stores h once.
-MIXED_SBUF = os.environ.get("USMITH_MIXED_SBUF", "0")  # 0 off; 1 both all-reduces; attn / mlp: only that one
+MIXED_SBUF = os.environ.get("USMITH_MIXED_SBUF", "mlp")  # mlp (default, T040): MLP all-reduce + residual in SBUF; 0 off; 1 both; attn only (T039, slower)
 SBUF_ATTN, SBUF_MLP = MIXED_SBUF in ("1", "attn"), MIXED_SBUF in ("1", "mlp")
 
 

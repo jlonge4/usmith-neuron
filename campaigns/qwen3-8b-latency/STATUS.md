@@ -27,10 +27,13 @@ Cross-check (`vllm bench serve`, T033 build, 1024/256, 2 runs each): c=1 median 
 * Reference only (untuned, older SDK): `vllm-neuron 0.24` (TP4 LNC2, 8 physical cores, ISL 3500): TPOT p50 70.9 ms, TTFT p50 242 ms.
 * Reference GPU (vLLM PR #64979, H200 bf16, 1024/256): median TPOT 6.01 ms (c=1) / 6.40 ms (c=8) — both below Trn2's 6.18 ms single-token bf16 floor.
 
+## 2026-12-22 matrix (`bench/mx_20261222/SUMMARY.txt`, 3 repeats, `vllm bench serve` 0.32)
+Main: c1 122.3 tok/s / TTFT p90 78.1 ms; c4 374.8 / 153.9; c8 715.1 / 168.0, ITL p99 51.1; c16 716.1 / 5862 (8 slots); 3500 c1 115.1 / 225.3. Spread <= 1%. T040 (mixed MLP all-reduce in SBUF, default on `mixed-sbuf-8b`): ITL p99 c8 50.3, TTFT c4 151.6, rest within spread. Dropped: C=496 (T038), SBUF attention all-reduce (T039).
+
 ## Ranked open gaps (TP8 LNC1)
 1. **Vendor `nkilib` kernels & specialize weight-load DMA efficiency (~2.0 ms/step at B=1):** vendor image's `c128_giga_kernel` attention, `attention_tkg`, `qkv`, `mlp`, `gather` into `engines/qwen3_8b/kernels/vendor/` (upstream removed `c128_giga_kernel`), replace trace-time monkeypatches with source edits, then fix `wqkv`/`wo` load rates (~203–211 GB/s vs 311 GB/s roof).
 2. **All-reduce contention with next-layer weight prefetch (~0.7 ms/step, ~20 us/layer):** 73 collectives slow from 8–11 us to 21–33 us when concurrent weight DMAs share queues.
-3. **B=16 decode bucket & mixed-step batching:** `usmith law` / `usmith sweep` predicts B=16 cuts c=16 TTFT p50 ~3.6 s -> ~0.15 s and lifts output ~586 -> ~852 tok/s.
+3. **B=16 decode bucket & per-B mixed programs (T041, branch `b16-per-b-mixed`):** built and served 2026-12-22; the server panics at c=16 (`engine.rs:1232`, mixed:16 reads 17 tokens from a 9-token output), and c=8 TTFT p90 rose 168 -> 207 ms with `--max-running 16`. Fix the per-program output, explain the c=8 TTFT, rerun the matrix.
 4. **Baselines & milestone gates:** run tuned `vllm-neuron` / `sglang-neuron` baselines and GSM8K milestone gate; 3-repeat confirmation at c=1 and c=8.
 5. **Async launch (`USMITH_NRTA`):** retry T034 with threaded first-execution CCOM bootstrap, then device-side token feedback.
 
