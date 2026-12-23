@@ -166,3 +166,36 @@ def test_decode_batch_from_env():
     out = json.loads(subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True,
                                     check=True).stdout)
     assert out == [8, 8 * 256 + 1, ["decode:8", "prefill:3584"], [3584]]
+
+
+def test_mixed_programs_per_b(tmp_path):
+    """add_mixed_tp4 at the manifest's own B keeps the B-row names (mixed_<c>, vocab_base_m, the build's mask);
+    another b gets mixed_<c>_b<b> with mask_b<b> / vocab_base_m_b<b>, so mixed:8 and mixed:16 share one manifest."""
+    import numpy as np
+    for r in range(dev.TP4):
+        (tmp_path / f"rank{r}").mkdir()
+    base = {"tp": dev.TP4, "neffs": {}, "programs": {}, "decode_buckets": [1, 8], "prefill_buckets": [1],
+            "resident": [{"name": "mask", "kind": "weight", "shape": [1, 8, dev.HQ_PER_RANK, 1]}]}
+    m = dev.add_mixed_tp4(base, tmp_path, 512, b=8)
+    m = dev.add_mixed_tp4(m, tmp_path, 512, b=16)
+    p8, p16 = m["programs"]["mixed:8"], m["programs"]["mixed:16"]
+    assert p8["calls"][0]["neff"] == "mixed_512" and m["neffs"]["mixed_512"] == "neff/mixed_512/kernel.neff"
+    assert p8["calls"][0]["bind"]["vocab_base"] == "vocab_base_m" and "mask" not in p8["calls"][0]["bind"]
+    assert p16["calls"][0]["neff"] == "mixed_512_b16"
+    assert m["neffs"]["mixed_512_b16"] == "neff/mixed_512_b16/kernel.neff"
+    assert {k: p16["calls"][0]["bind"][k] for k in ("vocab_base", "mask")} == {
+        "vocab_base": "vocab_base_m_b16", "mask": "mask_b16"}
+    assert p8["paged_kv"] == p16["paged_kv"] == {"heads": dev.HKV_PER_RANK, "page_size": dev.PAGE_TP4,
+                                                 "prior": dev.prefill_prior(512, True), "chunk": 512}
+    assert m["mixed_chunk"] == 512
+    res = {x["name"]: x for x in m["resident"]}
+    assert res["vocab_base_m"]["shape"] == [9, 1] and res["vocab_base_m_b16"]["shape"] == [17, 1]
+    assert res["mask_b16"]["shape"] == [1, 16, dev.HQ_PER_RANK, 1] and res["mask"]["shape"][1] == 8
+    last = dev.TP4 - 1
+    vb = np.fromfile(tmp_path / f"rank{last}" / "vocab_base_m_b16.bin", np.float32)
+    assert vb.shape == (17,) and (vb == last * (dev.V // dev.TP4)).all()
+    out = dev.add_prior_variants(m, (1024,))
+    assert out["neffs"][out["programs"]["mixed:8@p1024"]["calls"][0]["neff"]] == "neff/mixed_512_p1024/kernel.neff"
+    q = out["programs"]["mixed:16@p1024"]
+    assert out["neffs"][q["calls"][0]["neff"]] == "neff/mixed_512_b16_p1024/kernel.neff"
+    assert q["calls"][0]["bind"]["mask"] == "mask_b16" and q["paged_kv"]["prior"] == 1024

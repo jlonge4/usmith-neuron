@@ -182,28 +182,45 @@ def _add_rank_resident(m: dict, out: Path, name: str, make, dt: str):
         {"name": name, "kind": "weight", "shape": list(a.shape), "dtype": dt, "bytes": a.nbytes, "files": files}]
 
 
-def add_mixed_tp4(manifest: dict, out, c: int) -> dict:
-    """Add the mixed:B program (kernels/mixed_tp: one back-padded C-row prefill chunk plus B decode rows per
-    step, NEFF neff/mixed_<c>/kernel.neff). The manifest must be a B-row build (its `mask` is [1, B, hq, 1]);
-    the head's [B + 1, 1] vocab_base is written as vocab_base_m."""
+def _manifest_b(m: dict) -> int:
+    """Decode rows of the build the manifest came from (its `mask` is [1, B, hq, 1]); else this process's B."""
+    shape = next((x.get("shape") for x in m.get("resident", []) if x["name"] == "mask"), None)
+    return shape[1] if shape else B
+
+
+def add_mixed_tp4(manifest: dict, out, c: int, b: int | None = None) -> dict:
+    """Add the mixed:b program (kernels/mixed_tp: one back-padded C-row prefill chunk plus b decode rows per
+    step; b defaults to this process's USMITH_DECODE_B). For the manifest's own B (its `mask` is [1, B, hq, 1])
+    the NEFF is neff/mixed_<c>/kernel.neff and the head's [B + 1, 1] vocab_base is written as vocab_base_m.
+    Another b runs neff/mixed_<c>_b<b>/kernel.neff (compiled with USMITH_DECODE_B=b and the manifest's
+    USMITH_KV_SEQS) with its b-shaped residents as mask_b<b> / vocab_base_m_b<b>, so one manifest carries
+    mixed:8 and mixed:16. The engine runs the smallest mixed:<b> that holds the running requests."""
     out, m = Path(out), dict(manifest)
+    b = B if b is None else b
+    sfx = "" if b == _manifest_b(m) else f"_b{b}"
     vr = V // m["tp"]
-    _add_rank_resident(m, out, "vocab_base_m", lambda r: np.full((B + 1, 1), r * vr, np.float32), "fp32")
-    m["neffs"] = {**m["neffs"], f"mixed_{c}": f"neff/mixed_{c}/kernel.neff"}
+    _add_rank_resident(m, out, f"vocab_base_m{sfx}", lambda r: np.full((b + 1, 1), r * vr, np.float32), "fp32")
+    key = f"mixed_{c}{sfx}"
+    m["neffs"] = {**m["neffs"], key: f"neff/{key}/kernel.neff"}
     bind = {**{f"{k}_{i}": f"l{i}.{k}" for i in range(LAYERS) for k in ("k_cache", "v_cache")},
-            "block_tables": "block_tables_hm", "vocab_base": "vocab_base_m", "output_0": "next_tokens"}
-    m["programs"] = {**m["programs"], f"mixed:{B}": {
-        "calls": [{"neff": f"mixed_{c}", "ranks": TP4, "bind": bind}],
+            "block_tables": "block_tables_hm", "vocab_base": f"vocab_base_m{sfx}", "output_0": "next_tokens"}
+    if sfx:
+        _add_rank_resident(m, out, f"mask_b{b}", lambda r: np.ones((1, b, HQ_PER_RANK, 1), np.uint8), "uint8")
+        bind["mask"] = f"mask_b{b}"
+    m["programs"] = {**m["programs"], f"mixed:{b}": {
+        "calls": [{"neff": key, "ranks": TP4, "bind": bind}],
         "paged_kv": {"heads": HKV_PER_RANK, "page_size": PAGE_TP4, "prior": prefill_prior(c, True), "chunk": c}}}
     m["mixed_chunk"] = c
     return m
 
 
 def add_prior_variants(manifest: dict, priors, prefill_neff="neff/prefill_{c}c_p{p}/kernel.neff",
-                       mixed_neff="neff/mixed_{c}_p{p}/kernel.neff") -> dict:
-    """For each chunked program (prefill:<c> with paged_kv.prior, mixed:<B>), add variants `<key>@p<p>` whose
+                       mixed_neff=None) -> dict:
+    """For each chunked program (prefill:<c> with paged_kv.prior, mixed:<b>), add variants `<key>@p<p>` whose
     NEFF gathers and attends over a p-position prefix buffer instead of the full context. The executor runs
-    the smallest variant whose buffer holds the chunk's start (staged::pick), so short prefixes pay less."""
+    the smallest variant whose buffer holds the chunk's start (staged::pick), so short prefixes pay less.
+    A mixed variant's NEFF is neff/<its neff key>/kernel.neff (mixed_<c>_p<p>, mixed_<c>_b<b>_p<p>) unless
+    `mixed_neff` (a format of c, p and b) is given."""
     m = dict(manifest)
     progs, neffs = dict(m["programs"]), dict(m["neffs"])
     for key, prog in m["programs"].items():
@@ -216,7 +233,11 @@ def add_prior_variants(manifest: dict, priors, prefill_neff="neff/prefill_{c}c_p
             if p >= kv["prior"]:
                 continue
             nk = f"{prog['calls'][0]['neff']}_p{p}"
-            neffs[nk] = (mixed_neff if phase == "mixed" else prefill_neff).format(c=c, p=p)
+            if phase == "mixed":
+                b = int(key.split(":")[1])
+                neffs[nk] = f"neff/{nk}/kernel.neff" if mixed_neff is None else mixed_neff.format(c=c, p=p, b=b)
+            else:
+                neffs[nk] = prefill_neff.format(c=c, p=p)
             progs[f"{key}@p{p}"] = {**prog, "calls": [{**prog["calls"][0], "neff": nk}],
                                     "paged_kv": {**kv, "prior": p}}
     m["programs"], m["neffs"] = progs, neffs
@@ -898,9 +919,10 @@ def main(argv=None):
     cm.add_argument("--tp", type=int, default=TP4)
     cm.add_argument("--layers", type=int, default=LAYERS)
     cm.add_argument("--prior", type=int, help="prefix-buffer size (default: context - chunk)")
-    am = sub.add_parser("add-mixed-tp4", help="add the mixed:B program to a B-row manifest")
+    am = sub.add_parser("add-mixed-tp4", help="add a mixed:b program (default b: USMITH_DECODE_B) to a manifest")
     am.add_argument("manifest")
     am.add_argument("chunk", type=int)
+    am.add_argument("--b", type=int, help="decode rows (default: USMITH_DECODE_B)")
     pd = sub.add_parser("add-decode-step-tp", help="add a decode:B fused step sharing the manifest's caches")
     pd.add_argument("manifest")
     pd.add_argument("b", type=int)
@@ -915,7 +937,7 @@ def main(argv=None):
         compile_mixed_tp4(a.out, a.chunk, a.layers, a.tp, a.prior)
     elif a.cmd == "add-mixed-tp4":
         mp = Path(a.manifest)
-        mp.write_text(json.dumps(add_mixed_tp4(json.loads(mp.read_text()), mp.parent, a.chunk), indent=1))
+        mp.write_text(json.dumps(add_mixed_tp4(json.loads(mp.read_text()), mp.parent, a.chunk, a.b), indent=1))
     elif a.cmd == "add-decode-step-tp":
         mp = Path(a.manifest)
         mp.write_text(json.dumps(add_decode_step_tp(json.loads(mp.read_text()), mp.parent, a.b, a.neff), indent=1))

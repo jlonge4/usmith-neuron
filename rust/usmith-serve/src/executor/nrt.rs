@@ -67,7 +67,7 @@ use super::pool::{Job, RankPool, each_rank, first_error};
 use super::slot_rows::{NEXT_TOKENS_DEC, SLOT_ROW_INPUTS, SlotRows};
 use super::staged::{self, InputCache, NEXT_TOKENS, Plan, ProgramSpec, Target};
 use super::{Executor, Phase, StepInputs};
-use crate::config::{Layout, MmSpec, ModelInfo};
+use crate::config::{Layout, MixedProgram, MmSpec, ModelInfo};
 use crate::mm::EncoderInputs;
 use crate::ple::PLE_ROWS;
 
@@ -644,8 +644,28 @@ fn load_program(
         })?;
         p.calls.push(ranks);
     }
-    if !p.acts[0].contains_key(NEXT_TOKENS) {
-        bail!("{key}: no call writes {NEXT_TOKENS}");
+    let out = p.acts[0]
+        .get(NEXT_TOKENS)
+        .with_context(|| format!("{key}: no call writes {NEXT_TOKENS}"))?;
+    if let Ok((phase, bucket)) = staged::parse_key(key) {
+        let elems = out.size / 4;
+        if let Some(dec) = p.acts[0].get(NEXT_TOKENS_DEC) {
+            if phase == Phase::Mixed && (elems < 1 || dec.size / 4 < bucket) {
+                bail!(
+                    "{key}: {NEXT_TOKENS} has {elems} i32s and {NEXT_TOKENS_DEC} has {}, need >= 1 and {bucket}",
+                    dec.size / 4
+                );
+            }
+        } else {
+            let need = match phase {
+                Phase::Mixed => bucket + 1,
+                Phase::Decode => bucket,
+                Phase::Prefill => 1,
+            };
+            if elems < need {
+                bail!("{key}: {NEXT_TOKENS} has {elems} i32s, need >= {need}");
+            }
+        }
     }
     Ok(p)
 }
@@ -810,6 +830,20 @@ impl NrtExecutor {
                 }
             }
         }
+        // one mixed program per `mixed:<b>` key; its chunk rows from paged_kv.chunk (else the manifest's)
+        let mut mixed_programs: Vec<MixedProgram> = Vec::new();
+        if let Some(mc) = m.mixed_chunk {
+            for ((ph, b), v) in &index {
+                if *ph != Phase::Mixed {
+                    continue;
+                }
+                let kvs: Vec<&staged::PagedKv> = v.iter().filter_map(|&i| plans[i].paged_kv.as_ref()).collect();
+                let chunk = kvs.iter().map(|kv| kv.chunk).find(|&c| c > 0).unwrap_or(mc);
+                let prior = kvs.iter().map(|kv| kv.prior).max();
+                mixed_programs.push(MixedProgram { b: *b, chunk, prior });
+            }
+            mixed_programs.sort_by_key(|p| p.b);
+        }
         let info = ModelInfo {
             layout: m.layout,
             decode_buckets: m.decode_buckets,
@@ -820,6 +854,7 @@ impl NrtExecutor {
             mixed_chunk: m.mixed_chunk,
             prefill_prior,
             mixed_prior,
+            mixed_programs,
             state_slots,
             ple,
             mm,
@@ -1015,8 +1050,8 @@ impl Executor for NrtExecutor {
             self.exec_ranks(ranks)
                 .with_context(|| format!("{}:{bucket} call {ci}", phase.as_str()))?;
         }
-        // Decode writes one token per row; a prefill NEFF may write only the last row's token (the engine
-        // uses out[0] for prefill), so read what the tensor holds, up to one token per row.
+        // Decode writes one token per row; prefill may write only the last row's token (the engine uses
+        // out[0]); a single-output mixed NEFF writes the chunk's token followed by `bucket` decode rows.
         let read = |t: &DevTensor, n: usize| -> Result<Vec<i32>> {
             let mut v = vec![0i32; n];
             let buf = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), n * 4) };
@@ -1031,7 +1066,7 @@ impl Executor for NrtExecutor {
             v.extend(read(dec, (dec.size / 4).min(bucket))?);
             v
         } else {
-            read(out, (out.size / 4).min(bucket))?
+            read(out, staged::next_token_count(phase, bucket, out.size / 4))?
         };
         if self.trace {
             let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1e6;

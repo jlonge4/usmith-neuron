@@ -44,7 +44,7 @@ use anyhow::{Result, bail};
 use serde::Serialize;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::config::{Layout, MmSpec};
+use crate::config::{Layout, MixedProgram, MmSpec};
 use crate::executor::{Executor, Phase, StepInputs};
 use crate::mm::MmPrompt;
 use crate::ple::Ple;
@@ -373,6 +373,9 @@ pub struct Engine {
     mixed_chunk: Option<usize>,
     prefill_prior: HashMap<usize, usize>,
     mixed_prior: Option<usize>,
+    /// Mixed programs by decode rows (sorted by `b`; [`Engine::with_mixed_programs`]). Empty: the single
+    /// program of `mixed_chunk` / `mixed_prior` at the largest decode bucket.
+    mixed_programs: Vec<MixedProgram>,
     pages: PageAllocator,
     /// Per-sequence state slots, for models that declare per-sequence state.
     states: Option<StateSlots>,
@@ -438,6 +441,7 @@ impl Engine {
             mixed_chunk: None,
             prefill_prior: HashMap::new(),
             mixed_prior: None,
+            mixed_programs: Vec::new(),
             waiting: VecDeque::new(),
             running: Vec::new(),
             next_rid: 0,
@@ -532,6 +536,35 @@ impl Engine {
             self.back_pad = true;
         }
         self
+    }
+
+    /// One mixed program per decode bucket that has one (`ModelInfo::mixed_programs`). A mixed step with
+    /// `n` decode rows runs the smallest program with `b >= n` (rows padded to its `b`) whose prefix buffer
+    /// holds the chunk start; with none, the step is a prefill step. Non-empty, this replaces the single
+    /// program of [`Engine::with_mixed`] / [`Engine::with_mixed_prior`].
+    pub fn with_mixed_programs(mut self, mut programs: Vec<MixedProgram>) -> Self {
+        programs.sort_by_key(|p| p.b);
+        if !programs.is_empty() {
+            self.back_pad = true;
+        }
+        self.mixed_programs = programs;
+        self
+    }
+
+    /// The mixed programs: per-b ones, else the single one at the largest decode bucket (if any).
+    fn mixed(&self) -> Vec<MixedProgram> {
+        if !self.mixed_programs.is_empty() {
+            return self.mixed_programs.clone();
+        }
+        let b = *self.decode_buckets.last().unwrap();
+        self.mixed_chunk
+            .map(|chunk| MixedProgram {
+                b,
+                chunk,
+                prior: self.mixed_prior,
+            })
+            .into_iter()
+            .collect()
     }
 
     // ------------------------------------------------------------ API
@@ -820,11 +853,11 @@ impl Engine {
         self.reap_closed();
         let t0 = Instant::now();
         // Continuous batching: decodes and the next prefill chunk in one step, while a slot is free.
-        if let Some(c) = self.mixed_chunk
+        if (self.mixed_chunk.is_some() || !self.mixed_programs.is_empty())
             && !self.waiting.is_empty()
             && !self.running.is_empty()
             && self.running.len() < self.max_running
-            && let Some(rec) = self.mixed_step(t0, c)?
+            && let Some(rec) = self.mixed_step(t0)?
         {
             return Ok(Some(rec));
         }
@@ -1068,18 +1101,17 @@ impl Engine {
         Ok(Some(self.record(rec)))
     }
 
-    /// One mixed step: every running request decodes one token (rows padded to the largest decode bucket)
-    /// and the oldest waiting prompt runs its next chunk of up to `c` tokens (back-padded). A prompt whose
-    /// last chunk ran joins `running` after the step, so it decodes from the next step on.
-    fn mixed_step(&mut self, t0: Instant, c: usize) -> Result<Option<StepRecord>> {
+    /// One mixed step: every running request decodes one token (rows padded to the mixed program's `b`: the
+    /// smallest `b` >= the running count) and the oldest waiting prompt runs its next chunk of up to that
+    /// program's `chunk` tokens (back-padded). A prompt whose last chunk ran joins `running` after the step,
+    /// so it decodes from the next step on.
+    fn mixed_step(&mut self, t0: Instant) -> Result<Option<StepRecord>> {
         let ps = self.lay.page_size;
         let mpp = self.lay.max_pages_per_seq;
-        let bmax = *self.decode_buckets.last().unwrap();
-        if self
-            .mixed_prior
-            .is_some_and(|p| self.waiting.front().unwrap().prefilled > p)
-        {
-            return Ok(None); // the mixed program cannot attend to this chunk's prefix: prefill_step takes it
+        let progs = self.mixed();
+        let start = self.waiting.front().unwrap().prefilled;
+        if !progs.iter().any(|p| p.admits(start)) {
+            return Ok(None); // no mixed program can attend to this chunk's prefix: prefill_step takes it
         }
         let mut batch: Vec<usize> = Vec::with_capacity(self.running.len());
         for (idx, r) in self.running.iter_mut().enumerate() {
@@ -1088,10 +1120,14 @@ impl Engine {
                 batch.push(idx);
             }
         }
+        // the smallest program that holds every decode row and the chunk's prefix; none: prefill_step
+        let Some(prog) = progs.iter().find(|p| p.b >= batch.len() && p.admits(start)) else {
+            return Ok(None);
+        };
+        let (bmax, c) = (prog.b, prog.chunk);
         let r = self.waiting.front_mut().unwrap();
-        let start = r.prefilled;
         let n = (r.prompt.len() - start).min(c);
-        if batch.is_empty() || batch.len() > bmax || !Self::ensure_pages(&mut self.pages, ps, r, start + n + 1) {
+        if batch.is_empty() || !Self::ensure_pages(&mut self.pages, ps, r, start + n + 1) {
             return Ok(None);
         }
         if !self.ensure_images()? {
@@ -1360,10 +1396,13 @@ mod tests {
                     std::iter::once(last).chain(c..c + bucket).collect()
                 }
             };
-            Ok(rows
+            let mut out: Vec<i32> = rows
                 .iter()
                 .map(|&k| (i.tokens[k] * 7 + i.positions[k] + 1) % 97)
-                .collect())
+                .collect();
+            let n = crate::executor::staged::next_token_count(phase, bucket, out.len());
+            out.truncate(n);
+            Ok(out)
         }
     }
 
@@ -1515,6 +1554,214 @@ mod tests {
             b.iter().map(|x| &x.1).collect::<Vec<_>>()
         );
         assert_eq!(e.free_pages(), 15);
+    }
+
+    /// Engine over `Fake` with 64 pages of 4 and the given mixed programs `(b, chunk)`.
+    fn per_b_engine(decode: Vec<usize>, mixed: &[(usize, usize)]) -> (Engine, Calls) {
+        let log = Arc::new(StdMutex::new(Vec::new()));
+        let lay = Layout {
+            page_size: 4,
+            num_pages: 64,
+            max_pages_per_seq: 8,
+        };
+        let progs = mixed
+            .iter()
+            .map(|&(b, chunk)| MixedProgram { b, chunk, prior: None })
+            .collect();
+        let e = Engine::new(Box::new(Fake { log: log.clone() }), lay, decode, vec![4], None, vec![])
+            .with_mixed_programs(progs);
+        (e, log)
+    }
+
+    /// Step until idle; (running count, mixed bucket) of every mixed step.
+    fn mixed_steps(e: &mut Engine, log: &Calls) -> Vec<(usize, usize)> {
+        let mut seen = Vec::new();
+        for _ in 0..1000 {
+            let n = e.running.len();
+            if e.step().unwrap().is_none() {
+                break;
+            }
+            let l = log.lock().unwrap();
+            let last = l.last().unwrap();
+            if last.0 == Phase::Mixed {
+                seen.push((n, last.1));
+            }
+        }
+        seen
+    }
+
+    /// Seven short prompts, submitted at once: each rides a mixed step next to the ones before it.
+    fn seven() -> Vec<(Vec<i32>, usize)> {
+        (0..7).map(|i| (vec![i + 1, i + 2], 9)).collect()
+    }
+
+    #[test]
+    fn mixed_steps_use_the_smallest_mixed_program_that_holds_the_running_rows() {
+        let (mut e, log) = per_b_engine(vec![1, 2, 4, 8], &[(4, 4), (8, 4)]);
+        let reqs = seven();
+        for (p, m) in &reqs {
+            e.submit(p.clone(), *m, true, None).unwrap();
+        }
+        let seen = mixed_steps(&mut e, &log);
+        assert_eq!(
+            seen,
+            (1..=6).map(|n| (n, if n <= 4 { 4 } else { 8 })).collect::<Vec<_>>()
+        );
+        assert!(seen.contains(&(3, 4)) && seen.contains(&(6, 8)));
+        // decode rows padded to the program's b, not to the largest decode bucket
+        for c in log.lock().unwrap().iter().filter(|c| c.0 == Phase::Mixed) {
+            assert_eq!(c.2.len(), 4 + c.1);
+        }
+        // same tokens as each request alone
+        let alone: Vec<Vec<i32>> = reqs
+            .iter()
+            .map(|(p, m)| {
+                let (mut f, _) = per_b_engine(vec![1, 2, 4, 8], &[]);
+                f.submit(p.clone(), *m, true, None).unwrap();
+                f.run_until_idle(1000).unwrap();
+                f.completed[0].1.clone()
+            })
+            .collect();
+        let mut want = alone.clone();
+        want.sort();
+        assert_eq!(sorted_outputs(&e), want);
+        assert_eq!(e.free_pages(), 63);
+    }
+
+    #[test]
+    fn more_running_rows_than_any_mixed_program_runs_a_prefill_step() {
+        let (mut e, log) = per_b_engine(vec![1, 2, 4, 8], &[(4, 4)]);
+        for (p, m) in &seven() {
+            e.submit(p.clone(), *m, true, None).unwrap();
+        }
+        let seen = mixed_steps(&mut e, &log);
+        assert_eq!(seen, (1..=4).map(|n| (n, 4)).collect::<Vec<_>>());
+        let l = log.lock().unwrap();
+        // prompts 6 and 7 (5 and 6 running) prefill alone
+        assert_eq!(l.iter().filter(|c| c.0 == Phase::Prefill).count(), 3);
+        assert_eq!(e.completed.len(), 7);
+    }
+
+    #[test]
+    fn one_per_b_program_at_the_largest_bucket_matches_the_single_mixed_program() {
+        let run = |e: Engine, log: Calls| {
+            let mut e = e;
+            for (p, m) in &seven() {
+                e.submit(p.clone(), *m, true, None).unwrap();
+            }
+            e.run_until_idle(1000).unwrap();
+            (log.lock().unwrap().clone(), sorted_outputs(&e))
+        };
+        let (a, la) = per_b_engine(vec![1, 2, 4, 8], &[(8, 4)]);
+        let (b, lb) = per_b_engine(vec![1, 2, 4, 8], &[]);
+        assert_eq!(run(a, la), run(b.with_mixed(Some(4)), lb));
+    }
+
+    #[test]
+    fn b16_per_b_mixed_runs_16_concurrent_requests_including_exact_bucket_fill() {
+        // Reproduces T041 (issue #34): with max_running=16 and mixed:8 + mixed:16, the 9th prompt arrives
+        // while 8 requests are running, so mixed:8 runs with batch.len()==8 and must read 9 next_tokens
+        // (1 chunk + 8 decode rows). Previously NrtExecutor::run capped the read at `bucket` (8), panicking
+        // at out[1 + 7] (index out of bounds: len 8, index 8).
+        let log = Arc::new(StdMutex::new(Vec::new()));
+        let lay = Layout {
+            page_size: 4,
+            num_pages: 256,
+            max_pages_per_seq: 8,
+        };
+        let progs = vec![
+            MixedProgram {
+                b: 8,
+                chunk: 4,
+                prior: None,
+            },
+            MixedProgram {
+                b: 16,
+                chunk: 4,
+                prior: None,
+            },
+        ];
+        let mut e = Engine::new(
+            Box::new(Fake { log: log.clone() }),
+            lay,
+            vec![1, 8, 16],
+            vec![4],
+            None,
+            vec![],
+        )
+        .with_mixed_programs(progs);
+        let reqs: Vec<(Vec<i32>, usize)> = (0..16).map(|i| (vec![i + 1, i + 2, i + 3], 20)).collect();
+        for (p, m) in &reqs {
+            e.submit(p.clone(), *m, true, None).unwrap();
+        }
+        let seen = mixed_steps(&mut e, &log);
+        assert_eq!(
+            seen,
+            (1..=15).map(|n| (n, if n <= 8 { 8 } else { 16 })).collect::<Vec<_>>()
+        );
+        assert!(seen.contains(&(8, 8)) && seen.contains(&(9, 16)) && seen.contains(&(15, 16)));
+        assert_eq!(e.completed.len(), 16);
+        let alone: Vec<Vec<i32>> = reqs
+            .iter()
+            .map(|(p, m)| {
+                let (mut f, _) = per_b_engine(vec![1, 8, 16], &[]);
+                f.submit(p.clone(), *m, true, None).unwrap();
+                f.run_until_idle(1000).unwrap();
+                f.completed[0].1.clone()
+            })
+            .collect();
+        assert_eq!(sorted_outputs(&e), alone);
+        assert_eq!(e.free_pages(), 255);
+    }
+
+    #[test]
+    fn max_running_16_matches_max_running_8_under_c8_concurrency() {
+        // Under closed-loop c=8 (at most 8 requests in flight), running.len() <= 7 whenever waiting is
+        // non-empty, so --max-running 8 and --max-running 16 must execute the exact same step sequence.
+        let reqs: Vec<(Vec<i32>, usize)> = (0..24).map(|i| (vec![i + 1, i + 2, i + 3, i + 4, i + 5], 12)).collect();
+        let run_c8 = |cap: usize| {
+            let log = Arc::new(StdMutex::new(Vec::new()));
+            let lay = Layout {
+                page_size: 4,
+                num_pages: 256,
+                max_pages_per_seq: 8,
+            };
+            let progs = vec![
+                MixedProgram {
+                    b: 8,
+                    chunk: 4,
+                    prior: None,
+                },
+                MixedProgram {
+                    b: 16,
+                    chunk: 4,
+                    prior: None,
+                },
+            ];
+            let mut e = Engine::new(
+                Box::new(Fake { log: log.clone() }),
+                lay,
+                vec![1, 8, 16],
+                vec![4],
+                Some(cap),
+                vec![],
+            )
+            .with_mixed_programs(progs);
+            let mut next = 0usize;
+            for _ in 0..5000 {
+                while next < reqs.len() && (e.running.len() + e.waiting.len()) < 8 {
+                    let (p, m) = &reqs[next];
+                    e.submit(p.clone(), *m, true, None).unwrap();
+                    next += 1;
+                }
+                if e.step().unwrap().is_none() {
+                    break;
+                }
+            }
+            assert_eq!(e.completed.len(), reqs.len());
+            (log.lock().unwrap().clone(), sorted_outputs(&e))
+        };
+        assert_eq!(run_c8(8), run_c8(16));
     }
 
     #[test]
