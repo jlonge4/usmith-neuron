@@ -23,7 +23,7 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
-from engines.deepseek_v4_1_flash.kernels.scope import nm
+from engines.deepseek_v4_1_flash.kernels.scope import into, nm
 
 P = 128
 KS = 8  # slots per token
@@ -202,20 +202,24 @@ def _expert_tile(xT, wgu, wd, scale, I: int, H: int, limit: float, tag, sg=None,
                       name=nm(f"{tag}_aT"))
     nisa.tensor_copy(dst=actT, src=tp)
     out = nl.ndarray((P, H), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{tag}_o"))
-    for h0 in range(0, H, 512):
-        ps = nl.ndarray((P, 512), dtype=nl.float32, buffer=nl.psum)
-        nisa.nc_matmul(dst=ps, stationary=actT, moving=wd[0:I, h0:h0 + 512], accumulate=False)
-        if sd is None:
-            nisa.tensor_copy(dst=out[0:P, h0:h0 + 512], src=ps)
-        else:
-            nisa.tensor_tensor(out[0:P, h0:h0 + 512], ps, sd[0:P, h0:h0 + 512], nl.multiply)
+    for g0 in range(0, H, 4 * 512):
+        blocks = [(h0, min(512, H - h0)) for h0 in range(g0, min(H, g0 + 4 * 512), 512)]
+        pss = [nl.ndarray((P, w), dtype=nl.float32, buffer=nl.psum) for _, w in blocks]
+        for (h0, w), ps in zip(blocks, pss):
+            nisa.nc_matmul(dst=ps, stationary=actT, moving=wd[0:I, h0:h0 + w], accumulate=False)
+        for (h0, w), ps in zip(blocks, pss):
+            if sd is None:
+                nisa.tensor_copy(dst=out[0:P, h0:h0 + w], src=ps)
+            else:
+                nisa.tensor_tensor(out[0:P, h0:h0 + w], ps, sd[0:P, h0:h0 + w], nl.multiply)
     return out
 
 
 @nki.jit
-def ds_experts_prefill(x, idx, wt, w13, w2, limit: float = 10.0, s13=None, s2=None):
+def ds_experts_prefill(x, idx, wt, w13, w2, limit: float = 10.0, s13=None, s2=None, out=None):
     """x [T, H] bf16 (post-norm), idx [T, K] int32, wt [T, K] fp32 (routing weights), w13 [E, H, 2I]
-    ([gate I | up I] per row), w2 [E, I, H] -> this rank's routed partial [T, H] fp32. T % 128 == 0.
+    ([gate I | up I] per row), w2 [E, I, H] -> this rank's routed partial [T, H] fp32, or written into
+    the caller's bf16 / fp32 ``out``. T % 128 == 0.
     s13 [E, 2I] / s2 [E, H] fp32 (optional): per-output-channel scales, applied to each matmul result."""
     T, H = x.shape
     K = idx.shape[1]
@@ -258,7 +262,7 @@ def ds_experts_prefill(x, idx, wt, w13, w2, limit: float = 10.0, s13=None, s2=No
         o = _expert_tile(xT, wgu, wd, aff_T[0:P, n:n + 1], I, H, limit, t, sg=sg, sd=sd)
         nisa.dma_copy(dst=routed.ap(pattern=[[H, P], [1, H]], offset=0, vector_offset=slot_T[0:P, n:n + 1],  # dma-lint: allowed
                                     indirect_dim=0), src=o, oob_mode=skip)
-    y = nl.ndarray((T, H), dtype=nl.float32, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
+    y = into(out, (T, H), out.dtype if out is not None and out.dtype in (nl.bfloat16, nl.float32) else nl.float32)
     for q in range(T // P):
         t = f"{tag}_s{q}"
         acc = nl.ndarray((P, H), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{t}_acc"))
@@ -267,5 +271,9 @@ def ds_experts_prefill(x, idx, wt, w13, w2, limit: float = 10.0, s13=None, s2=No
             rr = nl.ndarray((P, H), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{t}_rr{j}"))
             nisa.dma_copy(dst=rr, src=routed.ap(pattern=[[KS * H, P], [1, H]], offset=(q * P * KS + j) * H))  # dma-lint: allowed
             nisa.tensor_tensor(acc, acc, rr, nl.add)
+        if y.dtype != nl.float32:  # a bf16 program tensor: cast once in SBUF instead of an HBM copy after the kernel
+            ob = nl.ndarray((P, H), dtype=y.dtype, buffer=nl.sbuf, name=nm(f"{t}_accb"))
+            nisa.tensor_copy(dst=ob, src=acc)
+            acc = ob
         nisa.dma_copy(dst=y[q * P:(q + 1) * P, 0:H], src=acc)  # dma-lint: allowed
     return y

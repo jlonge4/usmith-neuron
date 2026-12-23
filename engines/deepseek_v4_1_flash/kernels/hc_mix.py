@@ -119,30 +119,29 @@ def ds_hc_mix(x, fnT, scale, base, iters: int = 20, hc_eps: float = 1e-6, norm_e
     nisa.dma_copy(dst=sc[0:pr, 2 * hc:MIX], src=scale.ap(pattern=[[0, pr], [0, hc * hc]], offset=2))
     bs = nl.ndarray((pr, MIX), dtype=nl.float32, buffer=nl.sbuf, name=nm("bs"))
     nisa.dma_copy(dst=bs, src=base.ap(pattern=[[0, pr], [1, MIX]], offset=0))
+    ones = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf, name=nm("one"))
+    nisa.memset(ones, 1.0)
     for r0 in range(0, n, P):
         tt = min(P, n - r0)
         g = f"r{r0}"
         # x^T: column b*T + t holds x[r0 + b, p*T + t]  (320 B contiguous per partition and row)
         xT = nl.ndarray((P, tt * T), dtype=x.dtype, buffer=nl.sbuf, name=nm(f"{g}_xT"))
         nisa.dma_copy(dst=xT, src=x.ap(pattern=[[T, P], [KD, tt], [1, T]], offset=r0 * KD))  # dma-lint: allowed
-        # row statistic: rsqrt(mean(x^2) + eps)
+        # row statistic: rsqrt(mean(x^2) + eps) from x^T in <= SMALL-row chunks so sq stays <= 20 KB/partition
+        # (reloading x as [128, 20480] fp32 + sq = 160 KB/partition overflows 192 KB SBUF and reads x twice)
         rs = nl.ndarray((tt, 1), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_rs"))
-        if tt <= SMALL:  # from x^T on all 128 partitions, then one matmul sums the partitions
-            sq = nl.ndarray((P, tt * T), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_sq"))
-            nisa.tensor_tensor(sq, xT, xT, nl.multiply)
-            part = nl.ndarray((P, tt), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_part"))
-            nisa.tensor_reduce(dst=part, op=nl.add, data=sq.ap(pattern=[[tt * T, P], [T, tt], [1, T]], offset=0), axis=2)
-            ones = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_one"))
-            nisa.memset(ones, 1.0)
-            pss = nl.ndarray((tt, 1), dtype=nl.float32, buffer=nl.psum, name=nm(f"{g}_pss"))
-            nisa.nc_matmul(dst=pss, stationary=part, moving=ones, is_moving_onezero=True, accumulate=False)
-            nisa.activation(rs, op=nl.rsqrt, data=pss, scale=1.0 / KD, bias=norm_eps)
-        else:  # rows on partitions
-            xr = nl.ndarray((tt, KD), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_xr"))
-            nisa.dma_copy(dst=xr, src=x.ap(pattern=[[KD, tt], [1, KD]], offset=r0 * KD))
-            sq = nl.ndarray((tt, KD), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_sq"))
-            nisa.activation_reduce(sq, op=nl.square, data=xr, reduce_op=nl.add, reduce_res=rs)
-            nisa.activation(rs, op=nl.rsqrt, data=rs, scale=1.0 / KD, bias=norm_eps)
+        part = nl.ndarray((P, tt), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_part"))
+        sb_w = min(SMALL, tt)
+        sq = nl.ndarray((P, sb_w * T), dtype=nl.float32, buffer=nl.sbuf, name=nm(f"{g}_sq"))
+        for b0 in range(0, tt, SMALL):
+            bb = min(SMALL, tt - b0)
+            xb = xT[0:P, b0 * T:(b0 + bb) * T]
+            nisa.tensor_tensor(sq[0:P, 0:bb * T], xb, xb, nl.multiply)
+            nisa.tensor_reduce(dst=part[0:P, b0:b0 + bb], op=nl.add,
+                               data=sq.ap(pattern=[[sb_w * T, P], [T, bb], [1, T]], offset=0), axis=2)
+        pss = nl.ndarray((tt, 1), dtype=nl.float32, buffer=nl.psum, name=nm(f"{g}_pss"))
+        nisa.nc_matmul(dst=pss, stationary=part, moving=ones, is_moving_onezero=True, accumulate=False)
+        nisa.activation(rs, op=nl.rsqrt, data=pss, scale=1.0 / KD, bias=norm_eps)
         if fnT.dtype != x.dtype:
             xc = nl.ndarray((P, tt * T), dtype=fnT.dtype, buffer=nl.sbuf, name=nm(f"{g}_xTc"))
             nisa.tensor_copy(dst=xc, src=xT)

@@ -74,22 +74,27 @@ def ds_linear(x, w, out=None):
     if n <= P:
         _linear_rows(x, w, out, n, K, N, Pk, J)
         return out
-    for c0 in range(0, N, NB):
-        cb = min(NB, N - c0)
-        wb = nl.ndarray((Pk, J, cb), dtype=w.dtype, buffer=nl.sbuf, name=nm(f"w{c0}"))
-        nisa.dma_copy(dst=wb, src=w.ap(pattern=[[J * N, Pk], [N, J], [1, cb]], offset=c0))  # dma-lint: allowed
+    isz = 1 if w.dtype != nl.bfloat16 and w.dtype != nl.float16 else 2
+    bg = max(1, min(GB, WMAX // (J * NB * isz)))
+    for g0 in range(0, N, bg * NB):
+        gw = min(bg * NB, N - g0)
+        blocks = [(b0, min(NB, gw - b0)) for b0 in range(0, gw, NB)]
+        wb = nl.ndarray((Pk, J, gw), dtype=w.dtype, buffer=nl.sbuf, name=nm(f"w{g0}"))
+        nisa.dma_copy(dst=wb, src=w.ap(pattern=[[J * N, Pk], [N, J], [1, gw]], offset=g0))  # dma-lint: allowed
         for r0 in range(0, n, P):
             tt = min(P, n - r0)
-            g = f"c{c0}r{r0}"
+            g = f"c{g0}r{r0}"
             xT = nl.ndarray((Pk, tt * J), dtype=x.dtype, buffer=nl.sbuf, name=nm(f"{g}_xT"))
             nisa.dma_copy(dst=xT, src=x.ap(pattern=[[J, Pk], [K, tt], [1, J]], offset=r0 * K))  # dma-lint: allowed
-            ps = nl.ndarray((tt, cb), dtype=nl.float32, buffer=nl.psum, name=nm(f"{g}_ps"))
+            ps = [nl.ndarray((tt, cb), dtype=nl.float32, buffer=nl.psum, name=nm(f"{g}b{b0}_ps")) for b0, cb in blocks]
             for j in range(J):
-                nisa.nc_matmul(dst=ps, stationary=xT.ap(pattern=[[tt * J, Pk], [J, tt]], offset=j),
-                               moving=wb[0:Pk, j, 0:cb], accumulate=j > 0)
-            y = nl.ndarray((tt, cb), dtype=nl.bfloat16, buffer=nl.sbuf, name=nm(f"{g}_y"))
-            nisa.tensor_copy(dst=y, src=ps)
-            nisa.dma_copy(dst=out[r0:r0 + tt, c0:c0 + cb], src=y)  # dma-lint: allowed
+                st = xT.ap(pattern=[[tt * J, Pk], [J, tt]], offset=j)
+                for (b0, cb), pb in zip(blocks, ps):
+                    nisa.nc_matmul(dst=pb, stationary=st, moving=wb[0:Pk, j, b0:b0 + cb], accumulate=j > 0)
+            y = nl.ndarray((tt, gw), dtype=nl.bfloat16, buffer=nl.sbuf, name=nm(f"{g}_y"))
+            for (b0, cb), pb in zip(blocks, ps):
+                nisa.tensor_copy(dst=y[0:tt, b0:b0 + cb], src=pb)
+            nisa.dma_copy(dst=out[r0:r0 + tt, g0:g0 + gw], src=y)  # dma-lint: allowed
     return out
 
 
