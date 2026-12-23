@@ -1,0 +1,231 @@
+name: Hardware Kernel Correctness (trn2.3xlarge Spot)
+
+on:
+  pull_request:
+    types: [labeled, synchronize, reopened]
+  push:
+    branches: [main]
+    paths:
+      - "engines/**/kernels/**"
+      - "engines/conftest.py"
+      - "scripts/run_hw_kernels.py"
+  workflow_dispatch:
+    inputs:
+      engines:
+        description: "Engines to test (auto | all | comma-separated: deepseek,qwen36,qwen4)"
+        required: true
+        default: "all"
+        type: string
+      market_type:
+        description: "EC2 purchasing option (spot recommended; on-demand fallback if Spot has no capacity)"
+        required: true
+        default: "spot"
+        type: choice
+        options:
+          - spot
+          - on-demand
+      compile_smoke:
+        description: "Also compile 1-layer NEFF smoke test(s) with neuronx-cc"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: hw-kernels-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  detect-changes:
+    name: Plan Hardware Run
+    runs-on: ubuntu-latest
+    # For PRs, only run when explicitly opted in via the `hw-test` label (and never on untrusted forks).
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'push' ||
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       contains(github.event.pull_request.labels.*.name, 'hw-test'))
+    outputs:
+      run: ${{ steps.plan.outputs.run }}
+      engines: ${{ steps.plan.outputs.engines }}
+      market_type: ${{ steps.plan.outputs.market_type }}
+      compile_smoke: ${{ steps.plan.outputs.compile_smoke }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine engines and verify AWS runner configuration
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ENGINES: ${{ inputs.engines || 'auto' }}
+          INPUT_MARKET: ${{ inputs.market_type || 'spot' }}
+          INPUT_SMOKE: ${{ inputs.compile_smoke == false && 'false' || 'true' }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+          AWS_ROLE: ${{ vars.AWS_HW_CI_ROLE_ARN }}
+          TRN2_AMI: ${{ vars.TRN2_AMI_ID }}
+          TRN2_SUBNET: ${{ vars.TRN2_SUBNET_ID }}
+          TRN2_SG: ${{ vars.TRN2_SECURITY_GROUP_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "$AWS_ROLE" ] || [ -z "$TRN2_AMI" ] || [ -z "$TRN2_SUBNET" ] || [ -z "$TRN2_SG" ]; then
+            echo "::notice::trn2.3xlarge runner variables (AWS_HW_CI_ROLE_ARN, TRN2_AMI_ID, TRN2_SUBNET_ID, TRN2_SECURITY_GROUP_ID) are not configured yet; skipping EC2 launch. See docs/hw_ci_trn2.md."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_ENGINES" != "auto" ]; then
+            ENGINES="$INPUT_ENGINES"
+          else
+            if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
+              ENGINES="all"
+            else
+              ENGINES="$(python3 scripts/run_hw_kernels.py --engines auto --base "$BASE_SHA" --head "$HEAD_SHA" --list-only)"
+            fi
+          fi
+
+          if [ -z "$ENGINES" ]; then
+            echo "No engine kernel changes detected; skipping trn2.3xlarge launch."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Planned engines: $ENGINES (market=$INPUT_MARKET, compile_smoke=$INPUT_SMOKE)"
+          echo "run=true" >> "$GITHUB_OUTPUT"
+          echo "engines=$ENGINES" >> "$GITHUB_OUTPUT"
+          echo "market_type=$INPUT_MARKET" >> "$GITHUB_OUTPUT"
+          echo "compile_smoke=$INPUT_SMOKE" >> "$GITHUB_OUTPUT"
+
+  start-runner:
+    name: Launch Ephemeral trn2.3xlarge
+    needs: detect-changes
+    if: needs.detect-changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      label: ${{ steps.start-ec2.outputs.label }}
+      ec2-instance-id: ${{ steps.start-ec2.outputs.ec2-instance-id }}
+    steps:
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_HW_CI_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_HW_CI_REGION || 'sa-east-1' }}
+
+      - name: Start ephemeral trn2.3xlarge EC2 runner
+        id: start-ec2
+        uses: machulav/ec2-github-runner@v2
+        with:
+          mode: start
+          github-token: ${{ secrets.GH_RUNNER_PAT }}
+          ec2-image-id: ${{ vars.TRN2_AMI_ID }}
+          ec2-instance-type: trn2.3xlarge
+          subnet-id: ${{ vars.TRN2_SUBNET_ID }}
+          security-group-id: ${{ vars.TRN2_SECURITY_GROUP_ID }}
+          iam-role-name: ${{ vars.TRN2_IAM_INSTANCE_PROFILE || '' }}
+          market-type: ${{ needs.detect-changes.outputs.market_type == 'spot' && 'spot' || '' }}
+          use-jit: true
+          run-runner-as-user: ubuntu
+          # Hardware fail-safe: instance powers itself off after 45 min even if teardown is interrupted.
+          pre-runner-script: |
+            sudo shutdown -P +45 "usmith-hw-ci hard cost-cap fail-safe" || true
+          aws-resource-tags: >-
+            [
+              {"Key": "Name", "Value": "usmith-hw-ci-${{ github.run_id }}"},
+              {"Key": "Purpose", "Value": "usmith-hw-ci"},
+              {"Key": "Repo", "Value": "${{ github.repository }}"},
+              {"Key": "RunId", "Value": "${{ github.run_id }}"}
+            ]
+
+  run-kernels:
+    name: Run Trn2 Kernel Correctness (${{ needs.detect-changes.outputs.engines }})
+    needs: [detect-changes, start-runner]
+    if: needs.detect-changes.outputs.run == 'true'
+    runs-on: ${{ needs.start-runner.outputs.label }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify Neuron device and run hardware kernel correctness tests
+        env:
+          TRN2_NEURON_VENV: ${{ vars.TRN2_NEURON_VENV }}
+          ENGINES: ${{ needs.detect-changes.outputs.engines }}
+          COMPILE_SMOKE: ${{ needs.detect-changes.outputs.compile_smoke }}
+        run: |
+          set -euo pipefail
+          if [ -n "${TRN2_NEURON_VENV:-}" ]; then
+            VENV_PY="$TRN2_NEURON_VENV/bin/python"
+          else
+            VENV_DIR="$(ls -d /opt/aws_neuronx_venv_pytorch_* 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [ -z "$VENV_DIR" ]; then
+              echo "::error::Could not locate Neuron PyTorch venv. Set TRN2_NEURON_VENV repo variable."
+              exit 1
+            fi
+            VENV_PY="$VENV_DIR/bin/python"
+          fi
+          echo "Using Neuron Python: $VENV_PY"
+          neuron-ls || true
+
+          "$VENV_PY" -m pip install --no-build-isolation --no-deps -e .
+          SMOKE_FLAG=""
+          if [ "$COMPILE_SMOKE" = "true" ]; then
+            SMOKE_FLAG="--compile-smoke"
+          fi
+          "$VENV_PY" scripts/run_hw_kernels.py \
+            --engines "$ENGINES" \
+            --device \
+            $SMOKE_FLAG \
+            --junit-dir hw-junit \
+            --artifacts-dir hw-neff-artifacts
+
+      - name: Upload JUnit XML results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trn2-kernel-junit-${{ github.run_id }}
+          path: hw-junit/*.xml
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload failing NEFF compiler artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trn2-kernel-neffs-${{ github.run_id }}
+          path: hw-neff-artifacts
+          if-no-files-found: ignore
+          retention-days: 7
+
+  stop-runner:
+    name: Terminate Ephemeral trn2.3xlarge
+    needs: [start-runner, run-kernels]
+    if: always() && needs.start-runner.outputs.ec2-instance-id != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_HW_CI_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_HW_CI_REGION || 'sa-east-1' }}
+
+      - name: Stop and deregister EC2 runner
+        uses: machulav/ec2-github-runner@v2
+        with:
+          mode: stop
+          github-token: ${{ secrets.GH_RUNNER_PAT }}
+          label: ${{ needs.start-runner.outputs.label }}
+          ec2-instance-id: ${{ needs.start-runner.outputs.ec2-instance-id }}
+
+      - name: Verify EC2 instance termination (belt-and-suspenders)
+        if: always()
+        env:
+          INSTANCE_ID: ${{ needs.start-runner.outputs.ec2-instance-id }}
+        run: |
+          aws ec2 terminate-instances --instance-ids "$INSTANCE_ID" || true
