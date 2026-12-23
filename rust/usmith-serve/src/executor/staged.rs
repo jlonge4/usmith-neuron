@@ -158,6 +158,17 @@ pub const DERIVED_INPUTS: [&str; 16] = [
 
 pub const NEXT_TOKENS: &str = "next_tokens";
 
+/// How many i32 tokens to read from a single `next_tokens` output tensor of `tensor_elems`
+/// elements. Decode writes one token per row (`bucket`); prefill may write only the last row's
+/// token (`1`); mixed writes the chunk's token followed by `bucket` decode tokens (`bucket + 1`).
+pub fn next_token_count(phase: Phase, bucket: usize, tensor_elems: usize) -> usize {
+    let cap = match phase {
+        Phase::Mixed => bucket + 1,
+        Phase::Decode | Phase::Prefill => bucket,
+    };
+    tensor_elems.min(cap)
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct PagedKv {
     pub heads: usize,
@@ -931,5 +942,16 @@ mod tests {
             .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
             .collect();
         assert_eq!(ints, vec![3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn next_token_count_reads_chunk_plus_decode_rows_for_mixed() {
+        assert_eq!(next_token_count(Phase::Decode, 8, 8), 8);
+        assert_eq!(next_token_count(Phase::Decode, 16, 16), 16);
+        assert_eq!(next_token_count(Phase::Prefill, 1024, 1), 1);
+        // Mixed single-output NEFFs hold [chunk_tok, dec_0..dec_{b-1}] = b + 1 elements.
+        assert_eq!(next_token_count(Phase::Mixed, 8, 9), 9);
+        assert_eq!(next_token_count(Phase::Mixed, 16, 17), 17);
+        assert_eq!(next_token_count(Phase::Mixed, 8, 12), 9);
     }
 }

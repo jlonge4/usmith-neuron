@@ -1396,10 +1396,13 @@ mod tests {
                     std::iter::once(last).chain(c..c + bucket).collect()
                 }
             };
-            Ok(rows
+            let mut out: Vec<i32> = rows
                 .iter()
                 .map(|&k| (i.tokens[k] * 7 + i.positions[k] + 1) % 97)
-                .collect())
+                .collect();
+            let n = crate::executor::staged::next_token_count(phase, bucket, out.len());
+            out.truncate(n);
+            Ok(out)
         }
     }
 
@@ -1652,6 +1655,113 @@ mod tests {
         let (a, la) = per_b_engine(vec![1, 2, 4, 8], &[(8, 4)]);
         let (b, lb) = per_b_engine(vec![1, 2, 4, 8], &[]);
         assert_eq!(run(a, la), run(b.with_mixed(Some(4)), lb));
+    }
+
+    #[test]
+    fn b16_per_b_mixed_runs_16_concurrent_requests_including_exact_bucket_fill() {
+        // Reproduces T041 (issue #34): with max_running=16 and mixed:8 + mixed:16, the 9th prompt arrives
+        // while 8 requests are running, so mixed:8 runs with batch.len()==8 and must read 9 next_tokens
+        // (1 chunk + 8 decode rows). Previously NrtExecutor::run capped the read at `bucket` (8), panicking
+        // at out[1 + 7] (index out of bounds: len 8, index 8).
+        let log = Arc::new(StdMutex::new(Vec::new()));
+        let lay = Layout {
+            page_size: 4,
+            num_pages: 256,
+            max_pages_per_seq: 8,
+        };
+        let progs = vec![
+            MixedProgram {
+                b: 8,
+                chunk: 4,
+                prior: None,
+            },
+            MixedProgram {
+                b: 16,
+                chunk: 4,
+                prior: None,
+            },
+        ];
+        let mut e = Engine::new(
+            Box::new(Fake { log: log.clone() }),
+            lay,
+            vec![1, 8, 16],
+            vec![4],
+            None,
+            vec![],
+        )
+        .with_mixed_programs(progs);
+        let reqs: Vec<(Vec<i32>, usize)> = (0..16).map(|i| (vec![i + 1, i + 2, i + 3], 20)).collect();
+        for (p, m) in &reqs {
+            e.submit(p.clone(), *m, true, None).unwrap();
+        }
+        let seen = mixed_steps(&mut e, &log);
+        assert_eq!(
+            seen,
+            (1..=15).map(|n| (n, if n <= 8 { 8 } else { 16 })).collect::<Vec<_>>()
+        );
+        assert!(seen.contains(&(8, 8)) && seen.contains(&(9, 16)) && seen.contains(&(15, 16)));
+        assert_eq!(e.completed.len(), 16);
+        let alone: Vec<Vec<i32>> = reqs
+            .iter()
+            .map(|(p, m)| {
+                let (mut f, _) = per_b_engine(vec![1, 8, 16], &[]);
+                f.submit(p.clone(), *m, true, None).unwrap();
+                f.run_until_idle(1000).unwrap();
+                f.completed[0].1.clone()
+            })
+            .collect();
+        assert_eq!(sorted_outputs(&e), alone);
+        assert_eq!(e.free_pages(), 255);
+    }
+
+    #[test]
+    fn max_running_16_matches_max_running_8_under_c8_concurrency() {
+        // Under closed-loop c=8 (at most 8 requests in flight), running.len() <= 7 whenever waiting is
+        // non-empty, so --max-running 8 and --max-running 16 must execute the exact same step sequence.
+        let reqs: Vec<(Vec<i32>, usize)> = (0..24).map(|i| (vec![i + 1, i + 2, i + 3, i + 4, i + 5], 12)).collect();
+        let run_c8 = |cap: usize| {
+            let log = Arc::new(StdMutex::new(Vec::new()));
+            let lay = Layout {
+                page_size: 4,
+                num_pages: 256,
+                max_pages_per_seq: 8,
+            };
+            let progs = vec![
+                MixedProgram {
+                    b: 8,
+                    chunk: 4,
+                    prior: None,
+                },
+                MixedProgram {
+                    b: 16,
+                    chunk: 4,
+                    prior: None,
+                },
+            ];
+            let mut e = Engine::new(
+                Box::new(Fake { log: log.clone() }),
+                lay,
+                vec![1, 8, 16],
+                vec![4],
+                Some(cap),
+                vec![],
+            )
+            .with_mixed_programs(progs);
+            let mut next = 0usize;
+            for _ in 0..5000 {
+                while next < reqs.len() && (e.running.len() + e.waiting.len()) < 8 {
+                    let (p, m) = &reqs[next];
+                    e.submit(p.clone(), *m, true, None).unwrap();
+                    next += 1;
+                }
+                if e.step().unwrap().is_none() {
+                    break;
+                }
+            }
+            assert_eq!(e.completed.len(), reqs.len());
+            (log.lock().unwrap().clone(), sorted_outputs(&e))
+        };
+        assert_eq!(run_c8(8), run_c8(16));
     }
 
     #[test]

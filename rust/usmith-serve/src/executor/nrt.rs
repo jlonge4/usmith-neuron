@@ -644,8 +644,28 @@ fn load_program(
         })?;
         p.calls.push(ranks);
     }
-    if !p.acts[0].contains_key(NEXT_TOKENS) {
-        bail!("{key}: no call writes {NEXT_TOKENS}");
+    let out = p.acts[0]
+        .get(NEXT_TOKENS)
+        .with_context(|| format!("{key}: no call writes {NEXT_TOKENS}"))?;
+    if let Ok((phase, bucket)) = staged::parse_key(key) {
+        let elems = out.size / 4;
+        if let Some(dec) = p.acts[0].get(NEXT_TOKENS_DEC) {
+            if phase == Phase::Mixed && (elems < 1 || dec.size / 4 < bucket) {
+                bail!(
+                    "{key}: {NEXT_TOKENS} has {elems} i32s and {NEXT_TOKENS_DEC} has {}, need >= 1 and {bucket}",
+                    dec.size / 4
+                );
+            }
+        } else {
+            let need = match phase {
+                Phase::Mixed => bucket + 1,
+                Phase::Decode => bucket,
+                Phase::Prefill => 1,
+            };
+            if elems < need {
+                bail!("{key}: {NEXT_TOKENS} has {elems} i32s, need >= {need}");
+            }
+        }
     }
     Ok(p)
 }
@@ -1030,8 +1050,8 @@ impl Executor for NrtExecutor {
             self.exec_ranks(ranks)
                 .with_context(|| format!("{}:{bucket} call {ci}", phase.as_str()))?;
         }
-        // Decode writes one token per row; a prefill NEFF may write only the last row's token (the engine
-        // uses out[0] for prefill), so read what the tensor holds, up to one token per row.
+        // Decode writes one token per row; prefill may write only the last row's token (the engine uses
+        // out[0]); a single-output mixed NEFF writes the chunk's token followed by `bucket` decode rows.
         let read = |t: &DevTensor, n: usize| -> Result<Vec<i32>> {
             let mut v = vec![0i32; n];
             let buf = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), n * 4) };
@@ -1046,7 +1066,7 @@ impl Executor for NrtExecutor {
             v.extend(read(dec, (dec.size / 4).min(bucket))?);
             v
         } else {
-            read(out, (out.size / 4).min(bucket))?
+            read(out, staged::next_token_count(phase, bucket, out.size / 4))?
         };
         if self.trace {
             let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1e6;
