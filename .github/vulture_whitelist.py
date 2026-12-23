@@ -104,3 +104,11 @@ _.index_source_of  # type: ignore[name-defined]
 _compile_instead_of_simulate  # type: ignore[name-defined]
 FP8_LINEARS  # type: ignore[name-defined]
 FP8DR_LINEARS  # type: ignore[name-defined]
+
+# Batch consistency (issue #39): CLI helper called from scripts/batch_consistency.py and stdlib
+# BaseHTTPRequestHandler overrides in tests/test_batch_consistency.py.
+hf_margins_at_divergences  # type: ignore[name-defined]
+do_GET  # type: ignore[name-defined]
+do_POST  # type: ignore[name-defined]
+log_message  # type: ignore[name-defined]
+
