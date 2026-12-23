@@ -3,6 +3,20 @@
 Numbers from earlier builds, moved out of the README. The newest results are in the README; the reason for
 each change is in `tactics.jsonl` (`usmith tactic show`) and the details in `STATUS.md`.
 
+## 2026-12-22 No-regression matrix; mixed-step SBUF MLP all-reduce kept; C=496 and B=16 not kept
+
+Bench matrix on one trn2.3xlarge (ISL 1024 / OSL 512 at c = 1, 4, 8, 16 and ISL 3500 c = 1, `vllm bench serve` 0.32,
+32 to 64 prompts per level, 3 repeats): `bench/mx_20261222/`. Run-to-run spread <= 1% on tok/s and TTFT p90.
+
+* T040 kept: the mixed step's MLP all-reduce runs on one SBUF tile over all 520 rows and adds the residual in SBUF.
+  mixed:8 48.85 -> 48.47 ms; ITL p99 c8/c16 51.1 -> 50.3 ms; TTFT p90 c4 153.9 -> 151.6 ms; no point worse than the
+  spread; outputs bit-exact in a 2-layer device A/B; forced gate 0.9927 (unchanged).
+* T038 dropped: C=496 (504 rows in 4 MLP tiles) is 30-110 us slower than C=512 per 2 layers.
+* T039 dropped: the attention all-reduce in SBUF is 96 us slower per 2 layers (row-block stores back to HBM).
+* T041 inconclusive: B=16 (decode:16 15.6 ms, mixed:16 52.5 ms) crashes the server at c=16 (mixed:16 output buffer
+  sized for 9 tokens) and raises c=8 TTFT p90 to 207 ms with 16 slots. With 8 slots the KV_SEQS=16 build equals main.
+* Batch check (8 short prompts together vs alone): 2 of 8 differ on main and on T040 (same prompts).
+
 ## 2026-12-12 512-token mixed chunk (T037)
 
 Same engine and box, c=8, ISL 1024 / OSL 512, 300 s per run.

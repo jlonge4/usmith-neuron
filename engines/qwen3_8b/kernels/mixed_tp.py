@@ -13,6 +13,8 @@ Inputs follow the engine's mixed step: tokens / positions / positions_f32 / kv_r
 block_tables [B, HKV, pages] for the decode rows, prior_rows / prior_len / last_row for the chunk.
 """
 
+import os
+
 import nki.collectives as ncc
 import nki.isa as nisa
 import nki.language as nl
@@ -21,6 +23,11 @@ from engines.qwen3_8b.kernels import prefill_tp4 as P
 from engines.qwen3_8b.kernels import step as S
 
 B = S.B  # decode rows: the build's USMITH_DECODE_B
+# USMITH_MIXED_SBUF=1 (issue #37): both all-reduces on one SBUF tile over all R = C + B rows ([128, T * H],
+# row r at partition r % 128, column block r // 128), read straight from the attention / MLP outputs (no
+# private copy, no shared-HBM destination); the MLP all-reduce adds the residual in SBUF and stores h once.
+MIXED_SBUF = os.environ.get("USMITH_MIXED_SBUF", "mlp")  # mlp (default, T040): MLP all-reduce + residual in SBUF; 0 off; 1 both; attn only (T039, slower)
+SBUF_ATTN, SBUF_MLP = MIXED_SBUF in ("1", "attn"), MIXED_SBUF in ("1", "mlp")
 
 
 def _copy_rows(src, r0, n, name, shape=None):
@@ -32,6 +39,47 @@ def _copy_rows(src, r0, n, name, shape=None):
     dst = nl.ndarray((n, w), dtype=src.dtype, buffer=nl.hbm, name=name)
     nisa.dma_copy(dst=dst, src=flat[r0 : r0 + n, 0:w])
     return dst.reshape(shape) if shape else dst
+
+
+def _rows_to_sbuf(srcs, R, H, name):
+    """Load row blocks (src [n, H] HBM tensors, in order, covering R rows) into one [128, T * H] SBUF tile.
+    Rows past R are zero."""
+    T = (R + 127) // 128
+    sb = nl.ndarray((128, T * H), dtype=srcs[0].dtype, buffer=nl.sbuf, name=f"{name}_in")
+    if R % 128:
+        nisa.memset(dst=sb[0:128, (T - 1) * H : T * H], value=0.0)
+    r = 0
+    for src in srcs:
+        n_src, s0 = src.shape[0], 0
+        while s0 < n_src:  # split at 128-row boundaries
+            t, p = r // 128, r % 128
+            n = min(128 - p, n_src - s0)
+            nisa.dma_copy(dst=sb[p : p + n, t * H : (t + 1) * H], src=src[s0 : s0 + n, 0:H])
+            r, s0 = r + n, s0 + n
+    return sb
+
+
+def _ar_sbuf(srcs, R, H, group, name):
+    """Sum the R rows of `srcs` across ranks in SBUF; returns the [128, T * H] SBUF sum."""
+    sb = _rows_to_sbuf(srcs, R, H, name)
+    out = nl.ndarray(sb.shape, dtype=sb.dtype, buffer=nl.sbuf, name=f"{name}_out")
+    ncc.all_reduce(srcs=[sb], dsts=[out], replica_group=group, op=nl.add)
+    return out
+
+
+def _sbuf_to_rows(sb, R, H, dtype, name, add=None):
+    """Store an [128, T * H] SBUF row tile as [R, H] private HBM, plus `add` ([R, H] HBM) if given."""
+    dst = nl.ndarray((R, H), dtype=dtype, buffer=nl.hbm, name=name)
+    for t in range((R + 127) // 128):
+        n = min(128, R - t * 128)
+        for c in range(0, H, 512):
+            v = sb[0:n, t * H + c : t * H + c + 512]
+            if add is not None:
+                v = nl.add(nl.load(add[t * 128 : t * 128 + n, c : c + 512]), v)
+                nl.store(dst[t * 128 : t * 128 + n, c : c + 512], value=v)
+            else:
+                nisa.dma_copy(dst=dst[t * 128 : t * 128 + n, c : c + 512], src=v)
+    return dst
 
 
 def _decode_attention(i, hd, pos_d, cos_d, sin_d, block_tables, mask, kv_rows_d, ln1, wqkv, q_norm, k_norm,
@@ -68,10 +116,14 @@ def _layer(i, h, cp, sp, kv_rows, prior, pos_d, cos_d, sin_d, block_tables, mask
     oc = P.chunk_attention(i, hc, cp, sp, kv_rows, None, ln1, wqkv, q_norm, k_norm, wo, kc, vc, prior)
     od = _decode_attention(i, hd, pos_d, cos_d, sin_d, block_tables, mask, kv_rows_d, ln1, wqkv, q_norm, k_norm,
                            wo, kc, vc)
-    o = nl.ndarray((R, H), dtype=h.dtype, buffer=nl.hbm, name=f"o_all{i}")
-    nisa.dma_copy(dst=o[0:C, 0:H], src=oc.reshape((C, H)))
-    nisa.dma_copy(dst=o[C:R, 0:H], src=od)
-    a_total = P.all_reduce(o.reshape((1, R, H)), group, f"a_total{i}")
+    if SBUF_ATTN:
+        a_sb = _ar_sbuf([oc.reshape((C, H)), od], R, H, group, f"a_sb{i}")
+        a_total = _sbuf_to_rows(a_sb, R, H, h.dtype, f"a_total{i}").reshape((1, R, H))
+    else:
+        o = nl.ndarray((R, H), dtype=h.dtype, buffer=nl.hbm, name=f"o_all{i}")
+        nisa.dma_copy(dst=o[0:C, 0:H], src=oc.reshape((C, H)))
+        nisa.dma_copy(dst=o[C:R, 0:H], src=od)
+        a_total = P.all_reduce(o.reshape((1, R, H)), group, f"a_total{i}")
     sbm = P.SbufManager(0, 200 * 1024)
     sbm.set_name_prefix(f"mlp{i}_")
     with P._private_shared_hbm():
@@ -80,6 +132,9 @@ def _layer(i, h, cp, sp, kv_rows, prior, pos_d, cos_d, sin_d, block_tables, mask
             fused_add_tensor=h.reshape((1, R, H)), store_fused_add_result=True,
             normalization_type=P.M.NormType.RMS_NORM, eps=P.EPS, sbm=sbm,
         )
+    if SBUF_MLP:
+        m_sb = _ar_sbuf([mo.reshape((R, H))], R, H, group, f"mo_sb{i}")
+        return _sbuf_to_rows(m_sb, R, H, h.dtype, f"h{i}", add=h1.reshape((R, H)))
     mo_total = P.all_reduce(P.priv(mo, f"mo_priv{i}"), group, f"mo_total{i}")
     hn = nl.ndarray((R, H), dtype=h.dtype, buffer=nl.hbm, name=f"h{i}")
     r = 0
