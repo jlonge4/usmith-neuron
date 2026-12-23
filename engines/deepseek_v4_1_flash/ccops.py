@@ -19,8 +19,16 @@ def program_ccops(phase: str, bucket, opts: str = DEFAULT_OPTS, layers=None) -> 
     return ccops_of(p)
 
 
+def segment_ccops(phase: str, bucket, opts: str = DEFAULT_OPTS, rule: str = "index",
+                  layers=None) -> list[tuple[int, list[int], list[CcOp]]]:
+    """Per unique segment group of ``segments.plan``: ``(group_id, layers, ccops)``."""
+    from engines.deepseek_v4_1_flash import segments
+    _, parts, gs, _ = segments.plan(phase, str(bucket), layers, opts, rule, 0)
+    return [(g, parts[ks[0]].meta["layers"], ccops_of(parts[ks[0]])) for g, ks in enumerate(gs)]
+
+
 def ccops_of(p) -> list[CcOp]:
-    from engines.deepseek_v4_1_flash.kernels.collectives import ag_plan, ar_plan
+    from engines.deepseek_v4_1_flash.collective_plans import ag_plan, ar_plan
     out = []
     for nd in p.nodes:
         if nd.kernel not in ("all_reduce", "all_gather") and ("all_" in nd.kernel or "scatter" in nd.kernel):

@@ -37,7 +37,7 @@ B8 harness fixes for layers 2+3 / 14+15 are in 30e6eda (CHANGELOG). Rerun on the
 |---|---|---|
 | decode B1 | 2.571 / 3.41 ms | 3.463 ms |
 | decode B32 | 8.77 / 10.85 ms | 9.98 ms |
-| prefill C2048 | 39.14 ms | 39.1 ms |
+| prefill C128 / C1024 / C2048 | 14.9 / 16.0 (21.2 nccom) / 39.1 ms | 15.6 / 17.0 / 39.1 ms |
 
 - Memory: the T008 export is 17.9 GB per rank (1004 tensors). The fp8 plan is 53.2 GiB per chip (T002).
 
@@ -86,11 +86,11 @@ They are now classified (T027-T041) against the B1 rollout gate. No new kernel d
 
 - [x] Export on the device host: `python -m engines.deepseek_v4_1_flash.export --ckpt CKPT --out EXP --workers 16`.
 - [x] NEFF tar 1 relayed and sha256-checked (decode, prefill_1024_L0, mixed_8x1024_L0).
-- [ ] NEFF tar 2: prefill 1024/2048 and mixed 8x1024/32x1024, 40 layers (from `build/dev/`).
+- [ ] Prefill NEFFs (T043, CPU-verified): `prefill:128` monolithic (108 collectives = decode:1) or
+      segmented `prefill:1024` (`segments.py --rule index`, 6 NEFFs <= 128 collectives; avoids 801-cc overflow).
 - [x] decode_1_L0 rollout gate (ac838bb, `USMITH_AG=sb`).
-- [ ] Rollouts: `device_check stage` (`--engram-tables` for layer 1), `nrt_rollout_tp` with
-      `NEURON_RT_VISIBLE_CORES=0-63 NEURON_LOGICAL_NC_CONFIG=2`, `device_check compare`, for
-      L0, L0_1, L2_3, L20_24. Accept: argmax agreement and logits rel L2 at the step-sim level.
+- [ ] Rollouts (`device_check stage [--phase prefill --bucket 128]`, `nrt_rollout_tp`, `compare`):
+      L0, L0_1, L2_3, L20_24, Lall. Accept: argmax agreement and logits rel L2 at step-sim level.
 - [x] `nrt_time_tp` medians: Lall at B1, B8 and B32 (pool mode).
 - [ ] Measure HBM and TE roofs and 64-rank collectives inside a step NEFF; replace the spec roofs.
 - [ ] Profile decode_1_L0_1 (done, `profile/`) and the 40-layer B1 NEFF; attribute against entitle.

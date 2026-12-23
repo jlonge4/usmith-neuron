@@ -8,13 +8,19 @@ ds_reduce_scatter:  x [world * k, F] -> [k, F]      (rank r keeps rows r * k .. 
 """
 from __future__ import annotations
 
-import os
-
 import nki
 import nki.collectives as ncc
 import nki.isa as nisa
 import nki.language as nl
 
+from engines.deepseek_v4_1_flash.collective_plans import (  # noqa: F401
+    AR_SB_BYTES,
+    GB,
+    ag_plan,
+    ar_plan,
+)
+from engines.deepseek_v4_1_flash.collective_plans import collective_form as _form  # noqa: F401
+from engines.deepseek_v4_1_flash.collective_plans import dtype_bytes as _isz
 from engines.deepseek_v4_1_flash.kernels.scope import into, nm
 
 P = 128
@@ -22,47 +28,6 @@ P = 128
 
 def _group(world: int):
     return ncc.ReplicaGroup([list(range(world))])
-
-
-# Collective forms. "sb": SBUF-to-SBUF tiles only (the a759614 / T008 forms, the only ones a device rollout has
-# passed): the all-reduce in [<= 128 rows, <= AR_SB_BYTES per partition] tiles (a [128, 8192] fp32 tile, 32 KB
-# per partition, failed to post at 966ed07; [128, 4096] fp32 and [128, 6144] bf16 posted), the all-gather in SBUF
-# column blocks (ds_all_gather_sb). "hbm": one private-HBM collective per tensor (2b334c4 / 6624203 / 788a083;
-# the decode_1_L0 rollout at ac838bb gave all-zero logits through the HBM gather, and passed with USMITH_AG=sb).
-# Default "sb"; USMITH_AR=hbm / USMITH_AG=hbm select the HBM forms; USMITH_AR_SB_ROWS (hbm form only) keeps
-# tiles of up to that many rows in SBUF.
-AR_SB_BYTES = 16384
-
-
-def _form(kind: str) -> str:
-    return os.environ.get(f"USMITH_{kind}", "sb")
-
-
-def _isz(dtype) -> int:
-    return 4 if str(dtype) in ("fp32", "float32") or dtype == nl.float32 else 2
-
-
-def ar_plan(n: int, F: int, dtype, sb_rows: int | None = None):
-    """The collectives ds_all_reduce issues for x [n, F]: [(src_mem, dst_mem, rows, cols, dtype)] in order.
-    ds_all_reduce follows this list, so a static check of the plan is a check of the kernel."""
-    if _form("AR") == "sb":
-        CB = max(1, min(F, AR_SB_BYTES // _isz(dtype)))
-        return [("sbuf", "sbuf", min(P, n - r0), min(CB, F - c0), dtype)
-                for r0 in range(0, n, P) for c0 in range(0, F, CB)]
-    sb_rows = int(os.environ.get("USMITH_AR_SB_ROWS", "1")) if sb_rows is None else sb_rows
-    if n <= sb_rows:
-        return [("sbuf", "sbuf", n, F, dtype)]
-    return [("hbm", "hbm", n, F, dtype)]
-
-
-def ag_plan(n: int, F: int, dtype, world: int = 64):
-    """The collectives ds_all_gather issues: one HBM all-gather of [n, F] into [world * n, F], or (USMITH_AG=sb)
-    the SBUF column blocks of ds_all_gather_sb."""
-    if _form("AG") == "sb":
-        CB = max(1, min(F, GB // (world * _isz(dtype))))
-        return [("sbuf", "sbuf", min(P, n - r0), min(CB, F - c0), dtype)
-                for r0 in range(0, n, P) for c0 in range(0, F, CB)]
-    return [("hbm", "hbm", n, F, dtype)]
 
 
 @nki.jit
@@ -94,9 +59,6 @@ def ds_all_reduce(x, world: int = 64, out=None):
     return out
 
 
-GB = 32768  # bytes per partition of one gathered SBUF block
-
-
 @nki.jit
 def ds_all_gather(x, world: int = 64, out=None):
     """One HBM all-gather (rank-major rows [world * n, F]), then one HBM DMA into [n, world * F]. An SBUF gather
@@ -116,12 +78,12 @@ def ds_all_gather(x, world: int = 64, out=None):
 
 
 @nki.jit
-def ds_all_gather_sb(x, world: int = 64):
+def ds_all_gather_sb(x, world: int = 64, out=None):
     """Gathered in column blocks of cb so the SBUF destination [rows, world * cb] stays <= 32 KiB per
     partition (the vocab logits gather is 252 KiB per row), then stored rank-major into [n, world * F]."""
     n, F = x.shape
-    out = nl.ndarray((n, world * F), dtype=x.dtype, buffer=nl.shared_hbm)  # hbm-lint: allowed (NEFF entry argument)
-    isz = 4 if x.dtype == nl.float32 else 2
+    out = into(out, (n, world * F), x.dtype)
+    isz = _isz(x.dtype)
     CB = max(1, min(F, GB // (world * isz)))
     for r0 in range(0, n, P):
         tt = min(P, n - r0)

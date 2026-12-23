@@ -53,3 +53,16 @@
   only for rows that complete a group. A chunk's padded rows output 0 from sparse attention.
 - The 64-rank step sims need 0.1 to 1.4 TB of RAM each (layer 1 at B=1 peaks at 1.36 TB).
   Gate them on free memory, not on cores.
+- Prefill collective budget (`collective_plans.py`, `ccops.py`, `usmith cclint`): monolithic
+  `prefill:1024` has 801 SBUF collectives and hit `enc_barrier_internal generation ID overflow` on
+  runtime 2.34 at first execute. Two device-safe paths stay within the proven `decode:1` budget
+  (108 collectives): monolithic `prefill:128` (108 SBUF collectives; auto-discovered by
+  `serve_manifest.py` or pinned with `--prefill-buckets 128`) and segmented `prefill:1024`
+  (`segments.py build --phase prefill --bucket 1024 --rule index`: 6 unique NEFFs / 9 calls,
+  56-128 SBUF collectives per NEFF).
+- Prefill NKI kernel fixes (pending trn2.48xlarge compile + `device_check --phase prefill` gate):
+  `hc_mix.py` computes `rs` from `xT` in `SMALL=32`-row chunks (~68 KB peak SBUF vs 207.5 KB spill
+  and 2x HBM reads); `experts_prefill.py` groups 4 PSUM banks on down-proj and writes caller's
+  `out` in place with in-SBUF bf16 cast; `collectives.py:ds_all_gather_sb` writes `out` in place;
+  `linear.py` groups up to 4 PSUM banks (`WMAX`-bounded) for `n > 128` to cut `x` reloads 2-4x.
+

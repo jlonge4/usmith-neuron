@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 
 import numpy as np
@@ -35,6 +36,23 @@ def _opts_key(opts: str) -> dict:
     d = dict(kv.split("=", 1) for kv in opts.split(",") if kv)
     d.pop("ar_wire", None)
     return d
+
+
+def _discover_extra_prefill(neffs: Path, known: list[int]) -> list[int]:
+    """Find built prefill buckets under ``neffs`` beyond campaign.yaml (e.g. monolithic ``prefill_128_Lall``
+    or segmented ``prefill_128_plan.json``) so smaller chunk buckets can be served without editing campaign.yaml."""
+    if not neffs.is_dir():
+        return []
+    found: set[int] = set()
+    for p in neffs.iterdir():
+        m = re.fullmatch(r"prefill_(\d+)_Lall", p.name)
+        if m and (p / "kernel.neff").exists():
+            found.add(int(m.group(1)))
+            continue
+        m = re.fullmatch(r"prefill_(\d+)_plan\.json", p.name)
+        if m and p.is_file():
+            found.add(int(m.group(1)))
+    return sorted(found - set(known))
 
 
 def _segmented(key, phase, bucket, neffs: Path, out: Path):
@@ -114,7 +132,7 @@ def via_decode(nf: dict, progs: dict, missing: list) -> None:
 
 
 def serve_manifest(export_dir, neffs_dir, ckpt, out_name="serve_manifest.json", engram=True,
-                   prefill_via_decode=False) -> dict:
+                   prefill_via_decode=False, prefill_buckets=None) -> dict:
     from engines.deepseek_v4_1_flash.build_step import CAMPAIGN, build_program
     from engines.deepseek_v4_1_flash.config import DSV41_FLASH as cfg
     from engines.deepseek_v4_1_flash.model import state_slots
@@ -136,9 +154,11 @@ def serve_manifest(export_dir, neffs_dir, ckpt, out_name="serve_manifest.json", 
         return build_program(phase, bucket, layers, opts, rank=0)
 
     _LAYERS[0] = layers
+    neffs_p = Path(neffs_dir)
+    pre_buckets = (sorted({int(x) for x in prefill_buckets}) if prefill_buckets is not None
+                   else sorted(set(c.prefill_buckets()) | set(_discover_extra_prefill(neffs_p, c.prefill_buckets()))))
 
-    nf, progs, built, missing = programs_for((c.decode_buckets(), c.prefill_buckets(), mixed), Path(neffs_dir), exp,
-                                             build)
+    nf, progs, built, missing = programs_for((c.decode_buckets(), pre_buckets, mixed), neffs_p, exp, build)
     if not progs:
         raise SystemExit(f"no *_Lall/kernel.neff under {neffs_dir}")
     if prefill_via_decode:
@@ -202,10 +222,14 @@ def main(argv=None):
     ap.add_argument("--neffs", required=True, help="directory with <phase>_<bucket>_Lall/kernel.neff")
     ap.add_argument("--ckpt", required=True, help="checkpoint dir: config.json, tokenizer.json, inference/config.json")
     ap.add_argument("--out-name", default="serve_manifest.json")
+    ap.add_argument("--prefill-buckets", default=None,
+                    help="comma-separated prefill chunk buckets to bind (default: campaign buckets + discovered NEFFs)")
     ap.add_argument("--prefill-via-decode", action="store_true",
                     help="no prefill / mixed programs: prompts run token by token through decode:1")
     a = ap.parse_args(argv)
-    sm = serve_manifest(a.export, a.neffs, a.ckpt, a.out_name, prefill_via_decode=a.prefill_via_decode)
+    pb = [int(x) for x in a.prefill_buckets.split(",") if x] if a.prefill_buckets else None
+    sm = serve_manifest(a.export, a.neffs, a.ckpt, a.out_name, prefill_via_decode=a.prefill_via_decode,
+                        prefill_buckets=pb)
     print(json.dumps({"manifest": str(Path(a.export) / a.out_name), "programs": sorted(sm["programs"]),
                       "missing": sm["missing_programs"], "resident": len(sm["resident"]),
                       "state_slots": sm["state_slots"]}))
