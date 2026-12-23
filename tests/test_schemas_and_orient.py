@@ -136,10 +136,11 @@ def test_tactic_gate_file_validation(tmp_path):
 
 
 def test_orient_shows_all_tactics_and_live_status():
+    n = len(list(tactics.read(CAMP)))
     text = orient.render(CAMP, lease_file=Path("/nonexistent/leases.json"))
     assert "USMITH ORIENT: qwen3-8b-latency" in text
-    assert "TACTICS (41 total)" in text
-    assert "T001" in text and "T037" in text
+    assert f"TACTICS ({n} total)" in text
+    assert "T001" in text and f"T{n:03d}" in text
     assert "OK: all 3 references reviewed" in text
     assert "WARNING: STATUS.md is" not in text
 
