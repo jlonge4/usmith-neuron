@@ -67,7 +67,7 @@ the first 80 characters, 3 differ at near-tie tokens (word order, one word late 
 | decode:1 | 13.3 ms | 9.39 ms | 8.14 ms | 3.25 ms |
 | decode:8 | 57.9 ms | 28.8 ms | 18.3 ms | 9.40 ms |
 | prefill:1024 | 237 ms | 154 ms | 154 ms | 29.3 ms |
-| mixed:8 (1024-token chunk + 8 rows) | 286-370 ms | 175 ms | 173 ms | 38.7 ms |
+| mixed:8 (1024-token chunk + 8 rows) | 286-370 ms | 175 ms | 173 ms | 30.5 ms |
 
 Floors come from `usmith entitle` (weights and KV bytes at the measured 311 GB/s). Where the gap is:
 decode is chains of small dependent DMAs and per-row loops (latency, not bytes); prefill MoE runs 320
